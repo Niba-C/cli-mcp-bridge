@@ -5,7 +5,7 @@
  * interrupt 回执（interrupt_ack）、modelUsage 观测、两轮原生 resume。
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -18,6 +18,7 @@ import type {
 } from "../../src/contracts/backend.ts";
 import { QoderAdapter } from "../../src/backend/qoder/adapter.ts";
 import { isProcessAlive, processIdentity } from "../../src/core/proc.ts";
+import { buildWorkerIsolationPolicy, detectSeatbelt, writeIsolationProfile } from "../../src/core/seatbelt.ts";
 import { verifyOwnership } from "../../src/daemon/ownership.ts";
 
 const FAKE_SDK = fileURLToPath(new URL("../fixtures/qoder-fake-sdk.mjs", import.meta.url));
@@ -90,6 +91,50 @@ function denySink(): BackendEventSink {
     },
   };
 }
+
+test("Qoder Write 续接隔离每轮审批，废弃上一轮调用编号", async (t) => {
+  if (!detectSeatbelt().available) { t.skip("需要可用的 Seatbelt"); return; }
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "oc10-qd-live-")));
+  const workspaceRoot = join(root, "workspace");
+  const stateRoot = join(root, "state");
+  mkdirSync(workspaceRoot);
+  mkdirSync(join(root, "daemon"));
+  const sandboxProfile = writeIsolationProfile(join(root, "daemon", "qoder.sb"),
+    buildWorkerIsolationPolicy({ dataRoot: root, workspaceRoot, stateRoot }));
+  const adapter = new QoderAdapter({
+    executable: fileURLToPath(new URL("../fixtures/oc09-fake-qoder-cli.mjs", import.meta.url)),
+    stateRoot, workspaceRoot, sandboxProfile, serverEpoch: 1, authFile: null, authMode: "cli-login", sdkModuleId: FAKE_SDK,
+    nativeWritePreview: true, liveSessionPreview: { idleMs: 60_000 },
+  });
+  const requests: BackendApprovalRequest[] = [];
+  const sink: BackendEventSink = {
+    ...denySink(),
+    async requestApproval(request) {
+      requests.push(request);
+      return { decision: requests.length === 1 ? "allow_once" : "deny", actor: "operator" };
+    },
+  };
+  try {
+    const target = join(workspaceRoot, "stream.txt");
+    const first = await adapter.execute(spec("first content"), sink);
+    assert.equal(first.kind, "completed");
+    assert.equal(readFileSync(target, "utf8"), "first content");
+    assert.equal(adapter.canResumeLiveSession, true);
+    assert.equal(adapter.backendSessionId, null, "原生会话 ID 不覆盖产品绑定");
+    const next = spec("second content", {
+      runId: "run_00000000-0000-4000-8000-0000000000ee" as TurnSpec["runId"], attemptId: "att_qd_second",
+    });
+    const second = await adapter.execute(next, sink);
+    assert.equal(second.error?.code, "APPROVAL_DENIED");
+    assert.deepEqual(requests.map((request) => request.attemptId), ["att_qd_test", "att_qd_second"]);
+    assert.equal(readFileSync(target, "utf8"), "first content");
+    assert.equal(adapter.isWorkerAlive, false);
+    await assert.rejects(adapter.execute(next, sink), { code: "BACKEND_UNAVAILABLE" });
+  } finally {
+    await adapter.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 async function waitUntil(check: () => boolean, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;

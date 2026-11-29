@@ -8,7 +8,7 @@
  */
 import type { ApprovalAnswer, BackendApprovalRequest } from "../contracts/backend.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
-import type { Approval, ApprovalDecision, Run } from "../contracts/index.ts";
+import type { Approval, ApprovalDecision, LocalApprovalActor, Run } from "../contracts/index.ts";
 import { isTerminalRunState } from "../contracts/run.ts";
 import { isId, type ApprovalId, type RunId } from "../contracts/ids.ts";
 import type { BridgeStore } from "../storage/index.ts";
@@ -38,31 +38,60 @@ export interface ApprovalListItem {
 
 const ARGUMENTS_DISPLAY_LIMIT = 2_000;
 
+function backendRequestKey(request: BackendApprovalRequest): string | undefined {
+  if (request.backendRequestId === undefined) return undefined;
+  return JSON.stringify([request.serverEpoch, request.attemptId, request.backendRequestId]);
+}
+
+interface ApprovalDecisionInput {
+  readonly approvalId: string;
+  readonly decision: ApprovalDecision;
+  readonly payloadHash: string;
+  readonly serverEpoch: number;
+  readonly attemptId: string;
+}
+
 export class DaemonApprovalQueue {
   private readonly store: BridgeStore;
   private readonly waiters = new Map<ApprovalId, Waiter>();
   private readonly byBackendRequest = new Map<string, ApprovalId>();
   private readonly backendRequestByApproval = new Map<ApprovalId, string>();
+  private readonly automaticDecision: ((approval: Approval) => ApprovalDecision | null) | undefined;
 
-  constructor(store: BridgeStore) {
+  constructor(store: BridgeStore, automaticDecision?: (approval: Approval) => ApprovalDecision | null) {
     this.store = store;
+    this.automaticDecision = automaticDecision;
   }
 
   /** coordinator 的 onApprovalRecorded 回调入口：先于决策请求被调用。 */
   approvalRecorded(approval: Approval, request: BackendApprovalRequest): void {
-    if (request.backendRequestId === undefined) return;
-    this.byBackendRequest.set(request.backendRequestId, approval.approvalId);
-    this.backendRequestByApproval.set(approval.approvalId, request.backendRequestId);
+    const key = backendRequestKey(request);
+    if (key === undefined) return;
+    this.byBackendRequest.set(key, approval.approvalId);
+    this.backendRequestByApproval.set(approval.approvalId, key);
   }
 
-  /** coordinator 的 onApproval 入口：挂起直到 operator 决定或到期。 */
+  /** 优先由 daemon 的工作区规则决定，其余由 operator 处理。 */
   waitForDecision(request: BackendApprovalRequest): Promise<ApprovalAnswer> {
-    const approvalId =
-      request.backendRequestId === undefined ? undefined : this.byBackendRequest.get(request.backendRequestId);
+    const key = backendRequestKey(request);
+    const approvalId = key === undefined ? undefined : this.byBackendRequest.get(key);
     if (approvalId === undefined) {
       return Promise.resolve({ decision: "channel_lost", actor: "channel_lost" });
     }
-    return this.wait(approvalId);
+    const pending = this.wait(approvalId);
+    if (this.automaticDecision === undefined || !this.waiters.has(approvalId)) return pending;
+    try {
+      const approval = this.store.approvals.require(approvalId);
+      const decision = this.automaticDecision(approval);
+      if (decision !== null) {
+        const { payloadHash, serverEpoch, attemptId } = approval.summary;
+        this.decideBound({ approvalId, decision, payloadHash, serverEpoch, attemptId }, "static_preauthorization");
+      }
+    } catch {
+      this.expireQuietly(approvalId);
+      this.resolveWaiter(approvalId, { decision: "channel_lost", actor: "channel_lost" });
+    }
+    return pending;
   }
 
   private wait(approvalId: ApprovalId): Promise<ApprovalAnswer> {
@@ -94,15 +123,14 @@ export class DaemonApprovalQueue {
 
   private resolveWaiter(approvalId: ApprovalId, answer: ApprovalAnswer): void {
     const waiter = this.waiters.get(approvalId);
-    if (waiter === undefined) return;
-    clearTimeout(waiter.timer);
+    clearTimeout(waiter?.timer);
     this.waiters.delete(approvalId);
-    const backendRequestId = this.backendRequestByApproval.get(approvalId);
-    if (backendRequestId !== undefined && this.byBackendRequest.get(backendRequestId) === approvalId) {
-      this.byBackendRequest.delete(backendRequestId);
+    const key = this.backendRequestByApproval.get(approvalId);
+    if (key !== undefined && this.byBackendRequest.get(key) === approvalId) {
+      this.byBackendRequest.delete(key);
     }
     this.backendRequestByApproval.delete(approvalId);
-    for (const resolve of waiter.resolvers) resolve(answer);
+    for (const resolve of waiter?.resolvers ?? []) resolve(answer);
   }
 
   /**
@@ -111,13 +139,11 @@ export class DaemonApprovalQueue {
    * 任何校验失败都会先把审批落为不可复用状态再抛错；绝不留下可用的 pending，
    * 落库失败时绝不返回 allow_once（决策由本方法单点落库）。
    */
-  decide(input: {
-    readonly approvalId: string;
-    readonly decision: ApprovalDecision;
-    readonly payloadHash: string;
-    readonly serverEpoch: number;
-    readonly attemptId: string;
-  }): Approval {
+  decide(input: ApprovalDecisionInput): Approval {
+    return this.decideBound(input, "operator");
+  }
+
+  private decideBound(input: ApprovalDecisionInput, actor: LocalApprovalActor): Approval {
     if (!isId("approval", input.approvalId)) {
       throw new ZBridgeError("INVALID_ARGUMENT", "approvalId 形状非法");
     }
@@ -155,13 +181,19 @@ export class DaemonApprovalQueue {
       });
     }
 
-    // run 必须仍然活跃，且审批必须属于它当前这次 attempt；旧回调不能复活已终结 run。
+    // 停止意图落库后关闭审批窗口；旧回调也不能复活已终结 run。
     let run: Run;
     try {
       run = this.store.runs.require(summary.runId);
     } catch {
       this.expireQuietly(input.approvalId);
       throw new ZBridgeError("APPROVAL_EXPIRED", "审批对应的 run 已不存在");
+    }
+    if (run.state === "stopping") {
+      this.sweepRun(run.runId);
+      throw new ZBridgeError("APPROVAL_EXPIRED", "run 已请求停止，审批不可再决定", {
+        details: { runState: run.state },
+      });
     }
     if (isTerminalRunState(run.state) || run.backendAttemptId !== summary.attemptId) {
       this.expireQuietly(input.approvalId);
@@ -189,13 +221,13 @@ export class DaemonApprovalQueue {
     // 落库失败（含已过期）时**绝不**把 allow_once 交给等待者。
     let updated: Approval;
     try {
-      updated = this.store.recordLocalApprovalDecision(input.approvalId, input.decision);
+      updated = this.store.recordLocalApprovalDecision(input.approvalId, input.decision, undefined, actor);
     } catch (error) {
       this.resolveWaiter(input.approvalId, { decision: "channel_lost", actor: "channel_lost" });
       if (error instanceof ZBridgeError) throw error;
       throw new ZBridgeError("APPROVAL_EXPIRED", "审批落库失败，许可不会被应用");
     }
-    this.resolveWaiter(input.approvalId, { decision: input.decision, actor: "operator" });
+    this.resolveWaiter(input.approvalId, { decision: input.decision, actor });
     return updated;
   }
 

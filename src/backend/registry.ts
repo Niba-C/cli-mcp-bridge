@@ -9,6 +9,7 @@
  */
 import type { BackendAdapter, BackendEventSink, BackendModelSelection, ModelSelection, StopOutcome } from "../contracts/backend.ts";
 import type { RunId } from "../contracts/ids.ts";
+import type { InputAnswer, QuestionSchema } from "../contracts/input.ts";
 import type { BackendId } from "../contracts/version.ts";
 import type { IsoTimestamp } from "../contracts/common.ts";
 import { isTerminalRunState, type RunState } from "../contracts/run.ts";
@@ -64,12 +65,26 @@ export interface CoordinatorStopInput {
  * - TurnOutcome 落库终态（completed 才允许 completed；unknown 阻塞会话）；
  * - stop() 委托 adapter.stop 并把确认结果返回给 scheduler。
  */
+/**
+ * OC-10-03：run 收敛前的观察钩子。
+ *
+ * `onBeforeTerminal` 在 run **仍是 running** 时被调用——提议落库要求 run 非终态
+ * （`proposeOperation` 拒绝终态 run，见任务书「补丁校验并落库 → run 完成 →
+ * 人工批准 → 应用」）。钩子抛错不得影响 run 收敛，实现方自行捕获。
+ */
+export interface CoordinatorHooks {
+  readonly onBeforeTerminal?: (runId: RunId, text: string) => void;
+  readonly requestInput?: (runId: RunId, question: QuestionSchema) => Promise<InputAnswer | "unsupported">;
+  readonly cancelInput?: (runId: RunId) => void;
+}
+
 export class SdkRunCoordinator implements RunCoordinator {
   private readonly adapter: ManagedAdapter;
   private readonly store: import("../storage/store.ts").BridgeStore;
   private readonly approvals: import("../daemon/approvals.ts").DaemonApprovalQueue | null;
   readonly policyVersion: string;
   private readonly onEvent: (message: string) => void;
+  private readonly hooks: CoordinatorHooks;
 
   constructor(
     adapter: ManagedAdapter,
@@ -77,12 +92,14 @@ export class SdkRunCoordinator implements RunCoordinator {
     approvals: import("../daemon/approvals.ts").DaemonApprovalQueue | null,
     policyVersion: string,
     onEvent?: (message: string) => void,
+    hooks: CoordinatorHooks = {},
   ) {
     this.adapter = adapter;
     this.store = store;
     this.approvals = approvals;
     this.policyVersion = policyVersion;
     this.onEvent = onEvent ?? (() => undefined);
+    this.hooks = hooks;
   }
 
   async run(input: CoordinatorRunInput): Promise<unknown> {
@@ -135,6 +152,8 @@ export class SdkRunCoordinator implements RunCoordinator {
       const message = error instanceof Error ? error.message : String(error);
       this.onEvent(`sdk run failed: ${input.runId}: ${message}`);
       throw error;
+    } finally {
+      this.hooks.cancelInput?.(input.runId);
     }
   }
 
@@ -145,6 +164,7 @@ export class SdkRunCoordinator implements RunCoordinator {
     }
     // 先把停止意图落进状态机：待批中的 run 因此不再被 resumeIfWaiting 拉回 running。
     this.driveTo(input.runId, "stopping", { intent: input.intent });
+    this.hooks.cancelInput?.(input.runId);
     const session = this.store.sessions.require(run.sessionId);
     const outcome = await this.adapter.stop({
       runId: input.runId,
@@ -187,6 +207,9 @@ export class SdkRunCoordinator implements RunCoordinator {
     }
     const kind = outcome.kind;
     if (kind === "completed") {
+      // OC-10-03：补丁提议必须在 run 进入终态之前落库，否则会被
+      // proposeOperation 以「终态 run」拒绝。此时 run 仍是 running。
+      this.notifyBeforeTerminal(runId, outcome.agentReported ?? "");
       // completed 必须有 draining 证据链；直接从 running 写结果会被存储层拒绝。
       this.driveTo(runId, "draining");
       try {
@@ -229,6 +252,20 @@ export class SdkRunCoordinator implements RunCoordinator {
    * 终态不可改写，非法跳转不抛错（与 OpenCode 协调器一致；停止意图这条更严，
    * OpenCode 协调器仍会先绕 running，已登记为边界）。
    */
+  /**
+   * 调用收敛前钩子。**异常只记日志**：补丁解析失败不能让一个已经完成的 turn
+   * 变成失败，也不能阻止结果与终态落库。
+   */
+  private notifyBeforeTerminal(runId: import("../contracts/ids.ts").RunId, text: string): void {
+    const hook = this.hooks.onBeforeTerminal;
+    if (hook === undefined || text.length === 0) return;
+    try {
+      hook(runId, text);
+    } catch (error) {
+      this.onEvent(`pre-terminal hook failed: ${runId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private driveTo(
     runId: RunId,
     target: RunState,
@@ -271,7 +308,38 @@ export class SdkRunCoordinator implements RunCoordinator {
             type: "run.tool",
             payload: { tool: event.tool.toolName, phase: event.tool.phase },
           });
-        } else if (event.type === "input_requested") {
+        } else if (event.type === "policy") {
+          // OC-10-04：平台执行审计。这里**只**写事件，不创建 approval 记录——
+          // 平台自行放行的调用没有「用户批准」这回事，伪造一条会把审计读错。
+          try {
+            this.store.appendRunEvent(runId, {
+              type: "run.tool_policy",
+              payload: {
+                tool: event.audit.toolName,
+                phase: event.audit.phase,
+                decision_source: event.audit.decisionSource,
+                tool_call_id: event.audit.toolUseId,
+                reason: event.audit.reasonText,
+                policy_version: event.audit.policyVersion,
+                // 失败详情与中断标记：平台给了才写，没给不伪造 false／空串。
+                ...(event.audit.errorText === undefined ? {} : { error: event.audit.errorText }),
+                ...(event.audit.interrupted === undefined ? {} : { interrupted: event.audit.interrupted }),
+                ...(event.audit.argumentsPreview === undefined ? {} : { arguments_preview: event.audit.argumentsPreview }),
+              },
+            });
+          } catch {
+            // 终态 run 不再追加业务事件；审计丢失不影响 run 收敛。
+          }
+        } else if (event.type === "warning") {
+          try {
+            this.store.appendRunEvent(runId, {
+              type: "run.warning",
+              payload: { code: event.code, message: event.message.slice(0, 512) },
+            });
+          } catch {
+            // 同上：终态之后不再追加。
+          }
+        } else if (event.type === "input_requested" && this.hooks.requestInput === undefined) {
           this.driveTo(runId, "waiting_input");
         }
         void attemptId;
@@ -328,14 +396,18 @@ export class SdkRunCoordinator implements RunCoordinator {
         } else if (answer.decision === "channel_lost") {
           this.expireApproval(approvalId, "channel_lost", runId);
         } else {
+          const payload = {
+            decision: answer.decision,
+            ...(answer.actor === "operator" ? {} : { actor: answer.actor }),
+          };
           try {
-            this.store.recordLocalApprovalDecision(approvalId, answer.decision, new Date().toISOString());
-            this.store.appendRunEvent(runId, { type: "run.approval_decided", payload: { decision: answer.decision } });
+            this.store.recordLocalApprovalDecision(approvalId, answer.decision, new Date().toISOString(), answer.actor);
+            this.store.appendRunEvent(runId, { type: "run.approval_decided", payload });
           } catch (error) {
             const expectedState = answer.decision === "allow_once" ? "approved" : "denied";
             const recorded = this.store.approvals.get(approvalId);
             const alreadyRecorded =
-              recorded !== null && recorded.state === expectedState && recorded.decisionActor === "operator";
+              recorded !== null && recorded.state === expectedState && recorded.decisionActor === answer.actor;
             if (!alreadyRecorded) {
               this.onEvent(`sdk approval decision not trusted: ${runId}: ${error instanceof ZBridgeError ? error.code : String(error)}`);
               this.expireApproval(approvalId, "channel_lost", runId);
@@ -343,7 +415,7 @@ export class SdkRunCoordinator implements RunCoordinator {
               return { decision: "channel_lost", actor: "channel_lost" } as const;
             }
             try {
-              this.store.appendRunEvent(runId, { type: "run.approval_decided", payload: { decision: answer.decision } });
+              this.store.appendRunEvent(runId, { type: "run.approval_decided", payload });
             } catch {
               /* 终态后事件只作丢弃 */
             }
@@ -352,7 +424,8 @@ export class SdkRunCoordinator implements RunCoordinator {
         this.resumeIfWaiting(runId);
         return answer;
       },
-      requestInput: () => {
+      requestInput: (schema) => {
+        if (this.hooks.requestInput !== undefined) return this.hooks.requestInput(runId, schema);
         this.driveTo(runId, "waiting_input");
         this.resumeIfWaiting(runId);
         return Promise.resolve("unsupported" as const);

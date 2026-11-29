@@ -4,7 +4,7 @@
 
 Bridge local AI coding CLIs to MCP clients using your own accounts.
 
-支持 **CodeBuddy、Qoder 和 OpenCode**。MCP 客户端可以提交代码审查任务、延续会话、查询进度、处理停止请求，并取回结果和工件。
+支持 **CodeBuddy、Qoder 和 OpenCode**。MCP 客户端可以派发审查任务，在隔离副本中修改文件与运行测试，并取回结果和可审核的补丁。
 
 本项目完全由 GPT 主导开发，可能存在各种问题，且不承诺后续更新。
 
@@ -12,11 +12,12 @@ Bridge local AI coding CLIs to MCP clients using your own accounts.
 
 ## 当前范围
 
-- 本机 stdio MCP + 后台 daemon，12 个 MCP 工具。
+- 本机 stdio MCP 与后台 daemon，14 个 MCP 工具，外部契约 v9。
 - 三个固定后端、按后端配置模型允许列表；同一会话固定后端，可选择允许的模型。
 - SQLite 保存任务、回执和会话，支持断连后找回、重启后续接。
-- 全局同时执行 1 个任务；提供排队、超时、中断、取消和审批。
-- 当前开放 `review`；`edit`、上下文工件输入和自定义任务超时尚未开放。
+- 默认同时执行 1 个任务，可配置为 1 至 4 个。不同工作副本可以并行，同一副本独占执行。
+- 三后端提供受控补丁和登记命令。单文件编辑由管理员按工作区在 macOS Seatbelt 下开启。
+- OpenCode 和 CodeBuddy 支持运行中追加指令、事实问答、附加文本工件、工作区自动审批和临时测试命令。 [调用示例](docs/MCP.md#同轮交互与工件)
 
 当前验证平台为 **macOS、Node.js 24.18.0**。Windows 尚不支持；Linux 未做实际验收。后端 CLI 锁定版本及认证方式见 [兼容性](docs/COMPATIBILITY.md)。
 
@@ -103,9 +104,9 @@ node bin/cli-mcp-bridge.mjs status \
 
 工作区会复制到后台管理的副本中；模型输入、读取的代码及输出会按后端功能发送给服务商。任务结果、事件、会话和备份保存在本机数据目录中，备份可能包含凭据。只选择你有权交给服务商处理的代码。
 
-审批在本机 `operator` 命令中处理。当前普通通道和审批通道仍属于同一个操作系统用户，不能用于隔离互不信任的用户；本项目也不是多租户托管服务。`review` 的工具限制不等于完整操作系统沙箱。
+本机 `operator` 命令处理单次审批。OpenCode 和 CodeBuddy 可为特定工作区配置按路径和登记命令的自动审批。写入与命令预览要求 macOS Seatbelt，diff 审核通过后可用 `run apply` 交付到源目录。服务使用同一操作系统用户和本机账号。 [配置与审批](docs/USAGE.md#审批与隔离编辑)
 
-已有用户可继续使用旧命令和默认路径；新命令若省略路径参数，也沿用旧默认值。具体位置见 [使用说明](docs/USAGE.md#默认路径与兼容)。
+从 0.1.0 升级时请重启 daemon 并重载 MCP 客户端。旧命令和默认路径仍可使用。具体位置见 [使用说明](docs/USAGE.md#默认路径与兼容)。
 
 ## 开发与验证
 

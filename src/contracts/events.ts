@@ -23,6 +23,12 @@ export const EVENT_TYPES = [
   "run.terminal",
   "run.unknown",
   "run.warning",
+  /**
+   * 平台执行审计（OC-10-04）：一条观测到的工具调用相位。
+   * `decision_source=platform_native` 表示平台自行放行（无接入方回调），
+   * 它不是审批记录，也不能被读成「用户批准过」。
+   */
+  "run.tool_policy",
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];

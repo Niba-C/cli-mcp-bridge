@@ -54,6 +54,29 @@ test("run.start 需要有界 prompt 与合法 ID 形状", () => {
   assert.equal(ok["workspaceSlug"], "main");
 });
 
+test("IPC 保留显式 profile，run.start 省略 profile 时交由会话继承", () => {
+  const workspaceSlug = "main";
+  const start = { workspaceSlug, prompt: "hi", clientRequestId: "r-1" };
+  assert.equal(validatePayload("session.create", { workspaceSlug })["profile"], "review");
+  assert.equal(validatePayload("session.create", { workspaceSlug, profile: "edit" })["profile"], "edit");
+  assert.equal("profile" in validatePayload("run.start", start), false);
+  assert.equal(validatePayload("run.start", { ...start, profile: "edit" })["profile"], "edit");
+  assert.throws(() => validatePayload("run.start", { ...start, profile: "shell" }), ZBridgeError);
+});
+
+test("IPC run.start 按 MCP 相同的形状校验单次自动执行意图", () => {
+  const start = { workspaceSlug: "main", prompt: "hi", clientRequestId: "r-1" };
+  assert.equal(Object.hasOwn(validatePayload("run.start", start), "automaticOperations"), false);
+  const automaticOperations = { patch: true, commandId: "smoke" };
+  assert.deepEqual(validatePayload("run.start", { ...start, automaticOperations })["automaticOperations"], automaticOperations);
+  for (const invalid of [{}, { patch: false }, { commandId: "smoke;echo" }, { commandId: "smoke", command: "echo" }]) {
+    assert.throws(
+      () => validatePayload("run.start", { ...start, automaticOperations: invalid }),
+      (error: unknown) => error instanceof ZBridgeError && error.code === "INVALID_ARGUMENT",
+    );
+  }
+});
+
 test("未知 kind 校验直接拒绝", () => {
   assert.throws(() => validatePayload("exec.arbitrary", {}), (error: unknown) => error instanceof ZBridgeError);
 });

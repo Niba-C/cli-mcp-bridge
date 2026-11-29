@@ -6,7 +6,7 @@
  *
  * 归属规则（技术规格 §3、§6）刻意不用「最后一条消息」：
  * - 用户消息必须是 `id === 本 run 显式 messageID` 且 `role === "user"`；
- * - assistant 必须是 `parentID === 该 messageID` 且 `sessionID` 相同。
+ * - assistant 的 parentID 必须指向本轮初始用户消息或已登记的追加消息，且属于同一会话。
  * 剩余任何 assistant（例如同一会话里其他 run 的回复）都不参与本 run 的判定。
  */
 
@@ -17,6 +17,7 @@ export const OPENCODE_API = {
   session: "/session",
   sessionStatus: "/session/status",
   permission: "/permission",
+  question: "/question",
 } as const;
 
 export function sessionPath(sessionId: string): string {
@@ -37,6 +38,10 @@ export function abortPath(sessionId: string): string {
 
 export function permissionReplyPath(requestId: string): string {
   return `/permission/${encodeURIComponent(requestId)}/reply`;
+}
+
+export function questionReplyPath(requestId: string): string {
+  return `/question/${encodeURIComponent(requestId)}/reply`;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -130,7 +135,7 @@ function parsePart(raw: unknown, messageId: string): OpencodePart | null {
   };
 }
 
-function parseMessage(raw: unknown): OpencodeMessage | null {
+export function parseMessage(raw: unknown): OpencodeMessage | null {
   const record = asRecord(raw);
   if (record === null) return null;
   const info = asRecord(record["info"]);
@@ -186,6 +191,7 @@ export function parseMessageList(raw: unknown): ParsedMessages {
 
 export interface Attribution {
   readonly user: OpencodeMessage | null;
+  readonly steering?: readonly OpencodeMessage[];
   /** 归属本 run 的 assistant 消息，按创建时间稳定排序。 */
   readonly assistants: readonly OpencodeMessage[];
   /** 历史里确实存在本 run 的用户消息。 */
@@ -199,24 +205,27 @@ export interface Attribution {
  */
 export function attributeRun(
   messages: readonly OpencodeMessage[],
-  input: { readonly sessionId: string; readonly userMessageId: string },
+  input: { readonly sessionId: string; readonly userMessageId: string; readonly steeringIds?: ReadonlySet<string> },
 ): Attribution {
   const user = messages.find((message) => message.id === input.userMessageId) ?? null;
-  const conflict = user !== null && (user.role !== "user" || user.sessionId !== input.sessionId);
+  const steering = messages.filter(({ id }) => input.steeringIds?.has(id));
+  const conflict = [...(user === null ? [] : [user]), ...steering]
+    .some((message) => message.role !== "user" || message.sessionId !== input.sessionId);
   if (user === null || conflict) {
     // 用户消息缺失时，任何 assistant 都不能算作本 run 的证据。
     return { user: null, assistants: [], confirmed: false, conflict };
   }
+  const parentIds = new Set([user.id, ...steering.map(({ id }) => id)]);
   const assistants = messages
     .filter(
       (message) =>
         message.role === "assistant" &&
-        message.parentId === input.userMessageId &&
+        message.parentId !== null && parentIds.has(message.parentId) &&
         message.sessionId === input.sessionId,
     )
     .slice()
     .sort((a, b) => (a.createdMs ?? 0) - (b.createdMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { user, assistants, confirmed: true, conflict: false };
+  return { user, ...(steering.length === 0 ? {} : { steering }), assistants, confirmed: true, conflict: false };
 }
 
 export interface ToolObservation {
@@ -308,8 +317,10 @@ export interface RawPermissionRequest {
   readonly sessionId: string;
   readonly permission: string;
   readonly patterns: readonly string[];
+  readonly patternsWellFormed: boolean;
   readonly command: string | null;
   readonly diff: string | null;
+  readonly filePath: string | null;
   readonly toolMessageId: string | null;
   readonly toolCallId: string | null;
 }
@@ -337,13 +348,17 @@ export function parsePermissionList(raw: unknown): ParsedPermissions {
     }
     const metadata = asRecord(record["metadata"]);
     const tool = asRecord(record["tool"]);
+    const rawPatterns = record["patterns"];
+    const patterns = asArray(rawPatterns).map((value) => str(value)).filter((value): value is string => value !== null);
     requests.push({
       id,
       sessionId,
       permission,
-      patterns: asArray(record["patterns"]).map((value) => str(value)).filter((value): value is string => value !== null),
+      patterns,
+      patternsWellFormed: Array.isArray(rawPatterns) && patterns.length === rawPatterns.length,
       command: metadata === null ? null : str(metadata["command"]),
       diff: metadata === null ? null : str(metadata["diff"]),
+      filePath: metadata === null ? null : str(metadata["filepath"]),
       toolMessageId: tool === null ? null : str(tool["messageID"]),
       toolCallId: tool === null ? null : str(tool["callID"]),
     });

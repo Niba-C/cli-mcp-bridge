@@ -53,6 +53,64 @@ export function isTerminalRunState(state: RunState): state is TerminalRunState {
 }
 
 /**
+ * 允许「为某个 run 产生的操作**新授予**许可」的 run 状态。
+ *
+ * 这不是 `TERMINAL_RUN_STATES` 的补集，两个方向都要按语义判断（OC-10-02 修正轮二）：
+ *
+ * - `completed` **必须允许**：既定流程是「生成结束 → 人工批准 → 应用」。落地补丁的是
+ *   daemon 执行器，不依赖 run 还在运行；把正常收尾当成「窗口关闭」会直接掐断这条流程。
+ * - `stopping` **必须拒绝**：停止请求已经发出，此时再批准等于撤销用户的停止意图。
+ *   它不是终态，所以按「是否终态」判断会把它**漏掉**（修正轮一就漏了这一条）。
+ * - `cancelled`／`interrupted`／`timed_out` 拒绝：被外部停止或超时，窗口已关闭。
+ * - `failed`／`unknown` 拒绝（fail-closed）：这次运行没有可信的正常结束点，
+ *   不能算「生成结束」；宁可让人重跑一次拿到新提议，也不把异常收尾当成正常完成。
+ *
+ * 只约束「新授权」：已经 `approved` 的操作之后仍可回执、仍可作废。
+ * 期限、`workspaceGeneration`、`serverEpoch` 的校验不在这里，由 store 每次授权时独立执行。
+ */
+export const OPERATION_AUTHORIZABLE_RUN_STATES = [
+  "queued",
+  "starting",
+  "running",
+  "waiting_approval",
+  "waiting_input",
+  "draining",
+  "completed",
+] as const satisfies readonly RunState[];
+
+export type OperationAuthorizableRunState = (typeof OPERATION_AUTHORIZABLE_RUN_STATES)[number];
+
+const AUTHORIZABLE_RUN_SET: ReadonlySet<string> = new Set<string>(OPERATION_AUTHORIZABLE_RUN_STATES);
+
+export function isOperationAuthorizableRunState(state: RunState): state is OperationAuthorizableRunState {
+  return AUTHORIZABLE_RUN_SET.has(state);
+}
+
+/**
+ * 允许「把已批准的操作**真正写入**工作副本」的 run 状态。只有 `completed`。
+ *
+ * 与 `OPERATION_AUTHORIZABLE_RUN_STATES` 的差别是刻意的（OC-10-03 审核修正轮）：
+ *
+ * - **授权**可以在 run 还在跑时发生（人工可以提前批准），但**执行**必须等 run 收尾。
+ *   顺序是「补丁落库 → run completed → 人工批准 → daemon 应用」（任务书 §3 补充约束 1）；
+ *   run 仍在 `running`／`draining` 时写文件，会和模型自己的执行争同一份工作副本。
+ * - `stopping`／`cancelled`／`interrupted`／`timed_out`／`failed`／`unknown` 一律拒绝：
+ *   停止请求已发出或运行异常收尾，许可窗口关闭（fail-closed）。
+ *
+ * 拒绝时要区分两种情形（由调用方判断 `isTerminalRunState`）：
+ * 尚未终态 → 暂时性冲突，许可保留；已终态但非 completed → 许可作废。
+ */
+export const OPERATION_APPLICABLE_RUN_STATES = ["completed"] as const satisfies readonly RunState[];
+
+export type OperationApplicableRunState = (typeof OPERATION_APPLICABLE_RUN_STATES)[number];
+
+const APPLICABLE_RUN_SET: ReadonlySet<string> = new Set<string>(OPERATION_APPLICABLE_RUN_STATES);
+
+export function isOperationApplicableRunState(state: RunState): state is OperationApplicableRunState {
+  return APPLICABLE_RUN_SET.has(state);
+}
+
+/**
  * 后端中立的停止原因（产品词汇）。
  *
  * OpenCode 的 assistant `finish`（stop / tool-calls / length …）与

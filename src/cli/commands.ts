@@ -7,7 +7,7 @@
  */
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BackendEvent, BackendEventSink } from "../contracts/backend.ts";
 import { validateConfigObject, type ProductConfig } from "../contracts/config.ts";
@@ -19,14 +19,18 @@ import {
   PRODUCT_NAME,
   PRODUCT_VERSION,
 } from "../contracts/version.ts";
-import { newId } from "../contracts/ids.ts";
-import { TOOL_MANIFEST, registrableTools } from "../contracts/tools.ts";
+import { isId, newId } from "../contracts/ids.ts";
+import { ZBridgeError } from "../contracts/errors.ts";
+import { automaticOperationsInput, TOOL_MANIFEST, registrableTools, type AutomaticOperations } from "../contracts/tools.ts";
 import { defaultDataRoot, resolveDataPaths } from "../core/paths.ts";
 import { applyTurnOutcome } from "../core/apply-outcome.ts";
+import { applyPatch, resolveWorkspaceRoot, sha256OfText } from "../core/patch-apply.ts";
+import { planWorkspacePatch } from "../core/workspace-patch.ts";
 import { FakeBackend } from "../backend/fake/index.ts";
 import { scenarioNames } from "../backend/fake/scenarios.ts";
 import { LEGACY_MODEL_ID, LEGACY_PROVIDER_ID } from "../backend/opencode/profile.ts";
 import { ipcCall } from "../daemon/ipc.ts";
+import { readVerifiedArtifactText, type WorkspacePatchHandoffTarget } from "../daemon/artifacts.ts";
 import { resolveDaemonPaths } from "../daemon/layout.ts";
 import { InstanceLock, processIdentity } from "../daemon/lock.ts";
 import { IMPLEMENTED_TOOLS } from "../transport/handlers.ts";
@@ -609,7 +613,148 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
     const status = (await ipcCall(paths.operatorSocket, "daemon.status", {}, { timeoutMs: 5_000 })) as Record<string, unknown>;
     return emitJson(flags, status, JSON.stringify(status, null, 2));
   }
-  throw new UsageError("用法: zbridge operator <approvals|decide|release|status> …");
+  // ---------------------------------------------------------- OC-10-03 受控补丁
+  if (sub === "operations") {
+    assertKnownFlags(flags, ["data-dir", "run-id", "state", "limit"]);
+    const payload: Record<string, unknown> = {};
+    const runId = optionalString(flags, "run-id");
+    if (runId !== undefined) payload["runId"] = runId;
+    const state = optionalString(flags, "state");
+    if (state !== undefined) payload["state"] = state;
+    const limit = optionalInt(flags, "limit");
+    if (limit !== undefined) payload["limit"] = limit;
+    const result = (await ipcCall(paths.operatorSocket, "operation.list", payload, { timeoutMs: 5_000 })) as {
+      operations: Array<Record<string, unknown>>;
+      total: number;
+    };
+    return emitJson(flags, result, formatOperationList(result.operations, result.total));
+  }
+  if (sub === "operation") {
+    assertKnownFlags(flags, ["data-dir", "operation-id"]);
+    const result = (await ipcCall(
+      paths.operatorSocket,
+      "operation.get",
+      { operationId: requireString(flags, "operation-id") },
+      { timeoutMs: 5_000 },
+    )) as { operation: Record<string, unknown> };
+    return emitJson(flags, result, formatOperationDetail(result.operation));
+  }
+  if (sub === "approve") {
+    assertKnownFlags(flags, ["data-dir", "operation-id", "payload-hash", "expected-revision", "no-apply"]);
+    const operationId = requireString(flags, "operation-id");
+    const payloadHash = requireString(flags, "payload-hash");
+    const expectedRevision = optionalInt(flags, "expected-revision");
+    if (expectedRevision === undefined) throw new UsageError("缺少必填参数 --expected-revision");
+    // 默认批准并立即应用：这是主流程「生成结束 → 人工批准 → 应用」的一步式入口。
+    // --no-apply 只批准，留给之后单独应用。
+    const apply = flags["no-apply"] !== true;
+    const result = (await ipcCall(
+      paths.operatorSocket,
+      "operation.approve",
+      { operationId, payloadHash, expectedRevision, ...(apply ? { apply: true } : {}) },
+      { timeoutMs: 30_000 },
+    )) as { operation: Record<string, unknown>; applied: Record<string, unknown> | null };
+    return emitJson(flags, result, formatApprovalResult(result.operation, result.applied));
+  }
+  if (sub === "deny") {
+    assertKnownFlags(flags, ["data-dir", "operation-id", "expected-revision"]);
+    const expectedRevision = optionalInt(flags, "expected-revision");
+    if (expectedRevision === undefined) throw new UsageError("缺少必填参数 --expected-revision");
+    const result = (await ipcCall(
+      paths.operatorSocket,
+      "operation.deny",
+      { operationId: requireString(flags, "operation-id"), expectedRevision },
+      { timeoutMs: 5_000 },
+    )) as { operation: Record<string, unknown> };
+    return emitJson(flags, result, `已拒绝: ${String(result.operation["operationId"])} state=${String(result.operation["state"])}`);
+  }
+  if (sub === "apply") {
+    assertKnownFlags(flags, ["data-dir", "operation-id"]);
+    const result = (await ipcCall(
+      paths.operatorSocket,
+      "operation.apply",
+      { operationId: requireString(flags, "operation-id") },
+      { timeoutMs: 30_000 },
+    )) as { operation: Record<string, unknown> };
+    return emitJson(
+      flags,
+      result,
+      `应用结果: state=${String(result.operation["state"])} result=${String(result.operation["resultText"])}`,
+    );
+  }
+  if (sub === "verify") {
+    assertKnownFlags(flags, ["data-dir", "operation-id"]);
+    const result = (await ipcCall(
+      paths.operatorSocket,
+      "operation.verify",
+      { operationId: requireString(flags, "operation-id") },
+      { timeoutMs: 10_000 },
+    )) as { operation: Record<string, unknown>; conclusion: string };
+    return emitJson(
+      flags,
+      result,
+      `state=${String(result.operation["state"])}  ${result.conclusion}`,
+    );
+  }
+  if (sub === "cancel") {
+    assertKnownFlags(flags, ["data-dir", "operation-id"]);
+    const result = (await ipcCall(paths.operatorSocket, "operation.cancel", {
+      operationId: requireString(flags, "operation-id"),
+    }, { timeoutMs: 5_000 })) as { operation: Record<string, unknown> };
+    return emitJson(flags, result, `state=${String(result.operation["state"])}  ${String(result.operation["resultText"] ?? "")}`);
+  }
+  throw new UsageError(
+    "用法: zbridge operator <approvals|decide|release|status|operations|operation|approve|deny|apply|verify|cancel> …",
+  );
+}
+
+/** operator 列表的可读输出：只展示决定所需字段，正文用 operation 子命令单独看。 */
+function formatOperationList(operations: readonly Record<string, unknown>[], total: number): string {
+  if (operations.length === 0) return `没有操作记录（total=0）`;
+  const lines = operations.map((operation) => {
+    const targets = (operation["targets"] as Array<Record<string, unknown>> | undefined) ?? [];
+    return [
+      `${String(operation["operationId"])} [${String(operation["state"])}] ${String(operation["kind"])} backend=${String(operation["backendId"])}`,
+      `  run=${String(operation["runId"])} revision=${String(operation["revision"])} contentBytes=${String(operation["contentBytes"])}`,
+      `  targets=${targets.map((target) => String(target["path"])).join(", ")}`,
+      `  payloadHash=${String(operation["payloadHash"])} expiresAt=${String(operation["expiresAt"])}`,
+      ...(operation["resultText"] === null || operation["resultText"] === undefined
+        ? []
+        : [`  result=${String(operation["resultText"])}`]),
+    ].join("\n");
+  });
+  return `${lines.join("\n")}\n\n共 ${total} 条（显示 ${operations.length} 条）`;
+}
+
+/** 单条详情：包含完整补丁正文——只有 operator 通道能看到正文。 */
+function formatOperationDetail(operation: Record<string, unknown>): string {
+  const header = [
+    `${String(operation["operationId"])} [${String(operation["state"])}] ${String(operation["kind"])}`,
+    `run=${String(operation["runId"])} session=${String(operation["sessionId"])} backend=${String(operation["backendId"])}`,
+    `revision=${String(operation["revision"])} decisionSource=${String(operation["decisionSource"])}`,
+    `payloadHash=${String(operation["payloadHash"])}`,
+    `contentHash=${String(operation["contentHash"])} contentBytes=${String(operation["contentBytes"])}`,
+    `expiresAt=${String(operation["expiresAt"])} approvedAt=${String(operation["approvedAt"])} appliedAt=${String(operation["appliedAt"])}`,
+  ];
+  if (operation["resultText"] !== null && operation["resultText"] !== undefined) {
+    header.push(`result=${String(operation["resultText"])}`);
+  }
+  return [
+    ...header,
+    "",
+    "--- contentText（完整补丁，批准前请逐行核对）---",
+    String(operation["contentText"] ?? ""),
+  ].join("\n");
+}
+
+function formatApprovalResult(operation: Record<string, unknown>, applied: Record<string, unknown> | null): string {
+  const lines = [`已批准: ${String(operation["operationId"])} state=${String(operation["state"])}`];
+  if (applied === null) {
+    lines.push("未执行（--no-apply）：可稍后用 apply 路径应用");
+  } else {
+    lines.push(`应用结果: state=${String(applied["state"])} result=${String(applied["resultText"])}`);
+  }
+  return lines.join("\n");
 }
 
 // ---------------------------------------------------------------- mcp (OC-05)
@@ -642,9 +787,14 @@ async function commandMcp(positional: readonly string[], flags: ParsedArgs["flag
 
 async function commandRun(positional: readonly string[], flags: ParsedArgs["flags"]): Promise<CommandResult> {
   const sub = positional[1];
-  const paths = daemonPaths(flags);
+  const paths = sub === "apply"
+    ? resolveDaemonPaths(resolve(optionalString(flags, "data-dir") ?? defaultDataRoot()))
+    : daemonPaths(flags);
   if (sub === "start") {
-    assertKnownFlags(flags, ["data-dir", "session-id", "workspace", "prompt", "client-request-id", "wait-ms", "model", "backend"]);
+    assertKnownFlags(flags, [
+      "data-dir", "session-id", "workspace", "prompt", "client-request-id", "wait-ms", "model", "backend",
+      "auto-patch", "auto-command",
+    ]);
     const sessionId = optionalString(flags, "session-id");
     const workspace = optionalString(flags, "workspace");
     if (sessionId === undefined && workspace === undefined) {
@@ -661,6 +811,20 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
       // 具体格式与允许列表由 daemon 按会话/默认后端统一裁决。
       throw new UsageError("--model 必须是 providerID/modelID 或后端原生模型 ID");
     }
+    const autoPatch = flags["auto-patch"];
+    const autoCommand = flags["auto-command"];
+    let automaticOperations: AutomaticOperations | undefined;
+    if (autoPatch !== undefined || autoCommand !== undefined) {
+      if (positional.length !== 2 || (autoPatch !== undefined && autoPatch !== true)) {
+        throw new UsageError("--auto-patch 不接受取值，run start 不接受额外位置参数");
+      }
+      const candidate = automaticOperationsInput.safeParse({
+        ...(autoPatch === undefined ? {} : { patch: autoPatch }),
+        ...(autoCommand === undefined ? {} : { commandId: autoCommand }),
+      });
+      if (!candidate.success) throw new UsageError("--auto-command 需要合法的登记命令 ID");
+      automaticOperations = candidate.data;
+    }
     const payload: Record<string, unknown> = {
       prompt: requireString(flags, "prompt"),
       clientRequestId: requireString(flags, "client-request-id"),
@@ -669,6 +833,7 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
       ...(waitMs !== undefined ? { waitMs } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(backend !== undefined ? { backend } : {}),
+      ...(automaticOperations !== undefined ? { automaticOperations } : {}),
     };
     const result = await ipcCall(paths.clientSocket, "run.start", payload, {
       timeoutMs: Math.max(30_000, (waitMs ?? 0) + 15_000),
@@ -703,6 +868,58 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     const result = await ipcCall(paths.clientSocket, "run.result", { runId: requireString(flags, "run-id") }, { timeoutMs: 5_000 });
     return emitJson(flags, result, JSON.stringify(result, null, 2));
   }
+  if (sub === "apply") {
+    assertKnownFlags(flags, ["data-dir", "artifact-id", "sha256", "check"]);
+    if (positional.length !== 2) throw new UsageError("run apply 不接受额外位置参数");
+    const artifactId = requireString(flags, "artifact-id");
+    const sha256 = requireString(flags, "sha256");
+    if (!isId("artifact", artifactId) || !/^[0-9a-f]{64}$/.test(sha256)) {
+      throw new UsageError("run apply 需要有效的 --artifact-id 和审核时的 --sha256");
+    }
+    const handoff = await ipcCall(paths.operatorSocket, "artifact.handoffTarget", {
+      artifactId, sha256,
+    }, { timeoutMs: 5_000 }) as WorkspacePatchHandoffTarget;
+    const root = resolveWorkspaceRoot(process.cwd());
+    if (handoff.workspaceRoot !== root) {
+      throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "请从该任务登记的源工作区根目录运行 run apply");
+    }
+    if (handoff.artifact.artifactId !== artifactId || handoff.artifact.sha256 !== sha256) {
+      throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "operator 返回的工件与指定工件不一致");
+    }
+    const text = readVerifiedArtifactText(paths.artifactsDir, handoff.artifact);
+    const check = flags["check"] === true;
+    const lock = check ? null : new InstanceLock(join(paths.daemonDir, "source-apply-" + sha256OfText(root).slice(7) + ".lock"));
+    try {
+      lock?.acquire();
+    } catch {
+      lock?.release();
+      throw new ZBridgeError("SESSION_BUSY", "源目录正在应用另一补丁，或本机应用锁状态无法确认");
+    }
+    try {
+      const plan = planWorkspacePatch(root, text);
+      if (plan.root !== handoff.workspaceRoot) {
+        throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "登记源目录在基线核对期间发生重定向");
+      }
+      const reviewed = {
+        runId: handoff.runId,
+        artifactId,
+        sha256,
+        files: plan.entries.map(({ path, action }) => ({ path, action })),
+      };
+      if (check) {
+        return emitJson(flags, { ...reviewed, state: "ready" }, "基线一致，可应用 " + plan.entries.length + " 个文件");
+      }
+      const outcome = applyPatch(plan, { sourceHandoff: true });
+      const result = emitJson(flags, { ...reviewed, ...outcome }, [
+        outcome.detail,
+        ...outcome.written.map((path) => "已写入 " + path),
+        ...(outcome.failedPath === null ? [] : ["失败于 " + outcome.failedPath]),
+      ].join("\n"));
+      return { ...result, exitCode: outcome.state === "applied" ? EXIT.ok : EXIT.refused };
+    } finally {
+      lock?.release();
+    }
+  }
   if (sub === "stop") {
     assertKnownFlags(flags, ["data-dir", "run-id", "client-request-id", "intent"]);
     const runId = optionalString(flags, "run-id");
@@ -720,7 +937,7 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     const result = await ipcCall(paths.clientSocket, "run.stop", payload, { timeoutMs: 30_000 });
     return emitJson(flags, result, JSON.stringify(result, null, 2));
   }
-  throw new UsageError("用法: zbridge run <start|get|events|result|stop> …");
+  throw new UsageError("用法: zbridge run <start|get|events|result|apply|stop> …");
 }
 
 export async function runCommand(positional: readonly string[], flags: ParsedArgs["flags"]): Promise<CommandResult> {

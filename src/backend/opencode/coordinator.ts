@@ -23,6 +23,7 @@ import type {
 import type { IsoTimestamp, Principal } from "../../contracts/common.ts";
 import { ZBridgeError } from "../../contracts/errors.ts";
 import type { ApprovalId, RunId } from "../../contracts/ids.ts";
+import type { InputAnswer, QuestionSchema } from "../../contracts/input.ts";
 import { payloadHash } from "../../contracts/json.ts";
 import type { Approval, Run, RunState, WorkspaceProfile } from "../../contracts/index.ts";
 import { isTerminalRunState } from "../../contracts/run.ts";
@@ -47,6 +48,15 @@ export interface CoordinatorOptions {
   readonly approvalTimeoutMs?: number;
   readonly now?: () => IsoTimestamp;
   readonly onWarning?: (message: string) => void;
+  /**
+   * OC-10-03：run 收敛前的观察钩子（此时 run 仍是 running）。
+   * 用于把模型输出里的受控补丁落成提议——必须在 completed 之前，
+   * 否则 `proposeOperation` 会以「终态 run」拒绝。
+   * 钩子抛错只记 warning，不影响终态与结果落库。
+   */
+  readonly onBeforeTerminal?: (runId: RunId, text: string) => void;
+  readonly requestInput?: (runId: RunId, question: QuestionSchema) => Promise<InputAnswer | "unsupported">;
+  readonly cancelInput?: (runId: RunId) => void;
 }
 
 export interface CoordinatorInput {
@@ -101,6 +111,17 @@ export class OpenCodeRunCoordinator {
     this.options.onWarning?.(message);
   }
 
+  /** 收敛前钩子：异常只记 warning，不改变已经确定的终态。 */
+  private notifyBeforeTerminal(runId: RunId, text: string | null): void {
+    const hook = this.options.onBeforeTerminal;
+    if (hook === undefined || text === null || text.length === 0) return;
+    try {
+      hook(runId, text);
+    } catch (error) {
+      this.warn(`pre-terminal hook failed: ${runId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   /** 从 queued/starting 走到某个中间或终态（completed 除外）。 */
   private driveTo(runId: RunId, target: RunState, payload: Record<string, string | number | boolean | null> = {}): Run {
     let run = this.store.runs.require(runId);
@@ -108,7 +129,8 @@ export class OpenCodeRunCoordinator {
     const path = pathFor(target);
     // 已经走到路径中段时从下一跳继续，不能把 stopping/draining 拉回 running。
     const currentIndex = path.indexOf(run.state);
-    const ordered = currentIndex < 0 ? path : path.slice(currentIndex + 1);
+    const ordered = currentIndex >= 0 ? path.slice(currentIndex + 1)
+      : (run.state === "waiting_input" || run.state === "waiting_approval") && path[1] === "stopping" ? path.slice(1) : path;
     for (const step of ordered) {
       if (run.state === step) continue;
       if (isTerminalRunState(run.state)) return run;
@@ -155,7 +177,6 @@ export class OpenCodeRunCoordinator {
             this.appendEvent(input.runId, "run.warning", { code: "STDERR", tail: truncate(event.tail, 512) });
             return;
           case "input_requested":
-            this.driveTo(input.runId, "waiting_input");
             return;
           case "approval_requested": {
             this.driveTo(input.runId, "waiting_approval", { requestKind: event.request.requestKind });
@@ -183,9 +204,12 @@ export class OpenCodeRunCoordinator {
         this.driveTo(input.runId, "running");
         return answer;
       },
-      requestInput: async () => {
+      requestInput: (question) => {
+        this.driveTo(input.runId, "running");
+        if (this.options.requestInput !== undefined) return this.options.requestInput(input.runId, question);
         this.driveTo(input.runId, "waiting_input");
-        return "unsupported";
+        this.driveTo(input.runId, "running");
+        return Promise.resolve("unsupported");
       },
     };
   }
@@ -247,10 +271,11 @@ export class OpenCodeRunCoordinator {
     } else if (answer.decision === "channel_lost") {
       this.expire(approvalId, "channel_lost");
     } else {
+      const payload = { decision: answer.decision, ...(answer.actor === "operator" ? {} : { actor: answer.actor }) };
       try {
         // 本地记录失败（含已过期）时，这个许可已经不可信：绝不能发给后端。
-        this.store.recordLocalApprovalDecision(approvalId, answer.decision, this.now());
-        this.appendEvent(runId, "run.approval_decided", { decision: answer.decision });
+        this.store.recordLocalApprovalDecision(approvalId, answer.decision, this.now(), answer.actor);
+        this.appendEvent(runId, "run.approval_decided", payload);
       } catch (error) {
         // OC-04：operator 队列在返回答案**之前**已经把同一决策落库时，
         // 这里按幂等成功处理（不能把真实 allow_once 变成 channel_lost）。
@@ -258,13 +283,13 @@ export class OpenCodeRunCoordinator {
         const expectedState = answer.decision === "allow_once" ? "approved" : "denied";
         const recorded = this.store.approvals.get(approvalId);
         const alreadyRecorded =
-          recorded !== null && recorded.state === expectedState && recorded.decisionActor === "operator";
+          recorded !== null && recorded.state === expectedState && recorded.decisionActor === answer.actor;
         if (!alreadyRecorded) {
           this.warn(`approval_record_failed: ${error instanceof ZBridgeError ? error.code : "unknown"}`);
           this.expire(approvalId, "channel_lost");
           return { decision: "channel_lost", actor: "channel_lost" };
         }
-        this.appendEvent(runId, "run.approval_decided", { decision: answer.decision });
+        this.appendEvent(runId, "run.approval_decided", payload);
       }
     }
     return answer;
@@ -330,6 +355,7 @@ export class OpenCodeRunCoordinator {
       },
       onConfirmed: (messageId: string) => {
         store.markDispatchConfirmed(attemptId, { backendMessageId: messageId, at: this.now() });
+        if (store.runs.require(run.runId).state === "starting") this.driveTo(run.runId, "running");
       },
       onRejected: () => {
         store.markDispatchNotSent(attemptId, { at: this.now(), detail: "后端明确拒绝提交（HTTP 4xx）" });
@@ -375,6 +401,8 @@ export class OpenCodeRunCoordinator {
       return this.report(input.runId, attemptId, "unknown", false, null, [
         `adapter_exception: ${error instanceof ZBridgeError ? error.code : "unknown"}`,
       ], error instanceof ZBridgeError ? { code: error.code, message: error.message } : { code: "BACKEND_UNAVAILABLE", message: "adapter 异常" });
+    } finally {
+      this.options.cancelInput?.(input.runId);
     }
 
     // 2) dispatch 证据链
@@ -471,6 +499,8 @@ export class OpenCodeRunCoordinator {
     const result = this.buildResultClaims(turn);
 
     if (kind === "completed") {
+      // OC-10-03：补丁提议必须在 run 进入终态之前落库。
+      this.notifyBeforeTerminal(runId, turn.outcome.agentReported);
       this.driveTo(runId, "draining", { outcome: "completed" });
       try {
         this.store.completeRunWithResult(runId, result, { at: this.now() });
@@ -560,7 +590,7 @@ export class OpenCodeRunCoordinator {
       return { confirmed: true, method: "none", settledAt: this.now(), detail: "尚未派发，直接取消" };
     }
     this.driveTo(run.runId, "stopping", { intent: input.intent });
-    const outcome = await this.adapter.stop({
+    const stopping = this.adapter.stop({
       runId: run.runId,
       session: {
         backendSessionId: session.backendSessionId,
@@ -570,6 +600,8 @@ export class OpenCodeRunCoordinator {
       intent: input.intent,
       graceMs: input.graceMs,
     });
+    this.options.cancelInput?.(input.runId);
+    const outcome = await stopping;
     if (outcome.confirmed) {
       const target: RunState = input.intent === "interrupt" ? "interrupted" : "cancelled";
       this.driveTo(run.runId, target, { stopMethod: outcome.method });

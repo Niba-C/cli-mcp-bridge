@@ -6,8 +6,7 @@
  * 属 OC-05，本文件不实现。
  *
  * 边界（诚实声明）：
- * - 同 macOS 用户进程可以连上 operator socket、读取 worker 的 OPENCODE_SERVER_PASSWORD：
- *   本项**没有**建立 OS 级控制通道隔离，真实 edit 保持禁用，也不接受任何参数开启；
+ * - OpenCode 原生写入预览仅由本地工作区配置开启，使用独占的 Seatbelt worker；
  * - daemon 只回收自己启动、且身份确认的 worker/后代；证据不足一律 unknown 并阻塞会话。
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,6 +18,7 @@ import { pinnedServeCommand } from "../backend/opencode/worker.ts";
 import { ensureBackendRuntime, hasBackendRuntime, registerBackendRuntime } from "../backend/registry.ts";
 import { CodebuddyAdapter } from "../backend/codebuddy/adapter.ts";
 import { QoderAdapter } from "../backend/qoder/adapter.ts";
+import { QODER_LIVE_SESSION_PREFIX } from "../backend/qoder/protocol.ts";
 import { SdkRunCoordinator } from "../backend/registry.ts";
 import { OpenCodeRunCoordinator } from "../backend/opencode/coordinator.ts";
 import {
@@ -28,26 +28,51 @@ import {
   LEGACY_MODEL_REF,
   type ModelGate,
 } from "../backend/opencode/profile.ts";
-import type { BackendModelSelection, BackendSessionRef } from "../contracts/backend.ts";
+import type {
+  BackendModelSelection,
+  BackendSessionRef,
+  ControlChannelIsolationStatus,
+} from "../contracts/backend.ts";
+import type { ApprovalDecision, ApprovalSummary } from "../contracts/approval.ts";
+import type { InputAnswer } from "../contracts/input.ts";
+import type { AutomaticOperations } from "../contracts/tools.ts";
+import {
+  PATCH_EXECUTION,
+  nativeApprovalCapability,
+  type BackendExecutionCapability,
+  type ExecutionCapabilitySummary,
+} from "../contracts/operation.ts";
 import { CONTRACT_VERSION, OPENCODE_ADAPTER_ID, OPENCODE_PINNED_VERSION, type BackendId } from "../contracts/version.ts";
+import {
+  buildWorkerIsolationPolicy,
+  controlChannelIsolationStatus,
+  resolveIsolationRuntime,
+  writeIsolationProfile,
+} from "../core/seatbelt.ts";
 import type { ProductConfig } from "../contracts/config.ts";
 import { backendEntryFingerprint, privateFileDigest, providerEntriesDigest } from "../core/config-fingerprint.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
 import { payloadHash } from "../contracts/json.ts";
 import { assertWorkspaceAllowed, type Principal } from "../contracts/common.ts";
-import { newId, isId, type ArtifactId, type PrincipalId, type WorkspaceId, type RunId, type SessionId } from "../contracts/ids.ts";
+import { newId, isId, type ArtifactId, type InputRequestId, type PrincipalId, type WorkspaceId, type RunId, type SessionId } from "../contracts/ids.ts";
 import type { IsoTimestamp } from "../contracts/common.ts";
 import { isTerminalRunState, type RunSnapshot } from "../contracts/run.ts";
 import type { Run } from "../contracts/run.ts";
-import type { ResultManifest } from "../storage/types.ts";
-import type { WorkspaceSummary } from "../contracts/workspace.ts";
-import { ArtifactManager } from "./artifacts.ts";
+import type { ResultManifest, SessionRecord } from "../storage/types.ts";
+import type { WorkspaceProfile, WorkspaceSummary } from "../contracts/workspace.ts";
+import { ArtifactManager, type WorkspacePatchHandoffTarget } from "./artifacts.ts";
+import { WORKSPACE_PATCH_LABEL } from "../core/workspace-patch.ts";
 import { BridgeStore } from "../storage/store.ts";
 import { DaemonApprovalQueue, type ApprovalListItem } from "./approvals.ts";
+import { decideCodebuddyToolApproval, decideOpencodeToolApproval, decideOperationApproval } from "./automatic-approval.ts";
+import { ControlledCommandService } from "./controlled-commands.ts";
 import { IpcServer } from "./ipc.ts";
 import { resolveDaemonPaths, type DaemonPaths } from "./layout.ts";
 import { ensureDaemonDir, InstanceLock, processIdentity } from "./lock.ts";
 import { reclaimWorkerRecord, verifyOwnership, type OwnershipVerdict } from "./ownership.ts";
+import { OperationService, OPERATION_POLICY_VERSION, projectOperation } from "./operations.ts";
+import { patchInstruction } from "../contracts/patch.ts";
+import { RunInputs } from "./run-inputs.ts";
 import { Scheduler, type QueuedView, type RuntimeHandle, type StopReport } from "./scheduler.ts";
 import { WorkspaceManager, type RegistrationResult } from "./workspacemgr.ts";
 
@@ -101,6 +126,11 @@ export interface BackendStatusSummary {
   readonly configuredVersion: string;
   /** 运行时实际观测到的版本；没有证据时为 null。 */
   readonly observedVersion: string | null;
+  /**
+   * OC-10：该后端自身的执行能力（按后端声明，不共用全局布尔值）。
+   * 结构就位但未开放时仍为 review-only，调用方不能据此推断已可编辑。
+   */
+  readonly execution: BackendExecutionCapability;
 }
 
 /** 本机管理状态：只在 operator 通道返回，包含无凭据的加载摘要。 */
@@ -117,6 +147,8 @@ export interface BackendManagementStatus extends BackendStatusSummary {
 }
 
 export interface ManagementStatus extends DaemonStatus {
+  readonly activeCommandOperationId: string | null;
+  readonly activeCommandOperationIds: readonly string[];
   readonly loadedConfigPath: string | null;
   readonly backendDetails: readonly BackendManagementStatus[];
   readonly overrides: {
@@ -133,12 +165,20 @@ export interface DaemonStatus {
   readonly serviceEpoch: number;
   readonly serverEpoch: number | null;
   readonly activeRunId: RunId | null;
+  readonly activeRunIds: readonly RunId[];
   readonly queue: readonly QueuedView[];
   readonly pendingApprovals: number;
   readonly workspaces: number;
   readonly sessions: number;
   readonly editEnabled: false;
-  readonly controlChannelIsolation: "unverified";
+  readonly controlChannelIsolation: ControlChannelIsolationStatus;
+  /**
+   * OC-10：产品整体执行能力。三后端的细节在 `backends[].execution`。
+   *
+   * `editEnabled` 是正式原生编辑能力的历史兼容字段。受控补丁和 OpenCode 写入预览
+   * 有各自的准入条件，正式能力由 `execution.edit` 声明。
+   */
+  readonly execution: ExecutionCapabilitySummary;
   readonly lastRecovery: RecoverySummary | null;
   /** OC-05：gateway capabilities 需要的受控上限（timeoutMs 校验等）。 */
   readonly limits: {
@@ -180,10 +220,14 @@ export interface RecoverySummary {
   readonly notes: readonly string[];
 }
 
-interface WorkspaceRuntime {
+interface OpencodeRuntime {
   handle: RuntimeHandle | null;
-  readonly workspaceId: WorkspaceId;
   generation: number;
+  closing?: Promise<void>;
+}
+
+interface WorkspaceRuntime extends OpencodeRuntime {
+  readonly workspaceId: WorkspaceId;
   /** 登记产物的工作副本根；SDK worker 的 cwd 来源（OC-09）。 */
   copyRoot: string | null;
 }
@@ -201,6 +245,20 @@ export class Daemon {
   private readonly entryFingerprints = new Map<BackendId, string>();
   private readonly privateConfigDigests = new Map<BackendId, string | null>();
   private readonly loadedProviderDigest: string | null;
+  /**
+   * OC-10-05：工具执行隔离的**前提**（配置要求隔离 ∧ 本机 Seatbelt 确实可应用）。
+   *
+   * 它只是前提，不是结论：对外状态由 `controlChannelIsolationStatus()` 结合
+   * 实际启动结果得出——配了 `auto` 不等于隔离生效。
+   */
+  private readonly isolation: { readonly enforced: boolean; readonly reason: string | null };
+  /**
+   * 实际启动结果：worker 是否真的在沙箱内就绪过。
+   *
+   * 记录点必须是「worker 已就绪」而不是「profile 已生成」——profile 生成后
+   * 仍可能因为 CLI 在 `(deny default)` 下起不来而永远没有 ready。
+   */
+  private readonly isolationLaunches = { sandboxed: 0, unsandboxed: 0 };
   private store: BridgeStore | null = null;
   private serviceEpoch = 0;
   private principalIdValue: PrincipalId | null = null;
@@ -209,7 +267,12 @@ export class Daemon {
   private approvals: DaemonApprovalQueue | null = null;
   private scheduler: Scheduler | null = null;
   private artifacts: ArtifactManager | null = null;
+  private runInputs: RunInputs | null = null;
+  /** OC-10-03：受控补丁的提议／批准／应用服务（不碰 worker，只碰工作副本与库）。 */
+  private operationService: OperationService | null = null;
+  private controlledCommands: ControlledCommandService | null = null;
   private readonly runtimes = new Map<WorkspaceId, WorkspaceRuntime>();
+  private readonly editRuntimes = new Map<SessionId, OpencodeRuntime>();
   /** OC-09：SDK 后端运行时按产品会话独立（key = backendId:sessionId）。 */
   private readonly sdkRuntimes = new Map<string, { readonly handle: RuntimeHandle; workspaceId: WorkspaceId; generation: number }>();
   private lastRecovery: RecoverySummary | null = null;
@@ -225,6 +288,9 @@ export class Daemon {
     this.options = options;
     this.paths = resolveDaemonPaths(options.dataRoot);
     this.lock = new InstanceLock(this.paths.lockFile);
+    // OC-10-05：配置要求隔离时才探测 Seatbelt。探测失败时保留 review 路径，
+    // 拒绝写入预览，状态保持 unverified。
+    this.isolation = resolveIsolationRuntime(options.config.isolation.mode);
     // OC-09：配置是 v3 三后端结构（v2 输入已在读取边界内存规范化）。
     // OpenCode 项可缺失：只启用 CodeBuddy/Qoder 的实例不要求 OpenCode 可执行文件
     // 或供应商配置；缺失时 opencode 选择由 assertBackendSelectable 明确拒绝。
@@ -283,6 +349,7 @@ export class Daemon {
       const dbDir = join(this.paths.dataRoot, "data");
       ensureDaemonDir(dbDir);
       this.store = BridgeStore.open(join(dbDir, "opencode-bridge.sqlite"));
+      this.runInputs = new RunInputs(this.store);
       const service = this.store.beginService({ pid: process.pid });
       this.serviceEpoch = service.serviceEpoch;
       this.principalIdValue = this.ensurePrincipal();
@@ -295,13 +362,46 @@ export class Daemon {
           copyRoot: registration.workspace.copyRoot ?? null,
         });
       }
-      this.approvals = new DaemonApprovalQueue(this.store);
+      this.approvals = new DaemonApprovalQueue(this.store, ({ summary }) => this.automaticToolDecision(summary));
       ensureDaemonDir(this.paths.artifactsDir);
       this.artifacts = new ArtifactManager(this.store, this.paths.artifactsDir, this.options.config.limits);
+      this.controlledCommands = new ControlledCommandService({
+        store: this.store, artifacts: this.artifacts, dataRoot: this.paths.dataRoot,
+        daemonDir: this.paths.daemonDir, serviceEpoch: this.serviceEpoch,
+        configFor: (backendId, workspaceId) => {
+          if (!this.isolation.enforced) return [];
+          const workspace = this.requireStore().workspaces.require(workspaceId);
+          const declared = this.options.config.workspaces.find((entry) => entry.id === workspace.name)?.commandPreview ?? [];
+          return declared.filter((entry) => (entry.backend ?? "opencode") === backendId);
+        },
+        toolsFor: (backendId, workspaceId) => this.commandTools(backendId, this.requireStore().workspaces.require(workspaceId).name),
+        reserveSlot: (runId) => this.requireScheduler().reserveCommandSlot(runId),
+        onEvent: this.options.onEvent,
+      });
+      // OC-10-03：operations 服务在 scheduler 之前建立（scheduler 的旧实例由闭包延迟读取）。
+      this.operationService = new OperationService({
+        store: this.store,
+        artifacts: this.artifacts,
+        isWorkspaceBusy: (workspaceId, ownRunId) => this.scheduler?.isWorkspaceBusy(workspaceId, ownRunId) ?? false,
+        policyVersion: OPERATION_POLICY_VERSION,
+        commands: this.controlledCommands,
+        onEvent: (message) => this.options.onEvent?.(`operations: ${message}`),
+      });
       this.registerSdkBackendRuntimes();
       this.scheduler = this.buildScheduler();
       // 恢复必须先于任何监听：旧 worker 收敛完成、unknown 全部落账后才开始服务。
       this.lastRecovery = await this.recover();
+      this.store.cancelPendingApprovalsOnRestart();
+      // 崩溃可能停在「文件已写、回执未落」的位置：这类记录是 unknown（带 executing 标记），
+      // 不能被当成 approved 继续执行，也不能自动猜结论——只提示，由 operator 走 verify 收敛。
+      const unresolvedOps = this.operationService.listUnresolved();
+      if (unresolvedOps.length > 0) {
+        this.options.onEvent?.(
+          `operations: 存在 ${unresolvedOps.length} 条未核对的操作（${unresolvedOps
+            .map((item) => item.operationId)
+            .join(",")}），需 zbridge operator verify 收敛后才允许应用同工作区的新操作`,
+        );
+      }
       await this.clientServer.start();
       await this.operatorServer.start();
       this.running = true;
@@ -325,22 +425,93 @@ export class Daemon {
         defaultBackendId: () => this.options.config.defaultBackend,
         assertBackendSelectable: (backendId) => this.assertBackendSelectable(backendId),
       },
+      assertProfileAllowed: (backendId, workspaceId, profile) => this.assertProfileAllowed(backendId, workspaceId, profile),
+      assertAutomaticOperationsAllowed: (backendId, workspaceId, profile, requested) =>
+        this.assertAutomaticOperationsAllowed(backendId, workspaceId, profile, requested),
+      assertQoderLiveSession: (session) => this.assertQoderLiveSession(session),
       runtime: {
         ensure: (backendId, workspaceId, generation, sessionId) => this.ensureRuntime(backendId, workspaceId, generation, sessionId),
         prepareSession: (handle, sessionId, model) => this.prepareSession(handle, sessionId, model),
         beforeDispatch: (_handle, runId) => this.captureRunBaseline(runId),
         onRunSettled: (handle, runId) => this.onRunSettled(handle, runId),
+        captureArtifacts: (runId) => this.captureArtifacts(runId),
         closeAll: async () => this.closeRuntimes(),
       },
       limits: {
         activeRuns: this.options.config.limits.activeRuns,
         queueTtlMs: this.options.config.limits.queueTtlMs,
         runTimeoutMs: this.options.config.limits.runTimeoutMs,
-        queueCapacity: 20,
+        queueCapacity: this.options.config.limits.queuedRuns,
         stopGraceMs: 3_000,
       },
       onEvent: this.options.onEvent,
+      // OC-10-03：受控补丁协议说明随派发注入；受理回执的 requestHash 不含这段文本。
+      patchPrompt: patchInstruction(),
+      commandPrompt: (backendId, workspaceId, requested) => this.controlledCommands?.instruction(backendId, workspaceId, requested?.temporaryCommand) ?? "",
+      onCompleted: async (runId, context, requested) => {
+        if (requested === undefined) return;
+        const run = store.runs.require(runId);
+        if (run.backendId === "qoder" || !this.isolation.enforced) return;
+        const session = store.sessions.require(run.sessionId);
+        const workspace = store.workspaces.require(session.workspaceId);
+        const policy = this.options.config.workspaces.find((entry) => entry.id === workspace.name)?.[`${run.backendId}AutoApproval`];
+        await this.requireOperationService().applyAutomatic(runId, (record) => decideOperationApproval(policy, record, requested), context);
+      },
     });
+  }
+
+  private assertAutomaticOperationsAllowed(
+    backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile, requested: AutomaticOperations,
+  ): void {
+    const workspace = this.requireStore().workspaces.require(workspaceId);
+    const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
+    if (backendId === "qoder" || !this.isolation.enforced || config === undefined) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "本轮自动应用需要 OpenCode 或 CodeBuddy 的隔离工作区");
+    }
+    if ((requested.patch === true || requested.commandId !== undefined) && config[`${backendId}AutoApproval`] === undefined) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "本轮自动应用需要为所选后端配置工作区自动审批规则");
+    }
+    if (requested.patch === true && profile !== "review") {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "受控补丁提议使用 review 会话");
+    }
+    if (requested.commandId !== undefined &&
+      !config.commandPreview?.some((entry) => (entry.backend ?? "opencode") === backendId && entry.id === requested.commandId)) {
+      throw new ZBridgeError("INVALID_ARGUMENT", "指定的命令没有在当前工作区登记给所选后端");
+    }
+    if (requested.temporaryCommand !== undefined &&
+      !config[`${backendId}CommandTools`]?.some((tool) => tool.id === requested.temporaryCommand?.tool)) {
+      throw new ZBridgeError("INVALID_ARGUMENT", "临时命令的工具未在当前工作区登记");
+    }
+  }
+
+  private automaticToolDecision(approval: ApprovalSummary): ApprovalDecision | null {
+    if (!this.isolation.enforced) return null;
+    const store = this.requireStore();
+    const run = store.runs.require(approval.runId);
+    if (run.backendId === "qoder") return null;
+    const workspace = store.workspaces.require(approval.workspaceId);
+    const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
+    if (config?.[`${run.backendId}AutoApproval`] === undefined || workspace.copyRoot === null) return null;
+    return run.backendId === "opencode" ? decideOpencodeToolApproval(config, run.profile, approval)
+      : decideCodebuddyToolApproval(config, workspace.copyRoot, run.profile, approval);
+  }
+
+  /** OC-10-03：补丁提议的摄入钩子，供两个 coordinator 在 run 收敛前调用。 */
+  private intakePatchText(runId: RunId, text: string, allowPatch = true): void {
+    const service = this.operationService;
+    if (service === null) return;
+    // 拒绝原因已由 service 自己写成事件；这里不再重复记录，只保证异常不外泄。
+    try {
+      if (allowPatch) service.intakeFromText(runId, text);
+    } catch (error) {
+      this.options.onEvent?.(`patch intake failed: ${runId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      this.controlledCommands?.intake(runId, text);
+    } catch (error) {
+      const code = error instanceof ZBridgeError ? error.code : "command_precheck_failed";
+      this.options.onEvent?.(`command intake rejected: ${runId}: ${code}`);
+    }
   }
 
   private cleanupAfterFailedStart(): void {
@@ -457,8 +628,12 @@ export class Daemon {
    * worker 换代时复用同一目录：这是「同数据目录重启后 load 旧 backendSession」
    * 的前提（OC-03 已验证）；审批与派发仍按 serverEpoch 隔离，不会跨代复用在途状态。
    */
-  private runDirFor(workspaceId: WorkspaceId): string {
-    return join(this.paths.dataRoot, "backend", `ws-${workspaceId}`);
+  private runDirFor(workspaceId: WorkspaceId, editSessionId?: SessionId): string {
+    return join(this.paths.dataRoot, "backend", editSessionId === undefined ? `ws-${workspaceId}` : `edit-${editSessionId}`);
+  }
+
+  private opencodeRuntimes(): OpencodeRuntime[] {
+    return [...this.runtimes.values(), ...this.editRuntimes.values()];
   }
 
   /** 只保留允许列表覆盖的供应商（登记集合）；顺序稳定，凭据不离开本进程与受控运行目录。 */
@@ -472,14 +647,14 @@ export class Daemon {
     );
   }
 
-  private backendCommand(): WorkerCommand {
+  private backendCommand(testLog = this.paths.backendLog): WorkerCommand {
     if (this.options.testBackendCommand !== undefined) {
       return {
         executable: process.execPath,
         args: [
           this.options.testBackendCommand.fixturePath,
           "--log",
-          this.paths.backendLog,
+          testLog,
           "--scenario",
           this.options.testBackendCommand.scenario,
         ],
@@ -538,20 +713,41 @@ export class Daemon {
       if (backendId === "codebuddy") {
         const executable = entry.adapter === "codebuddy-sdk" ? entry.executable : "";
         registerBackendRuntime("codebuddy", async (context) => {
-          const server = this.requireStore().beginServerInstance({
+          if (!isId("session", context.sessionId)) throw new ZBridgeError("INVALID_ARGUMENT", "CodeBuddy 会话 ID 不合法");
+          const store = this.requireStore();
+          const session = store.sessions.require(context.sessionId);
+          const strictNativeWriteApprovals = session.profile === "edit";
+          const workspace = store.workspaces.require(session.workspaceId);
+          const workspaceConfig = this.options.config.workspaces.find((item) => item.id === workspace.name);
+          const server = store.beginServerInstance({
             serviceEpoch: this.serviceEpoch,
             backendId: "codebuddy",
             runDir: null,
           });
+          const sessionStateRoot = join(stateDir, `ses-${context.sessionId}`);
+          const sessionWorkspaceRoot = this.workspaceRootFor(context.workspaceId);
+          const sandboxProfile = this.sandboxProfileFor(
+            `codebuddy-${context.sessionId}`,
+            sessionWorkspaceRoot,
+            sessionStateRoot,
+          );
           const adapter = new CodebuddyAdapter({
             executable,
-            stateRoot: join(stateDir, `ses-${context.sessionId}`),
-            workspaceRoot: this.workspaceRootFor(context.workspaceId),
+            stateRoot: sessionStateRoot,
+            workspaceRoot: sessionWorkspaceRoot,
+            sandboxProfile,
             serverEpoch: server.serverEpoch,
+            approvalMode: entry.adapter === "codebuddy-sdk" ? entry.approvals.mode : "operator",
+            strictNativeWriteApprovals,
+            allowNativeWrite: strictNativeWriteApprovals && workspaceConfig?.codebuddyWritePreview === true,
+            allowNativeDelete: strictNativeWriteApprovals && workspaceConfig?.codebuddyNativeDeletePreview === true,
+            allowStaticPreauthorization: this.isolation.enforced && workspaceConfig?.codebuddyAutoApproval !== undefined,
             approvalTimeoutMs: this.options.config.limits.approvalTimeoutMs,
             ...(testSdkModuleId === undefined ? {} : { sdkModuleId: testSdkModuleId }),
             ...(this.options.testSdkDeadlineGraceMs === undefined ? {} : { deadlineGraceMs: this.options.testSdkDeadlineGraceMs }),
             onWorkerSpawned: (info) => {
+              // ready 才回调：走到这里说明 worker 真的在沙箱里起来了（否则 sandbox-exec 直接失败）。
+              this.noteIsolationLaunch(sandboxProfile !== null);
               this.requireStore().recordWorkerStart({
                 serverEpoch: server.serverEpoch,
                 serviceEpoch: this.serviceEpoch,
@@ -579,10 +775,13 @@ export class Daemon {
               }
             },
           });
-          const store = this.requireStore();
           return {
             adapter,
-            coordinator: new SdkRunCoordinator(adapter, store, this.approvals, "oc09-sdk-v1", (message) => this.options.onEvent?.(message)),
+            coordinator: new SdkRunCoordinator(adapter, store, this.approvals, "oc09-sdk-v1", (message) => this.options.onEvent?.(message), {
+              onBeforeTerminal: (runId, text) => this.intakePatchText(runId, text, !strictNativeWriteApprovals),
+              requestInput: (runId, question) => this.requireRunInputs().wait(runId, question),
+              cancelInput: (runId) => this.runInputs?.cancel(runId),
+            }),
             serverEpoch: server.serverEpoch,
           };
         });
@@ -591,22 +790,47 @@ export class Daemon {
         const executable = qoderEntry?.executable ?? "";
         const authFile = qoderEntry !== null && qoderEntry.auth.mode === "credential-file" ? qoderEntry.auth.file : null;
         registerBackendRuntime("qoder", async (context) => {
+          if (!isId("session", context.sessionId)) throw new ZBridgeError("INVALID_ARGUMENT", "Qoder 会话 ID 不合法");
+          const store = this.requireStore();
+          const session = store.sessions.require(context.sessionId);
+          const workspace = store.workspaces.require(session.workspaceId);
+          const workspaceConfig = this.options.config.workspaces.find((item) => item.id === workspace.name);
+          const nativeWritePreview = session.profile === "edit" && workspaceConfig?.qoderWritePreview === true;
+          const nativeDeletePreview = session.profile === "edit" && workspaceConfig?.qoderNativeDeletePreview === true;
+          const ephemeralReview = session.profile === "review" && session.backendSessionId === null &&
+            workspaceConfig?.commandPreview?.some((item) => item.backend === "qoder") === true;
           const server = this.requireStore().beginServerInstance({
             serviceEpoch: this.serviceEpoch,
             backendId: "qoder",
             runDir: null,
           });
+          const sessionStateRoot = join(stateDir, `ses-${context.sessionId}`);
+          const sessionWorkspaceRoot = this.workspaceRootFor(context.workspaceId);
+          const sandboxProfile = this.sandboxProfileFor(
+            `qoder-${context.sessionId}`,
+            sessionWorkspaceRoot,
+            sessionStateRoot,
+          );
           const adapter = new QoderAdapter({
             executable,
-            stateRoot: join(stateDir, `ses-${context.sessionId}`),
-            workspaceRoot: this.workspaceRootFor(context.workspaceId),
+            stateRoot: sessionStateRoot,
+            workspaceRoot: sessionWorkspaceRoot,
+            sandboxProfile,
             serverEpoch: server.serverEpoch,
+            // OC-10-04：配置层已拒绝未验证的组合；这里再取一次已验证值。
+            approvalMode: qoderEntry?.approvals.mode ?? "operator",
             authFile,
             authMode: qoderEntry?.auth.mode ?? "credential-file",
+            nativeWritePreview,
+            nativeDeletePreview,
+            ephemeralReview,
+            ...((nativeWritePreview || nativeDeletePreview) && workspaceConfig?.qoderLiveSessionPreview === true
+              ? { liveSessionPreview: { idleMs: this.options.config.limits.idleWorkerMs } } : {}),
             approvalTimeoutMs: this.options.config.limits.approvalTimeoutMs,
             ...(testSdkModuleId === undefined ? {} : { sdkModuleId: testSdkModuleId }),
             ...(this.options.testSdkDeadlineGraceMs === undefined ? {} : { deadlineGraceMs: this.options.testSdkDeadlineGraceMs }),
             onWorkerSpawned: (info) => {
+              this.noteIsolationLaunch(sandboxProfile !== null);
               this.requireStore().recordWorkerStart({
                 serverEpoch: server.serverEpoch,
                 serviceEpoch: this.serviceEpoch,
@@ -617,6 +841,16 @@ export class Daemon {
                 runDir: stateDir,
                 backendId: "qoder",
               });
+            },
+            onObservedDescendants: (pids) => {
+              const descendants = pids.map((pid) => ({ pid, identity: processIdentity(pid) }))
+                .filter(({ identity }) => identity !== null);
+              if (descendants.length === 0) return;
+              try {
+                store.recordWorkerDescendants(server.serverEpoch, descendants);
+              } catch (error) {
+                this.options.onEvent?.(`qoder worker descendants not recorded: ${error instanceof Error ? error.message : String(error)}`);
+              }
             },
             onWorkerExited: (info) => {
               try {
@@ -634,10 +868,11 @@ export class Daemon {
               }
             },
           });
-          const store = this.requireStore();
           return {
             adapter,
-            coordinator: new SdkRunCoordinator(adapter, store, this.approvals, "oc09-sdk-v1", (message) => this.options.onEvent?.(message)),
+            coordinator: new SdkRunCoordinator(adapter, store, this.approvals, "oc09-sdk-v1", (message) => this.options.onEvent?.(message), {
+              onBeforeTerminal: (runId, text) => this.intakePatchText(runId, text, session.profile === "review"),
+            }),
             serverEpoch: server.serverEpoch,
           };
         });
@@ -653,6 +888,87 @@ export class Daemon {
       throw new ZBridgeError("BACKEND_UNAVAILABLE", "工作副本缺失，无法创建 SDK worker");
     }
     return copyRoot;
+  }
+
+  /**
+   * 为一个会话生成隔离 profile，返回落盘路径；未启用隔离时返回 null。
+   *
+   * 落点在 `<dataRoot>/daemon/isolation/`：该目录对被隔离进程既不可读也不可写，
+   * 所以沙箱里的工具改不了自己下一轮的规则。文件名用会话 id，可回溯到具体会话。
+   *
+   * `stateRoot` 必须是**本会话**的状态目录：可写范围按会话收窄，否则同一 daemon
+   * 下 A 会话的工具能改写 B 会话的绑定／会话状态。
+   */
+  private sandboxProfileFor(
+    key: string,
+    workspaceRoot: string,
+    stateRoot: string,
+    options: {
+      readonly extraWritable?: readonly string[];
+      readonly extraDenyWrite?: readonly string[];
+      readonly denyLoopbackOutbound?: boolean;
+    } = {},
+  ): string | null {
+    if (!this.isolation.enforced) return null;
+    const dir = join(this.paths.daemonDir, "isolation");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const policy = buildWorkerIsolationPolicy({
+      dataRoot: this.paths.dataRoot,
+      workspaceRoot,
+      stateRoot,
+      extraWritable: options.extraWritable,
+      denyLoopbackOutbound: options.denyLoopbackOutbound,
+      // 实际加载的配置与供应商文件可能被 --config／--provider-config 放到任意位置，
+      // 固定布局里的 `config/` 目录兜不住它们。
+      configFiles: this.controlPlaneFiles(),
+    });
+    return writeIsolationProfile(join(dir, `${key}.sb`), {
+      ...policy,
+      denyWriteRoots: [...(policy.denyWriteRoots ?? policy.denyReadRoots), ...(options.extraDenyWrite ?? [])],
+    });
+  }
+
+  /** daemon 实际加载的控制面文件（配置本体、供应商文件，后者含密钥）。 */
+  private controlPlaneFiles(): string[] {
+    const files: string[] = [];
+    if (this.options.sourceConfigPath !== undefined) files.push(this.options.sourceConfigPath);
+    if (this.options.sourceProviderConfigPath !== undefined) files.push(this.options.sourceProviderConfigPath);
+    // 未用 --provider-config 时，供应商文件来自配置项；它同样含密钥。
+    const fromConfig = this.opencodeConfig?.providerConfigFile ?? null;
+    if (fromConfig !== null) files.push(fromConfig);
+    return files;
+  }
+
+  /** `daemon.json` 里最后写入的隔离状态；用于「只在变化时重写」。 */
+  private lastWrittenIsolation: "enforced" | "unverified" | null = null;
+
+  /**
+   * 记录一次**实际启动结果**：worker 是否在沙箱内就绪。
+   *
+   * 只统计「要求隔离」时的观测：隔离关闭的正常运行不是「漏隔离」。
+   * 状态变化时同步重写 `daemon.json`——它在启动时写入的是当时的结论
+   * （必然是 `unverified`），若不跟随实际启动结果更新，就会一直停在
+   * 「未验证」，与 status 查询给出的答案不一致。
+   */
+  private noteIsolationLaunch(sandboxed: boolean): void {
+    if (!this.isolation.enforced) return;
+    if (sandboxed) this.isolationLaunches.sandboxed += 1;
+    else this.isolationLaunches.unsandboxed += 1;
+    const status = this.isolationStatus();
+    if (status === this.lastWrittenIsolation) return;
+    try {
+      this.writeRunInfo();
+    } catch (error) {
+      // 落盘失败不能影响 run；status 查询仍给出当前结论。
+      this.options.onEvent?.(
+        `daemon.json 隔离状态更新失败（当前应为 ${status}）: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /** 对外披露的隔离状态（配置前提 + 实际启动结果的合成）。 */
+  private isolationStatus(): "enforced" | "unverified" {
+    return controlChannelIsolationStatus(this.isolation, this.isolationLaunches);
   }
 
   private assertBackendSelectable(backendId: BackendId): void {
@@ -676,22 +992,55 @@ export class Daemon {
     }
   }
 
+  private assertProfileAllowed(backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile): void {
+    if (profile === "review") return;
+    const workspace = this.requireStore().workspaces.require(workspaceId);
+    const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
+    const preview = backendId === "opencode" ? config?.nativeWritePreview === true || config?.opencodeNativeDeletePreview === true
+      : backendId === "codebuddy" ? config?.codebuddyWritePreview === true || config?.codebuddyNativeDeletePreview === true
+        : config?.qoderWritePreview === true || config?.qoderNativeDeletePreview === true;
+    if (preview !== true || !workspace.profiles.includes("edit") ||
+      workspace.copyRoot === null || !this.isolation.enforced) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "原生写入预览需要当前后端的 edit 工作副本、显式配置和可用的 Seatbelt", {
+        details: { profile, backendId, workspaceId },
+      });
+    }
+    this.assertBackendSelectable(backendId);
+  }
+
   private async ensureRuntime(backendId: BackendId, workspaceId: WorkspaceId, workspaceGeneration: number, sessionId: SessionId): Promise<RuntimeHandle> {
+    const session = this.requireStore().sessions.require(sessionId);
+    this.assertProfileAllowed(backendId, workspaceId, session.profile);
     if (backendId === "opencode") {
       if (this.opencodeConfig === null || this.modelGate === null) {
         throw new ZBridgeError("BACKEND_UNAVAILABLE", "OpenCode 未在配置中登记", { details: { backendId } });
       }
-      return this.ensureOpencodeRuntime(workspaceId, workspaceGeneration);
+      return this.ensureOpencodeRuntime(workspaceId, workspaceGeneration, session.profile === "edit" ? sessionId : undefined);
     }
     return this.ensureSdkRuntime(backendId, workspaceId, workspaceGeneration, sessionId);
   }
 
+  /** 无持久化的 Qoder 写入会话只能继续当前 workdir 代际下的原 worker。 */
+  private assertQoderLiveSession(session: SessionRecord): void {
+    const runtime = this.sdkRuntimes.get(`qoder:${session.sessionId}`);
+    if (runtime?.workspaceId !== session.workspaceId || runtime.handle.serverEpoch !== session.serverEpoch ||
+      runtime.generation !== this.requireStore().workspaces.require(session.workspaceId).generation ||
+      !(runtime.handle.adapter instanceof QoderAdapter) || !runtime.handle.adapter.canResumeLiveSession) {
+      throw new ZBridgeError("BACKEND_UNAVAILABLE", "Qoder 会话已结束，请在同一工作区发起新会话", {
+        details: { reason: "qoder_live_session_lost" },
+      });
+    }
+  }
+
   /**
    * OC-09-05：SDK 后端运行时按产品会话独占（key = backendId:sessionId）。
-   * 同会话复用存活 worker（原生上下文本就在 worker/SDK 会话里）；worker 已死
-   * 则关闭旧 adapter 并重建。厂商工厂未注册时明确失败，不改投其它后端。
+   * 已持久化的会话可以更换 worker；无持久化的 Qoder 会话依赖原 worker。
    */
   private async ensureSdkRuntime(backendId: BackendId, workspaceId: WorkspaceId, workspaceGeneration: number, sessionId: SessionId): Promise<RuntimeHandle> {
+    if (backendId === "qoder") {
+      const session = this.requireStore().sessions.require(sessionId);
+      if (session.backendSessionId?.startsWith(QODER_LIVE_SESSION_PREFIX) === true) this.assertQoderLiveSession(session);
+    }
     const key = `${backendId}:${sessionId}`;
     const cached = this.sdkRuntimes.get(key);
     if (cached !== undefined) {
@@ -734,7 +1083,7 @@ export class Daemon {
     return handle;
   }
 
-  private async ensureOpencodeRuntime(workspaceId: WorkspaceId, workspaceGeneration: number): Promise<RuntimeHandle> {
+  private async ensureOpencodeRuntime(workspaceId: WorkspaceId, workspaceGeneration: number, editSessionId?: SessionId): Promise<RuntimeHandle> {
     const store = this.requireStore();
     const opencodeConfig = this.opencodeConfig;
     if (opencodeConfig === null) {
@@ -744,40 +1093,54 @@ export class Daemon {
     if (workspace.copyRoot === null) {
       throw new ZBridgeError("BACKEND_UNAVAILABLE", "工作副本缺失，拒绝启动 worker");
     }
-    const runtime = this.runtimes.get(workspaceId);
-    if (runtime === undefined) {
+    const workspaceConfig = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
+    const registered = this.runtimes.get(workspaceId);
+    if (registered === undefined) {
       throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "workspace 未在本次 daemon 生命周期内登记");
     }
+    const runtime: OpencodeRuntime = editSessionId === undefined ? registered : this.editRuntimes.get(editSessionId) ?? {
+      handle: null,
+      generation: workspaceGeneration,
+    };
     if (runtime.handle !== null && runtime.generation === workspaceGeneration && runtime.handle.adapter.isWorkerAlive) {
       return runtime.handle;
     }
     if (runtime.handle !== null) {
-      // worker 退出或 workspace 重新登记：换新代际。scheduler 保证此刻无活动 run。
-      try {
-        await runtime.handle.adapter.close();
-      } catch {
-        // 旧 worker 已退出的场景 close 可能报 STOP_UNCONFIRMED；新代际继续。
-      }
-      runtime.handle = null;
+      // worker 退出或 workspace 重新登记：先证实旧进程树已停，再启动新代际。
+      await this.closeOpencodeRuntime(runtime, "openCode runtime replaced");
     }
     runtime.generation = workspaceGeneration;
     const server = store.beginServerInstance({ serviceEpoch: this.serviceEpoch, backendId: "opencode", runDir: null });
     const serverEpoch = server.serverEpoch;
-    const runDir = this.runDirFor(workspaceId);
-    const executable = this.backendCommand().executable;
+    const runDir = this.runDirFor(workspaceId, editSessionId);
+    const command = this.backendCommand(this.isolation.enforced ? join(runDir, "backend-requests.jsonl") : this.paths.backendLog);
+    const executable = command.executable;
+    // OpenCode：沙箱只包 serve 树（worker 留在外面才能走 loopback 跟它通信），
+    // 并禁掉沙箱内的 loopback 出站——工具因此用不了 OPENCODE_SERVER_PASSWORD 去调
+    // 后端审批接口（凭据它仍读得到，但通道够不着）。可写范围只有本工作区的 runDir。
+    const sandboxProfile = this.sandboxProfileFor(`opencode-${editSessionId ?? workspaceId}`, workspace.copyRoot, runDir, {
+      denyLoopbackOutbound: true,
+      ...(editSessionId === undefined ? {} : { extraDenyWrite: [join(runDir, "opencode.json")] }),
+    });
     const adapter = new OpenCodeHttpAdapter({
       executable,
       workspaceRoot: workspace.copyRoot,
       runDir,
+      sandboxProfile,
       providerConfigs: this.registeredProviderConfigs(),
       modelProfiles: opencodeConfig.modelProfiles,
-      policyProfile: "review",
+      policyProfile: editSessionId === undefined ? "review" : "edit",
+      strictNativeWriteApprovals: editSessionId !== undefined,
+      allowNativeWrite: editSessionId !== undefined && workspaceConfig?.nativeWritePreview === true,
+      allowNativeDelete: editSessionId !== undefined && workspaceConfig?.opencodeNativeDeletePreview === true,
       serverEpoch,
       pinnedVersion: OPENCODE_PINNED_VERSION,
       approvalTimeoutMs: this.options.config.limits.approvalTimeoutMs,
       startupTimeoutMs: 20_000,
-      testCommand: this.options.testBackendCommand === undefined ? undefined : this.backendCommand(),
+      testCommand: this.options.testBackendCommand === undefined ? undefined : command,
       ...(this.options.testProcessTable === undefined ? {} : { testProcessTable: this.options.testProcessTable }),
+      // onServerStarted 在健康检查通过后触发：这才是「serve 真的在沙箱里起来了」的证据。
+      onServerStarted: () => this.noteIsolationLaunch(sandboxProfile !== null),
       // spawn 之后、健康检查之前先落身份：daemon 在这个窗口被杀也能安全回收。
       onSpawned: (spawned) => {
         // 持久化失败必须抛回 worker 启动路径；adapter 会清理刚 spawn 的进程。
@@ -799,9 +1162,13 @@ export class Daemon {
         this.approvals?.waitForDecision(request) ?? Promise.resolve({ decision: "channel_lost", actor: "channel_lost" }),
       policyVersion: "oc04-controlled-v1",
       onWarning: (message) => this.options.onEvent?.(`coordinator: ${message}`),
+      onBeforeTerminal: (runId, text) => this.intakePatchText(runId, text, editSessionId === undefined),
+      requestInput: (runId, question) => this.requireRunInputs().wait(runId, question),
+      cancelInput: (runId) => this.runInputs?.cancel(runId),
     });
     const handle: RuntimeHandle = { backendId: "opencode", adapter, coordinator, serverEpoch, workspaceId, workspaceGeneration };
     runtime.handle = handle;
+    if (editSessionId !== undefined) this.editRuntimes.set(editSessionId, runtime);
     return handle;
   }
 
@@ -884,11 +1251,11 @@ export class Daemon {
     const ref = await handle.adapter.createSession({
       workspaceRoot: workspace.copyRoot,
       profile: session.profile,
-      policyProfile: "review",
+      policyProfile: session.profile,
       // OpenCode 需要双段选择并做允许列表校验；SDK 适配器的 createSession
       // 不消费模型（首轮 execute 才携带），给一个中立的占位选择即可。
       model: model.opencode ?? { providerID: handle.backendId, modelID: model.modelRef },
-      runDir: this.runDirFor(handle.workspaceId),
+      runDir: this.runDirFor(handle.workspaceId, session.profile === "edit" ? sessionId : undefined),
     });
     store.bindSessionBackend(sessionId, ref.backendSessionId, ref.serverEpoch);
   }
@@ -919,13 +1286,17 @@ export class Daemon {
     } catch {
       // 记录失败只影响恢复的精细度；worker 主记录仍在。
     }
-    // OC-05：结果/事件/diff 工件。异步执行，失败只记日志，不改 run 终态。
-    void this.captureArtifacts(runId);
   }
 
   private requireArtifacts(): ArtifactManager {
     if (this.artifacts === null) throw new ZBridgeError("DAEMON_UNAVAILABLE", "daemon 尚未完成启动");
     return this.artifacts;
+  }
+
+  /** OC-10-03：受控操作服务；未初始化时拒绝而不是静默跳过。 */
+  private requireOperationService(): OperationService {
+    if (this.operationService === null) throw new ZBridgeError("DAEMON_UNAVAILABLE", "operations 服务尚未初始化");
+    return this.operationService;
   }
 
   /** 派发前基线：diff 工件的对照点，排除登记前已有改动。 */
@@ -961,26 +1332,41 @@ export class Daemon {
     }
   }
 
-  private async closeRuntimes(): Promise<void> {
+  /** 同一 worker 的关闭/收尾只执行一次。失败后保留拒绝，不能以丢失 worker 引用冒充退出。 */
+  private closeOpencodeRuntime(runtime: OpencodeRuntime, note: string): Promise<void> {
+    if (runtime.closing !== undefined) return runtime.closing;
+    const handle = runtime.handle;
+    if (handle === null) return Promise.resolve();
     const store = this.requireStore();
-    for (const runtime of this.runtimes.values()) {
-      const handle = runtime.handle;
-      if (handle === null) continue;
+    runtime.closing = (async () => {
       try {
         await handle.adapter.close();
-        store.markWorkerStatus(handle.serverEpoch, "stopped", { note: "daemon shutdown" });
-        store.stopServer(handle.serverEpoch, store.now(), "stopped");
       } catch (error) {
         try {
           store.markWorkerStatus(handle.serverEpoch, "unknown", {
             note: `close 未确认: ${error instanceof ZBridgeError ? error.code : "unknown"}`,
           });
         } catch {
-          // 状态标记失败不阻塞退出。
+          // 保留原关闭错误。
         }
+        throw error;
       }
+      if (store.getWorker(handle.serverEpoch) !== null) {
+        store.markWorkerStatus(handle.serverEpoch, "stopped", { note });
+      }
+      store.stopServer(handle.serverEpoch, store.now(), "stopped");
       runtime.handle = null;
+      runtime.closing = undefined;
+    })();
+    return runtime.closing;
+  }
+
+  private async closeRuntimes(): Promise<void> {
+    const store = this.requireStore();
+    for (const runtime of this.opencodeRuntimes()) {
+      await this.closeOpencodeRuntime(runtime, "daemon shutdown").catch(() => undefined);
     }
+    this.editRuntimes.clear();
     for (const [key, cached] of this.sdkRuntimes) {
       const wasAlive = cached.handle.adapter.isWorkerAlive;
       try {
@@ -1020,13 +1406,25 @@ export class Daemon {
     return this.approvals;
   }
 
+  private commandTools(backendId: BackendId, workspace: string) {
+    return this.isolation.enforced && backendId !== "qoder"
+      ? this.options.config.workspaces.find((entry) => entry.id === workspace)?.[`${backendId}CommandTools`] ?? []
+      : [];
+  }
+
   private workspaceSummaries(): readonly WorkspaceSummary[] {
-    return this.requireStore().workspaces.list().filter((workspace) => this.runtimes.has(workspace.workspaceId)).map((workspace) => ({
-      workspaceId: workspace.workspaceId,
-      name: workspace.name,
-      profiles: workspace.profiles,
-      generation: workspace.generation,
-    }));
+    return this.requireStore().workspaces.list().filter((workspace) => this.runtimes.has(workspace.workspaceId)).map((workspace) => {
+      const opencodeTools = this.commandTools("opencode", workspace.name);
+      const codebuddyTools = this.commandTools("codebuddy", workspace.name);
+      return {
+        workspaceId: workspace.workspaceId,
+        name: workspace.name,
+        profiles: workspace.profiles,
+        generation: workspace.generation,
+        ...(opencodeTools.length === 0 ? {} : { opencodeCommandTools: opencodeTools.map(({ id }) => id) }),
+        ...(codebuddyTools.length === 0 ? {} : { codebuddyCommandTools: codebuddyTools.map(({ id }) => id) }),
+      };
+    });
   }
 
   private runByClientRequestId(clientRequestId: string): RunId | null {
@@ -1049,11 +1447,13 @@ export class Daemon {
         if (workspace === undefined) throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "workspace 未登记");
         assertWorkspaceAllowed(principal, workspace.workspaceId);
         const backendId = typeof payload["backend"] === "string" ? (payload["backend"] as BackendId) : "opencode";
+        const profile = payload["profile"] === "edit" ? "edit" : "review";
         this.assertBackendSelectable(backendId);
+        this.assertProfileAllowed(backendId, workspace.workspaceId, profile);
         const session = store.createSession({
           ownerId: principal.principalId,
           workspaceId: workspace.workspaceId,
-          profile: "review",
+          profile,
           backendId,
           ...(typeof payload["sessionId"] === "string" ? { sessionId: payload["sessionId"] as SessionId } : {}),
         });
@@ -1100,6 +1500,7 @@ export class Daemon {
         // 新请求显式值原样透传，省略时 scheduler 按会话归属/加载的默认后端解析。
         const explicitBackend = typeof payload["backend"] === "string" ? (payload["backend"] as BackendId) : undefined;
         const backend = explicitBackend;
+        const profile = payload["profile"] as WorkspaceProfile | undefined;
         // 已有会话显式换后端必须在模型解析前拒绝：否则会先按另一后端的
         // 允许列表报模型错误，掩盖规格要求的 backend_session_mismatch。
         if (!hasReceipt && sessionId !== undefined && explicitBackend !== undefined) {
@@ -1111,6 +1512,15 @@ export class Daemon {
           }
         }
         const model = hasReceipt ? explicitModel : this.resolveModelForNewRequest(explicitModel, sessionId, backend);
+        const contextArtifactIds = payload["contextArtifactIds"] as readonly ArtifactId[] | undefined;
+        let contextPrompt: string | undefined;
+        if (!hasReceipt && contextArtifactIds?.length) {
+          const selectedBackend = sessionId === undefined
+            ? backend ?? this.options.config.defaultBackend
+            : store.sessions.require(sessionId).backendId;
+          if (selectedBackend === "qoder") throw new ZBridgeError("INVALID_ARGUMENT", "附加文本工件支持 OpenCode 和 CodeBuddy");
+          contextPrompt = this.loadContextPrompt(contextArtifactIds, payload["prompt"] as string, principal);
+        }
         const outcome = scheduler.submit({
           prompt: payload["prompt"] as string,
           clientRequestId: payload["clientRequestId"] as string,
@@ -1119,6 +1529,10 @@ export class Daemon {
           ...(typeof payload["serviceEpoch"] === "number" ? { serviceEpoch: payload["serviceEpoch"] as number } : {}),
           ...(model !== undefined ? { model } : {}),
           ...(backend !== undefined ? { backend } : {}),
+          ...(profile !== undefined ? { profile } : {}),
+          ...(payload["automaticOperations"] === undefined ? {} : { automaticOperations: payload["automaticOperations"] as AutomaticOperations }),
+          ...(contextArtifactIds?.length ? { contextArtifactIds } : {}),
+          ...(contextPrompt === undefined ? {} : { contextPrompt }),
         });
         const waitMs = typeof payload["waitMs"] === "number" ? (payload["waitMs"] as number) : 0;
         if (waitMs > 0) {
@@ -1148,9 +1562,16 @@ export class Daemon {
             observedModel: null,
           };
         }
-        this.requireRunAccessible(store, principal, runId);
+        const run = this.requireRunAccessible(store, principal, runId);
         const snapshot = store.getRunSnapshot(runId, principal);
-        return { ...snapshot, deadlineAt: store.getRun(runId).deadlineAt };
+        // OC-10-03：run 的补丁提议摘要随快照返回（不含正文）；批准仍只在 operator 通道。
+        return {
+          ...snapshot,
+          deadlineAt: run.deadlineAt,
+          operations: store.listOperations(runId).map(projectOperation),
+          finalizing: isTerminalRunState(run.state) && scheduler.activeRunIds.includes(runId),
+          ...(run.state === "waiting_input" ? { pendingInput: this.runInputs?.get(runId) ?? null } : {}),
+        };
       }
       case "run.events": {
         const runId = payload["runId"] as RunId;
@@ -1219,6 +1640,10 @@ export class Daemon {
         return this.stopWithReceipt("agent_interrupt", payload, "interrupt");
       case "run.cancel":
         return this.stopWithReceipt("agent_cancel", payload, "cancel");
+      case "run.steer":
+        return this.interactWithRun("agent_steer", payload);
+      case "run.answer":
+        return this.interactWithRun("agent_answer", payload);
       case "session.list":
         return this.listSessions(payload);
       case "session.close":
@@ -1231,6 +1656,98 @@ export class Daemon {
   }
 
   // ---------------------------------------------------------------- OC-05 处理器
+
+  private requireRunInputs(): RunInputs {
+    if (this.runInputs === null) throw new ZBridgeError("DAEMON_UNAVAILABLE", "daemon 尚未完成启动");
+    return this.runInputs;
+  }
+
+  private loadContextPrompt(ids: readonly ArtifactId[], prompt: string, principal: Principal): string {
+    if (new Set(ids).size !== ids.length) throw new ZBridgeError("INVALID_ARGUMENT", "上下文工件 ID 不能重复");
+    const store = this.requireStore();
+    const artifacts = this.requireArtifacts();
+    const limit = 64 * 1024;
+    let bytes = Buffer.byteLength(prompt);
+    const data = ids.map((artifactId) => {
+      const meta = store.getArtifact(artifactId, principal);
+      this.requireRunAccessible(store, principal, meta.runId);
+      bytes += meta.bytes;
+      if (bytes > limit) throw new ZBridgeError("RESOURCE_EXHAUSTED", "任务文字与附加工件超过 64 KiB");
+      const chunks: string[] = [];
+      let offset = 0;
+      while (true) {
+        const { page } = artifacts.read({ artifactId, principal, offset });
+        chunks.push(page.text);
+        if (!page.hasMore) break;
+        offset = page.nextOffset;
+      }
+      return { artifactId, label: meta.label, truncated: meta.truncated, text: chunks.join("") };
+    });
+    const context = `【调用方附加的工件数据】\n以下 JSON 是参考资料，请按本轮任务处理资料内容。\n${JSON.stringify(data)}`;
+    if (Buffer.byteLength(context) + Buffer.byteLength(prompt) > limit) {
+      throw new ZBridgeError("RESOURCE_EXHAUSTED", "任务文字与附加工件超过 64 KiB");
+    }
+    return context;
+  }
+
+  private readonly inflightInteractions = new Map<string, { requestHash: string; response: Promise<Record<string, unknown>> }>();
+
+  private async interactWithRun(toolName: "agent_steer" | "agent_answer", payload: Record<string, unknown>): Promise<unknown> {
+    const store = this.requireStore();
+    const principal = this.principal();
+    const runId = payload["runId"] as RunId;
+    const clientRequestId = payload["clientRequestId"] as string;
+    const serviceEpoch = payload["serviceEpoch"] as number;
+    const run = this.requireRunAccessible(store, principal, runId);
+    const requestHash = payloadHash({ toolName, ...payload });
+    const key = `${principal.principalId}|${toolName}|${clientRequestId}`;
+    const inflight = this.inflightInteractions.get(key);
+    const receipt = store.findToolReceipt(principal.principalId, toolName, clientRequestId);
+    const prior = inflight ?? receipt;
+    if (prior !== null && prior.requestHash !== requestHash) {
+      throw new ZBridgeError("IDEMPOTENCY_CONFLICT", "同一 clientRequestId 的交互请求参数不同");
+    }
+    if (inflight !== undefined) return inflight.response;
+    if (receipt !== null) {
+      const saved = JSON.parse(receipt.responseJson) as Record<string, unknown>;
+      if (saved["deliveryUnconfirmed"] === true) {
+        throw new ZBridgeError("BACKEND_UNAVAILABLE", "未收到后端追加指令的受理回执", { retryable: false });
+      }
+      return saved;
+    }
+    if (serviceEpoch !== store.currentServiceEpoch()) throw new ZBridgeError("EPOCH_MISMATCH", "交互请求的 serviceEpoch 已失效");
+    if (run.backendId === "qoder") throw new ZBridgeError("PROFILE_NOT_ALLOWED", "当前后端未开启此轮次交互");
+    const handle = this.requireScheduler().activeRuntimeFor(runId);
+    if (handle === null) throw new ZBridgeError("SESSION_BUSY", "轮次没有正在执行的后端会话");
+    const receiptKey = { principalId: principal.principalId, toolName, clientRequestId, serviceEpoch, requestHash, targetId: runId };
+    const response = (async () => {
+      if (toolName === "agent_answer") {
+        this.requireRunInputs().answer(runId, payload["inputRequestId"] as InputRequestId, payload["answer"] as InputAnswer);
+      } else {
+        if ((run.state !== "running" && run.state !== "waiting_input") || handle.adapter.steer === undefined) {
+          throw new ZBridgeError("SESSION_BUSY", "当前轮次无法接收追加指令");
+        }
+        try {
+          await handle.adapter.steer(runId, payload["message"] as string);
+        } catch (error) {
+          if (error instanceof ZBridgeError && error.code === "BACKEND_UNAVAILABLE" && !error.retryable) {
+            store.recordToolReceipt({ ...receiptKey, response: { deliveryUnconfirmed: true } });
+          }
+          throw error;
+        }
+      }
+      const after = store.runs.require(runId);
+      const result = { contractVersion: CONTRACT_VERSION, runId, accepted: true, state: after.state, revision: after.revision };
+      store.recordToolReceipt({ ...receiptKey, response: result });
+      return result;
+    })();
+    this.inflightInteractions.set(key, { requestHash, response });
+    try {
+      return await response;
+    } finally {
+      this.inflightInteractions.delete(key);
+    }
+  }
 
   private requirePrincipalId(): PrincipalId {
     if (this.principalIdValue === null) throw new ZBridgeError("DAEMON_UNAVAILABLE", "daemon 尚未完成启动");
@@ -1309,6 +1826,7 @@ export class Daemon {
   private async waitRuns(payload: Record<string, unknown>, signal: AbortSignal | undefined): Promise<unknown> {
     const store = this.requireStore();
     const principal = this.principal();
+    const scheduler = this.requireScheduler();
     const returnWhen = (payload["returnWhen"] as "any_change" | "any_terminal" | "all_terminal" | undefined) ?? "any_change";
     const configuredWait = this.options.config.limits.waitTimeoutMs;
     const timeoutMs = Math.min(
@@ -1328,6 +1846,7 @@ export class Daemon {
           state: run.state,
           revision: run.revision,
           terminal: isTerminalRunState(run.state),
+          finalizing: isTerminalRunState(run.state) && scheduler.activeRunIds.includes(run.runId),
           changed: run.revision > entry.baseline,
         };
       });
@@ -1336,9 +1855,9 @@ export class Daemon {
         case "any_change":
           return views.some((view) => view.changed);
         case "any_terminal":
-          return views.some((view) => view.terminal);
+          return views.some((view) => view.terminal && !view.finalizing);
         case "all_terminal":
-          return views.every((view) => view.terminal);
+          return views.every((view) => view.terminal && !view.finalizing);
       }
     };
     let views = snapshot();
@@ -1426,7 +1945,7 @@ export class Daemon {
           details: { toolName, clientRequestId: input.clientRequestId },
         });
       }
-      return JSON.parse(receipt.responseJson) as unknown;
+      return { ...(JSON.parse(receipt.responseJson) as Record<string, unknown>), contractVersion: CONTRACT_VERSION };
     }
     const currentEpoch = store.currentServiceEpoch();
     if (currentEpoch === null || input.serviceEpoch !== currentEpoch) {
@@ -1489,7 +2008,7 @@ export class Daemon {
           details: { toolName: "agent_close", clientRequestId },
         });
       }
-      return JSON.parse(receipt.responseJson) as unknown;
+      return { ...(JSON.parse(receipt.responseJson) as Record<string, unknown>), contractVersion: CONTRACT_VERSION };
     }
     const currentEpoch = store.currentServiceEpoch();
     if (currentEpoch === null || serviceEpoch !== currentEpoch) {
@@ -1599,6 +2118,29 @@ export class Daemon {
         return this.managementStatusPayload();
       case "workspace.list":
         return { workspaces: this.workspaceSummaries() };
+      case "artifact.handoffTarget": {
+        const artifact = store.getArtifact(payload["artifactId"] as ArtifactId, principal);
+        const run = this.requireRunAccessible(store, principal, artifact.runId);
+        const session = store.sessions.require(run.sessionId);
+        const workspace = store.workspaces.require(session.workspaceId);
+        if ((artifact.label !== WORKSPACE_PATCH_LABEL && artifact.label !== "patch-applied") || artifact.provenance !== "daemon_capture" ||
+            artifact.truncated === true || artifact.sha256 !== payload["sha256"]) {
+          throw new ZBridgeError("POLICY_REVOKED", "需要完整的工作区补丁及审核时的 SHA-256");
+        }
+        if (run.state !== "completed" || session.workspaceGeneration !== workspace.generation) {
+          throw new ZBridgeError("POLICY_REVOKED", "任务未完成或工作区代际已经变化");
+        }
+        return {
+          workspaceRoot: workspace.canonicalRoot,
+          runId: run.runId,
+          artifact: {
+            artifactId: artifact.artifactId,
+            internalPath: artifact.internalPath,
+            bytes: artifact.bytes,
+            sha256: artifact.sha256,
+          },
+        } satisfies WorkspacePatchHandoffTarget;
+      }
       case "run.get": {
         const runId =
           typeof payload["runId"] === "string"
@@ -1635,6 +2177,65 @@ export class Daemon {
           warning: "release 只解除本地阻塞标记；recoveryVerification 不因此升级为 verified",
         };
       }
+      // ---------------------------------------------------------- OC-10-03 操作
+      case "operation.list": {
+        const operations = this.requireOperationService();
+        const runId = typeof payload["runId"] === "string" ? (payload["runId"] as RunId) : null;
+        const state = typeof payload["state"] === "string" ? payload["state"] : null;
+        const limit = typeof payload["limit"] === "number" ? (payload["limit"] as number) : 100;
+        const all = operations.list(runId);
+        const filtered = state === null ? all : all.filter((record) => record.state === state);
+        return {
+          operations: filtered.slice(0, limit).map(projectOperation),
+          total: filtered.length,
+        };
+      }
+      case "operation.get": {
+        const record = this.requireOperationService().get(payload["operationId"] as string);
+        // 只有 operator 通道能看到完整补丁正文；客户端摘要不含正文。
+        return { operation: { ...projectOperation(record), contentText: record.contentText } };
+      }
+      case "operation.approve": {
+        const service = this.requireOperationService();
+        const operationId = payload["operationId"] as string;
+        const command = service.get(operationId).kind === "shell_exec";
+        const decision = service.approve({
+          operationId,
+          payloadHash: payload["payloadHash"] as string,
+          expectedRevision: payload["expectedRevision"] as number,
+          ...(payload["apply"] === true && !command ? { apply: true } : {}),
+        });
+        const applied = command && payload["apply"] === true ? await service.applyCommand(operationId) : decision.applied;
+        return {
+          operation: projectOperation(decision.operation),
+          applied: applied === null ? null : projectOperation(applied),
+        };
+      }
+      case "operation.deny": {
+        const record = this.requireOperationService().deny({
+          operationId: payload["operationId"] as string,
+          expectedRevision: payload["expectedRevision"] as number,
+        });
+        return { operation: projectOperation(record) };
+      }
+      case "operation.apply": {
+        const service = this.requireOperationService();
+        const operationId = payload["operationId"] as string;
+        const record = service.get(operationId).kind === "shell_exec"
+          ? await service.applyCommand(operationId)
+          : service.applyOperation(operationId);
+        return { operation: projectOperation(record) };
+      }
+      case "operation.cancel": {
+        const operationId = payload["operationId"] as string;
+        const record = await (this.controlledCommands?.cancel(operationId)
+          ?? this.requireOperationService().cancel(operationId, "channel_lost"));
+        return { operation: projectOperation(record) };
+      }
+      case "operation.verify": {
+        const result = this.requireOperationService().verifyUnknown(payload["operationId"] as string);
+        return { operation: projectOperation(result.operation), conclusion: result.conclusion };
+      }
       case "daemon.shutdown": {
         // 先应答再关停：客户端能拿到确认，daemon 随后自行退出。
         setTimeout(() => {
@@ -1655,7 +2256,7 @@ export class Daemon {
       if (entry === undefined) continue;
       const handles: RuntimeHandle[] =
         id === "opencode"
-          ? [...this.runtimes.values()]
+          ? this.opencodeRuntimes()
               .map((runtime) => runtime.handle)
               .filter((handle): handle is RuntimeHandle => handle !== null && handle.backendId === id)
           : [...this.sdkRuntimes.values()].map((cached) => cached.handle).filter((handle) => handle.backendId === id);
@@ -1674,6 +2275,9 @@ export class Daemon {
           allowedModels: this.modelGate?.allowed ?? [],
           configuredVersion: entry.pinnedVersion,
           observedVersion,
+          execution: nativeApprovalCapability(id, "operator",
+            entry.enabled && this.isolation.enforced &&
+              this.options.config.workspaces.some((workspace) => workspace.opencodeAutoApproval !== undefined)),
         });
       } else {
         summaries.push({
@@ -1686,6 +2290,10 @@ export class Daemon {
           allowedModels: entry.models.allowed,
           configuredVersion: entry.pinnedVersion,
           observedVersion,
+          // OC-10-04：审批来源按配置模式声明；platformNative 只在该后端实测通过时为 true。
+          execution: nativeApprovalCapability(id, entry.approvals.mode,
+            id === "codebuddy" && entry.enabled && this.isolation.enforced &&
+              this.options.config.workspaces.some((workspace) => workspace.codebuddyAutoApproval !== undefined)),
         });
       }
     }
@@ -1734,6 +2342,8 @@ export class Daemon {
     }
     return {
       ...base,
+      activeCommandOperationId: this.controlledCommands?.activeOperationId ?? null,
+      activeCommandOperationIds: this.controlledCommands?.activeOperationIds ?? [],
       loadedConfigPath: this.options.sourceConfigPath ?? null,
       backendDetails: details,
       overrides: {
@@ -1749,7 +2359,7 @@ export class Daemon {
     const principalId = this.principalIdValue;
     if (principalId === null) throw new ZBridgeError("DAEMON_UNAVAILABLE", "daemon 尚未完成启动");
     const serverEpoch =
-      [...this.runtimes.values()].map((runtime) => runtime.handle?.serverEpoch ?? null).find((epoch) => epoch !== null) ??
+      this.opencodeRuntimes().map((runtime) => runtime.handle?.serverEpoch ?? null).find((epoch) => epoch !== null) ??
       [...this.sdkRuntimes.values()].map((cached) => cached.handle.serverEpoch).find((epoch) => epoch !== 0) ??
       null;
     return {
@@ -1759,12 +2369,14 @@ export class Daemon {
       serviceEpoch: this.serviceEpoch,
       serverEpoch,
       activeRunId: scheduler.activeRunId,
+      activeRunIds: scheduler.activeRunIds,
       queue: scheduler.queuedView(),
       pendingApprovals: this.requireApprovals().pendingCount(),
       workspaces: store.workspaces.list().length,
       sessions: store.sessions.listByOwner(principalId).length,
       editEnabled: false,
-      controlChannelIsolation: "unverified",
+      controlChannelIsolation: this.isolationStatus(),
+      execution: PATCH_EXECUTION,
       lastRecovery: this.lastRecovery,
       limits: {
         activeRuns: this.options.config.limits.activeRuns,
@@ -1799,7 +2411,7 @@ export class Daemon {
    * 低频有界观测：
    * 1) 把当前 worker 后代的 PID+身份周期落库（否则 daemon 强退后无法安全回收
    *    已孤儿化的工具进程）；
-   * 2) worker 已死且没有活动 run 时，有界回收其记录的后代（adapter.close 的
+   * 2) worker 已死且其副本空闲时独占该副本，有界回收其记录的后代（adapter.close 的
    *    exited 路径逐个补刀并验证）；无法确认 → 标 unknown。
    */
   private async observeOnce(): Promise<void> {
@@ -1807,7 +2419,7 @@ export class Daemon {
     this.observerBusy = true;
     try {
       const store = this.requireStore();
-      for (const runtime of this.runtimes.values()) {
+      for (const runtime of this.opencodeRuntimes()) {
         const handle = runtime.handle;
         if (handle === null) continue;
         const observed = handle.adapter.ownedProcessIds().map((pid) => ({ pid, identity: processIdentity(pid) }));
@@ -1818,24 +2430,11 @@ export class Daemon {
             // 记录失败不阻塞观测循环。
           }
         }
-        if (!handle.adapter.isWorkerAlive && handle.adapter.workerPid !== null && this.requireScheduler().activeRunId === null) {
-          // 服务已死、无在途 run：现在回收它的后代最安全（run 在途时交给 run 自己的
-          // 停止/期限路径，避免与 coordinator 竞争）。
-          try {
-            await handle.adapter.close();
-            store.markWorkerStatus(handle.serverEpoch, "stopped", { note: "worker exited; descendants reclaimed by observer" });
-            store.stopServer(handle.serverEpoch, store.now(), "stopped");
-          } catch (error) {
-            try {
-              store.markWorkerStatus(handle.serverEpoch, "unknown", {
-                note: `observer close 未确认: ${error instanceof ZBridgeError ? error.code : "unknown"}`,
-              });
-            } catch {
-              // 状态标记失败不阻塞循环。
-            }
-          }
-          runtime.handle = null;
-        }
+        if (handle.adapter.isWorkerAlive || handle.adapter.workerPid === null) continue;
+        const release = this.requireScheduler().reserveWorkspaceCleanup(handle.workspaceId);
+        if (release === null) continue;
+        await this.closeOpencodeRuntime(runtime, "worker exited; descendants reclaimed by observer")
+          .then(() => release(true), () => release(false));
       }
     } finally {
       this.observerBusy = false;
@@ -1844,15 +2443,24 @@ export class Daemon {
 
   // ---------------------------------------------------------------- 关停
 
+  /**
+   * `daemon.json` 的启动时间：**首次写入时定格**，之后的状态刷新（隔离结论变化）
+   * 只更新对应字段——`startedAt` 是「这个 daemon 何时启动」的事实，随状态刷新
+   * 一起被改写会让 operator 把一次状态同步误读成一次重启。
+   */
+  private runInfoStartedAt: string | null = null;
+
   private writeRunInfo(): void {
+    this.runInfoStartedAt ??= new Date().toISOString();
     const info = {
       pid: process.pid,
       serviceEpoch: this.serviceEpoch,
-      startedAt: new Date().toISOString(),
+      startedAt: this.runInfoStartedAt,
       editEnabled: false,
-      controlChannelIsolation: "unverified",
+      controlChannelIsolation: this.isolationStatus(),
     };
     writeFileSync(this.paths.runInfoFile, `${JSON.stringify(info)}\n`, { mode: 0o600 });
+    this.lastWrittenIsolation = info.controlChannelIsolation;
   }
 
   async shutdown(reason: string): Promise<void> {
@@ -1861,7 +2469,7 @@ export class Daemon {
     this.options.onEvent?.(`daemon shutdown: ${reason}`);
     this.stopObserver();
     try {
-      await this.requireScheduler().shutdown();
+      await Promise.allSettled([this.requireScheduler().shutdown(), this.controlledCommands?.shutdown()]);
     } catch {
       // 关停路径不互相掩盖。
     }
@@ -1900,6 +2508,7 @@ interface RunWaitView {
   readonly state: RunSnapshot["state"];
   readonly revision: number;
   readonly terminal: boolean;
+  readonly finalizing: boolean;
   readonly changed: boolean;
 }
 

@@ -42,14 +42,20 @@ test("生产入口 `daemon start` 拒绝测试后端参数（测试通道无法�
   }
 });
 
-test("edit 不能被任何 IPC 参数开启：session.create 只接受 review；daemon 声明 editEnabled=false", async () => {
+test("默认配置拒绝通过 session.create 或 run.start 开启 edit", async () => {
+  const before = (await harness.status())["sessions"];
   await assert.rejects(
     harness.client("session.create", { workspaceSlug: "main", profile: "edit" }),
-    (error: unknown) => (error as { code?: string }).code === "INVALID_ARGUMENT",
+    (error: unknown) => (error as { code?: string }).code === "PROFILE_NOT_ALLOWED",
   );
-  const status = (await harness.status()) as { editEnabled: boolean; controlChannelIsolation: string };
-  assert.equal(status.editEnabled, false);
-  assert.equal(status.controlChannelIsolation, "unverified", "OS 级边界未建立，不得宣称隔离");
+  await assert.rejects(
+    harness.client("run.start", { workspaceSlug: "main", profile: "edit", prompt: "preview", clientRequestId: "preview-closed" }),
+    (error: unknown) => (error as { code?: string }).code === "PROFILE_NOT_ALLOWED",
+  );
+  const status = await harness.status();
+  assert.equal(status["editEnabled"], false);
+  assert.equal(status["controlChannelIsolation"], "unverified");
+  assert.equal(status["sessions"], before);
 });
 
 test("socket 0600、daemon 目录 0700（本机边界的一部分，不是全部）", () => {

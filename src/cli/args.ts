@@ -14,7 +14,7 @@ export interface ParsedArgs {
   readonly flags: Readonly<Record<string, string | true>>;
 }
 
-const BOOLEAN_FLAGS = new Set(["json", "force", "help", "default", "available", "online"]);
+const BOOLEAN_FLAGS = new Set(["json", "force", "help", "default", "available", "online", "no-apply", "auto-patch", "check"]);
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   const positional: string[] = [];
   const flags: Record<string, string | true> = {};

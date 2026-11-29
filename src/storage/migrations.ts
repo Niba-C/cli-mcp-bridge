@@ -325,7 +325,118 @@ const MIGRATION_5: Migration = {
   ],
 };
 
-export const MIGRATIONS: readonly Migration[] = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5];
+/**
+ * OC-10-02（2026-11-10）：权限契约与操作记录。
+ *
+ * 两件事：
+ * 1. `decision_actor` 枚举扩展为 5 值，新增 `platform_native`（平台 auto 自行判断）与
+ *    `static_preauthorization`（静态规则预授权）。**SQLite 不能改 CHECK**，因此必须重建表：
+ *    建新表 → 复制旧行 → 删旧表 → 改名 → 重建索引。旧记录逐列复制，不改写任何历史值。
+ * 2. 新增 `operations` 表：受控补丁／命令的不可变提议、授权与执行记录。
+ *
+ * 顺序是有意的：先重建 approvals，再建 operations，这样 operations 的外键指向的是新表。
+ * 事务由迁移执行器统一包住，失败即整体回滚。
+ */
+const MIGRATION_6: Migration = {
+  version: 6,
+  name: "oc10-operation-contract",
+  statements: [
+    // --- 1. 重建 approvals 以扩展 decision_actor 枚举 ---
+    `CREATE TABLE approvals_v6 (
+       approval_id TEXT PRIMARY KEY,
+       owner_id TEXT NOT NULL,
+       run_id TEXT NOT NULL REFERENCES runs(run_id),
+       session_id TEXT NOT NULL REFERENCES sessions(session_id),
+       workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+       attempt_id TEXT NOT NULL REFERENCES dispatch_intents(attempt_id),
+       server_epoch INTEGER NOT NULL REFERENCES server_instances(server_epoch),
+       request_kind TEXT NOT NULL
+         CHECK (request_kind IN ('tool_permission','plan_approval','scope_expansion','sandbox_write','unknown')),
+       tool_name TEXT NOT NULL,
+       tool_call_id TEXT NOT NULL,
+       arguments_text TEXT NOT NULL,
+       target_paths TEXT NOT NULL,
+       payload_hash TEXT NOT NULL,
+       policy_version TEXT NOT NULL,
+       expires_at TEXT NOT NULL,
+       repeat_count INTEGER NOT NULL CHECK (repeat_count >= 1),
+       state TEXT NOT NULL CHECK (state IN ('pending','approved','denied','expired','cancelled')),
+       decision_actor TEXT CHECK (
+         decision_actor IN ('operator','platform_native','static_preauthorization','product_expiry','channel_lost')
+       ),
+       decided_at TEXT,
+       created_at TEXT NOT NULL,
+       revision INTEGER NOT NULL CHECK (revision >= 1),
+       UNIQUE (attempt_id, tool_call_id, request_kind),
+       CHECK ((state = 'pending') = (decided_at IS NULL)),
+       CHECK (state = 'pending' OR decision_actor IS NOT NULL)
+     )`,
+    `INSERT INTO approvals_v6
+       (approval_id, owner_id, run_id, session_id, workspace_id, attempt_id, server_epoch,
+        request_kind, tool_name, tool_call_id, arguments_text, target_paths, payload_hash,
+        policy_version, expires_at, repeat_count, state, decision_actor, decided_at,
+        created_at, revision)
+     SELECT
+        approval_id, owner_id, run_id, session_id, workspace_id, attempt_id, server_epoch,
+        request_kind, tool_name, tool_call_id, arguments_text, target_paths, payload_hash,
+        policy_version, expires_at, repeat_count, state, decision_actor, decided_at,
+        created_at, revision
+       FROM approvals`,
+    `DROP TABLE approvals`,
+    `ALTER TABLE approvals_v6 RENAME TO approvals`,
+    `CREATE INDEX ix_approvals_run ON approvals(run_id, state)`,
+
+    // --- 2. 操作记录 ---
+    `CREATE TABLE operations (
+       operation_id TEXT PRIMARY KEY,
+       owner_id TEXT NOT NULL,
+       run_id TEXT NOT NULL REFERENCES runs(run_id),
+       session_id TEXT NOT NULL REFERENCES sessions(session_id),
+       workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+       workspace_generation INTEGER NOT NULL CHECK (workspace_generation >= 1),
+       server_epoch INTEGER NOT NULL REFERENCES server_instances(server_epoch),
+       attempt_id TEXT NOT NULL REFERENCES dispatch_intents(attempt_id),
+       backend_id TEXT NOT NULL CHECK (backend_id IN ('opencode','codebuddy','qoder')),
+       kind TEXT NOT NULL CHECK (kind IN ('patch_apply','shell_exec')),
+       decision_source TEXT CHECK (
+         decision_source IN ('operator','platform_native','static_preauthorization','product_expiry','channel_lost')
+       ),
+       target_paths TEXT NOT NULL,
+       content_text TEXT NOT NULL,
+       content_hash TEXT NOT NULL,
+       baseline_files TEXT NOT NULL,
+       payload_hash TEXT NOT NULL,
+       policy_version TEXT NOT NULL,
+       expires_at TEXT NOT NULL,
+       state TEXT NOT NULL CHECK (
+         state IN ('proposed','approved','applied','denied','expired','cancelled','failed','unknown')
+       ),
+       approval_id TEXT REFERENCES approvals(approval_id),
+       approved_at TEXT,
+       applied_at TEXT,
+       result_text TEXT,
+       created_at TEXT NOT NULL,
+       revision INTEGER NOT NULL CHECK (revision >= 1),
+       UNIQUE (attempt_id, payload_hash),
+       CHECK ((state = 'proposed') = (decision_source IS NULL)),
+       CHECK (state IN ('proposed','denied','expired','cancelled') OR approved_at IS NOT NULL),
+       CHECK (state <> 'applied' OR applied_at IS NOT NULL),
+       CHECK (kind <> 'shell_exec' OR length(content_text) > 0)
+     )`,
+    `CREATE INDEX ix_operations_run ON operations(run_id, state)`,
+    `CREATE INDEX ix_operations_pending ON operations(state, created_at)`,
+    `CREATE INDEX ix_operations_approval ON operations(approval_id)`,
+  ],
+};
+
+export const MIGRATIONS: readonly Migration[] = [
+  MIGRATION_1,
+  MIGRATION_2,
+  MIGRATION_3,
+  MIGRATION_4,
+  MIGRATION_5,
+  MIGRATION_6,
+];
 export const CURRENT_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
 
 export function migrate(connection: SqliteConnection, now: IsoTimestamp): number {

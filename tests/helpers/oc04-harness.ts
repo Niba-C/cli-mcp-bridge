@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
+import type { CommandPreviewConfig, WorkspaceConfig } from "../../src/contracts/config.ts";
 import { ipcCall } from "../../src/daemon/ipc.ts";
 import { resolveDaemonPaths, type DaemonPaths } from "../../src/daemon/layout.ts";
 
@@ -22,6 +23,7 @@ export interface DaemonHarnessOptions {
   readonly scenario: string;
   /** 工作区源目录内容定制（默认一个 seed 文件）。 */
   readonly workspaceFiles?: Readonly<Record<string, string>>;
+  readonly activeRuns?: number;
   readonly queueTtlMs?: number;
   readonly runTimeoutMs?: number;
   readonly approvalTimeoutMs?: number;
@@ -47,6 +49,19 @@ export interface DaemonHarnessOptions {
     };
   };
   readonly defaultBackend?: "opencode" | "codebuddy" | "qoder";
+  /** OC-10-05：隔离模式（默认 off；auto 需要 Seatbelt 可用的环境）。 */
+  readonly isolationMode?: "off" | "auto";
+  readonly nativeWritePreview?: boolean;
+  readonly commandPreview?: readonly CommandPreviewConfig[];
+  readonly altCommandPreview?: readonly CommandPreviewConfig[];
+  readonly opencodeAutoApproval?: WorkspaceConfig["opencodeAutoApproval"];
+  readonly opencodeCommandTools?: WorkspaceConfig["opencodeCommandTools"];
+  readonly codebuddyAutoApproval?: WorkspaceConfig["codebuddyAutoApproval"];
+  readonly codebuddyCommandTools?: WorkspaceConfig["codebuddyCommandTools"];
+  /** 首代 daemon 完成指定次数的补丁 rename 后强退。重启不加载故障夹具。 */
+  readonly crashAfterPatchRenames?: 1 | 2;
+  /** 首代 daemon 读到已落盘的命令退出回执时强退，重启后由 operator 核对。 */
+  readonly crashAfterCommandExit?: boolean;
   /** 测试：缩短 SDK adapter 的 deadline 宽限，快速复现超时回收。 */
   readonly sdkDeadlineGraceMs?: number;
 }
@@ -151,16 +166,25 @@ export async function startDaemon(options: DaemonHarnessOptions): Promise<Daemon
     defaultBackend: options.defaultBackend ?? "opencode",
     backends,
     workspaces: [
-      { id: "main", name: "main", root: workspaceDir, profiles: ["review"] },
-      { id: "alt", name: "alt", root: altWorkspaceDir, profiles: ["review"] },
+      { id: "main", name: "main", root: workspaceDir,
+        profiles: options.nativeWritePreview === true ? ["review", "edit"] : ["review"],
+        ...(options.nativeWritePreview === true ? { nativeWritePreview: true } : {}),
+        ...(options.commandPreview === undefined ? {} : { commandPreview: options.commandPreview }),
+        ...(options.opencodeAutoApproval === undefined ? {} : { opencodeAutoApproval: options.opencodeAutoApproval }),
+        ...(options.opencodeCommandTools === undefined ? {} : { opencodeCommandTools: options.opencodeCommandTools }),
+        ...(options.codebuddyAutoApproval === undefined ? {} : { codebuddyAutoApproval: options.codebuddyAutoApproval }),
+        ...(options.codebuddyCommandTools === undefined ? {} : { codebuddyCommandTools: options.codebuddyCommandTools }) },
+      { id: "alt", name: "alt", root: altWorkspaceDir, profiles: ["review"],
+        ...(options.altCommandPreview === undefined ? {} : { commandPreview: options.altCommandPreview }) },
     ],
     limits: {
-      activeRuns: 1,
+      activeRuns: options.activeRuns ?? 1,
       ...(options.queueTtlMs === undefined ? {} : { queueTtlMs: options.queueTtlMs }),
       ...(options.runTimeoutMs === undefined ? {} : { runTimeoutMs: options.runTimeoutMs }),
       ...(options.approvalTimeoutMs === undefined ? {} : { approvalTimeoutMs: options.approvalTimeoutMs }),
       ...(options.waitTimeoutMs === undefined ? {} : { waitTimeoutMs: options.waitTimeoutMs }),
     },
+    ...(options.isolationMode === undefined ? {} : { isolation: { mode: options.isolationMode } }),
     transport: { stdio: true, http: { enabled: false, bind: "127.0.0.1" } },
   };
   writeFileSync(configPath, `${JSON.stringify(config)}\n`, { mode: 0o600 });
@@ -186,9 +210,16 @@ export async function startDaemon(options: DaemonHarnessOptions): Promise<Daemon
     ...(options.sdkDeadlineGraceMs === undefined ? [] : ["--test-sdk-deadline-grace-ms", String(options.sdkDeadlineGraceMs)]),
   ];
 
-  const child = spawn(process.execPath, serveArgsFor(options.scenario), {
+  const fault = options.crashAfterPatchRenames;
+  const preload = fault !== undefined
+    ? "../fixtures/oc10-crash-after-patch-rename.ts"
+    : options.crashAfterCommandExit === true ? "../fixtures/oc10-crash-after-command-exit.ts" : undefined;
+  const child = spawn(process.execPath, [
+    ...(preload === undefined ? [] : ["--import", fileURLToPath(new URL(preload, import.meta.url))]),
+    ...serveArgsFor(options.scenario),
+  ], {
     stdio: ["ignore", "ignore", "pipe"],
-    env: { ...process.env },
+    env: { ...process.env, ...(fault === undefined ? {} : { OC10_TEST_PATCH_RENAMES: String(fault) }) },
   });
   let stderrTail = "";
   const watchStderr = (target: ChildProcess): void => {

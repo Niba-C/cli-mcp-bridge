@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cleanupHarness, startDaemon, type DaemonHarness } from "../helpers/oc04-harness.ts";
+import { dispatchPrompt } from "../helpers/dispatch-prompt.ts";
 
 const CB_FAKE = fileURLToPath(new URL("../fixtures/codebuddy-fake-sdk.mjs", import.meta.url));
 const QD_FAKE = fileURLToPath(new URL("../fixtures/qoder-fake-sdk.mjs", import.meta.url));
@@ -262,7 +263,7 @@ test("OC-09-07 / B03：CodeBuddy 完成一轮后 daemon 重启，同会话带原
   assert.equal(second["backendId"], "codebuddy");
 
   const captured = readFakeLog(harness.dataRoot, "codebuddy", "fake-sdk.json");
-  assert.equal(captured["prompt"], "SCENARIO:text 第二轮", "重启后只执行新 prompt");
+  assert.equal(captured["prompt"], dispatchPrompt("SCENARIO:text 第二轮"), "重启后只执行新 prompt");
   assert.equal(captured["resume"], "cb-fake-session", "重启后同会话必须带首轮原生 ID 续接");
 });
 

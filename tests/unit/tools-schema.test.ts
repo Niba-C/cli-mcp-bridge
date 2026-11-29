@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { z } from "zod";
 import {
   agentStartInput,
   agentWaitInput,
   artifactReadInput,
+  automaticOperationsInput,
   findForbiddenKey,
   registrableTools,
   TOOL_MANIFEST,
   unimplementedTools,
 } from "../../src/contracts/tools.ts";
 import type { WorkspaceId } from "../../src/contracts/ids.ts";
+import { CONTRACT_VERSION } from "../../src/contracts/version.ts";
+import { handleAgentStart, type DaemonClient } from "../../src/transport/handlers.ts";
 
 const WS = "ws_123e4567-e89b-42d3-a456-426614174000" as WorkspaceId;
 
@@ -23,6 +27,40 @@ const validStart = {
 test("合法输入通过校验", () => {
   const parsed = agentStartInput.safeParse(validStart);
   assert.equal(parsed.success, true);
+});
+
+test("agent_start 的单次自动执行意图只接受确切的补丁许可或登记命令 ID", () => {
+  assert.deepEqual(agentStartInput.parse(validStart), validStart);
+  assert.equal(z.toJSONSchema(automaticOperationsInput).minProperties, 1);
+  for (const automaticOperations of [{ patch: true }, { commandId: "smoke" }, { patch: true, commandId: "smoke" }]) {
+    const parsed = agentStartInput.parse({ ...validStart, automaticOperations });
+    assert.deepEqual(parsed.automaticOperations, automaticOperations);
+  }
+  for (const automaticOperations of [{}, { patch: false }, { patch: "true" }, { commandId: "../smoke" },
+    { commandId: "SMOKE" }, { commandId: "a".repeat(33) }, { commandId: "smoke", argv: [] }, null]) {
+    assert.equal(agentStartInput.safeParse({ ...validStart, automaticOperations }).success, false);
+  }
+});
+
+test("MCP agent_start 原样转发单次自动执行意图，省略时不增加该字段", async () => {
+  const requests: Record<string, unknown>[] = [];
+  const results: Record<string, unknown> = {
+    ping: { contractVersion: CONTRACT_VERSION },
+    "workspace.list": { workspaces: [{ workspaceId: WS, name: "main" }] },
+    "run.start": {},
+  };
+  const client: DaemonClient = {
+    async call<T>(kind: string, payload: Record<string, unknown>): Promise<T> {
+      if (kind === "run.start") requests.push(payload);
+      return results[kind] as T;
+    },
+  };
+  await handleAgentStart(agentStartInput.parse(validStart), client);
+  const automaticOperations = { patch: true, commandId: "smoke" };
+  await handleAgentStart(agentStartInput.parse({ ...validStart, automaticOperations }), client);
+  assert.equal(requests.length, 2);
+  assert.equal(Object.hasOwn(requests[0]!, "automaticOperations"), false);
+  assert.deepEqual(requests[1]?.["automaticOperations"], automaticOperations);
 });
 
 test("未知字段一律拒绝", () => {
@@ -85,7 +123,7 @@ test("每个 v0.1 工具都声明了 annotations 与实现任务", () => {
     assert.equal(typeof tool.annotations.readOnlyHint, "boolean", tool.name);
     assert.ok(tool.implementedIn.length > 0, tool.name);
     // OC-01 迁移了任务标签：不再指向已归档的 T07。
-    assert.match(tool.implementedIn, /^OC-0[1-7]$/, tool.name);
+    assert.match(tool.implementedIn, /^OC-\d{2}$/, tool.name);
     assert.ok(tool.summary.length > 0, tool.name);
   }
   // 只读工具不得标成破坏性；变更工具不得标成只读。

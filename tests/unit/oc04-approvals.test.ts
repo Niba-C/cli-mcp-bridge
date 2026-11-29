@@ -18,7 +18,7 @@ interface World {
   readonly approval: Approval;
 }
 
-function setup(): World {
+function setup(automaticDecision?: ConstructorParameters<typeof DaemonApprovalQueue>[1]): World {
   const store = BridgeStore.openMemory({ now: () => T0 });
   store.beginService({ at: T0 });
   store.beginServerInstance({ serviceEpoch: 1, at: T0 });
@@ -66,9 +66,81 @@ function setup(): World {
     expiresAt: T_EXP,
     at: T0,
   });
-  const queue = new DaemonApprovalQueue(store);
+  const queue = new DaemonApprovalQueue(store, automaticDecision);
   return { store, queue, approval };
 }
+
+test("后台规则的允许与拒绝均在唤醒请求前记录为静态决定", async (t) => {
+  for (const decision of ["allow_once", "deny"] as const) {
+    await t.test(decision, async () => {
+      const { store, queue, approval } = setup(() => decision);
+      try {
+        const request = makeRequest(approval);
+        queue.approvalRecorded(approval, request);
+        assert.deepEqual(await queue.waitForDecision(request), { decision, actor: "static_preauthorization" });
+        const saved = store.approvals.require(approval.approvalId);
+        assert.equal(saved.state, decision === "allow_once" ? "approved" : "denied");
+        assert.equal(saved.decisionActor, "static_preauthorization");
+        assert.equal(queue.pendingCount(), 0);
+        assert.deepEqual(await queue.waitForDecision(request), { decision: "channel_lost", actor: "channel_lost" });
+      } finally {
+        store.close();
+      }
+    });
+  }
+});
+
+test("自动许可不能唤醒已失效的后端代际", async () => {
+  const { store, queue, approval } = setup(() => "allow_once");
+  try {
+    const request = makeRequest(approval);
+    queue.approvalRecorded(approval, request);
+    store.stopServer(1, T0);
+    assert.deepEqual(await queue.waitForDecision(request), { decision: "channel_lost", actor: "channel_lost" });
+    assert.equal(store.approvals.require(approval.approvalId).state, "expired");
+    assert.equal(queue.pendingCount(), 0);
+  } finally {
+    store.close();
+  }
+});
+
+test("两个活动 worker 可以各自等待相同的后端请求 ID", async () => {
+  const { store, queue, approval: first } = setup();
+  try {
+    const { serverEpoch } = store.beginServerInstance({ serviceEpoch: 1, at: T0 });
+    const workspace = store.createWorkspace({ name: "alt", canonicalRoot: "/tmp/oc04-approvals-alt", profiles: ["review"] });
+    const principal = { principalId: first.ownerId, allowedWorkspaces: [workspace.workspaceId], role: "owner" as const };
+    const session = store.createSession({ ownerId: principal.principalId, workspaceId: workspace.workspaceId, profile: "review" });
+    const backendSessionId = "oc-backend-2";
+    store.bindSessionBackend(session.sessionId, backendSessionId, serverEpoch);
+    const { run } = store.admitRun({
+      principal, sessionId: session.sessionId, toolName: "agent_start", clientRequestId: "req-2",
+      serviceEpoch: 1, prompt: "check", deadlineAt: T_EXP, model: "minimax/MiniMax-M3.1-Flash", backend: "opencode",
+    });
+    const { intent } = store.prepareDispatch({ runId: run.runId, backendSessionId, serverEpoch });
+    store.transitionRun(run.runId, "running");
+    const second = store.createApproval({
+      runId: run.runId, attemptId: intent.attemptId, serverEpoch, requestKind: "tool_permission",
+      toolName: "read", toolCallId: first.summary.toolCallId, argumentsText: "seed.txt", targetPaths: [],
+      payloadHash: "sha256:" + "b".repeat(64), policyVersion: first.summary.policyVersion, expiresAt: T_EXP,
+    });
+    queue.approvalRecorded(first, makeRequest(first));
+    queue.approvalRecorded(second, makeRequest(second));
+    const waitFirst = queue.waitForDecision(makeRequest(first));
+    const waitSecond = queue.waitForDecision(makeRequest(second));
+    assert.equal(queue.pendingCount(), 2);
+    for (const [approval, decision] of [[first, "allow_once"], [second, "deny"]] as const) {
+      const { attemptId, payloadHash, serverEpoch } = approval.summary;
+      queue.decide({ approvalId: approval.approvalId, decision, attemptId, payloadHash, serverEpoch });
+    }
+    assert.deepEqual(await Promise.all([waitFirst, waitSecond]), [
+      { decision: "allow_once", actor: "operator" }, { decision: "deny", actor: "operator" },
+    ]);
+  } finally {
+    queue.sweepAll();
+    store.close();
+  }
+});
 
 test("decide 携带正确上下文且等待者存在：成功落库并唤醒（阳性对照）", async () => {
   const world = setup();
@@ -209,6 +281,40 @@ test("worker 代际已停止：多后端活动实例不会误伤，只有自身�
   } catch (error) {
     world.store.close();
     throw error;
+  }
+});
+
+test("run 已进入 stopping：拒绝决定并立即解除审批等待", async () => {
+  const { store, queue, approval } = setup();
+  try {
+    const request = makeRequest(approval);
+    queue.approvalRecorded(approval, request);
+    const waiting = queue.waitForDecision(request);
+    assert.equal(queue.pendingCount(), 1);
+
+    const runId = approval.summary.runId;
+    store.transitionRun(runId, "stopping", { at: T0 });
+    assert.equal(store.runs.require(runId).state, "stopping");
+
+    assert.throws(
+      () => queue.decide({
+        approvalId: approval.approvalId,
+        decision: "allow_once",
+        payloadHash: approval.summary.payloadHash,
+        serverEpoch: approval.summary.serverEpoch,
+        attemptId: approval.summary.attemptId,
+      }),
+      { code: "APPROVAL_EXPIRED", message: /停止/u },
+    );
+    assert.equal(queue.pendingCount(), 0);
+    assert.equal(queue.list().length, 0);
+    const settled = store.approvals.require(approval.approvalId);
+    assert.equal(settled.state, "cancelled");
+    assert.equal(settled.decisionActor, "channel_lost");
+    assert.deepEqual(await waiting, { decision: "channel_lost", actor: "channel_lost" });
+  } finally {
+    queue.sweepAll();
+    store.close();
   }
 });
 

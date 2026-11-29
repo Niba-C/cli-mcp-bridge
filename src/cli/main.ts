@@ -48,11 +48,26 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
   operator decide --data-dir <d> --approval-id <id> --decision allow_once|deny
            --payload-hash <h> --server-epoch <n> --attempt-id <a> [--json]
   operator release --data-dir <d> --session-id <id> [--note <s>] [--json]
+  operator operations --data-dir <d> [--run-id <id>] [--state <s>] [--json]
+                                            列出受控补丁操作（operator 通道）
+  operator operation --data-dir <d> --operation-id <id> [--json]
+                                            查看单条操作的完整补丁正文
+  operator approve --data-dir <d> --operation-id <id> --payload-hash <h>
+           --expected-revision <n> [--no-apply] [--json]
+                                            批准补丁；默认批准后立即应用
+  operator deny --data-dir <d> --operation-id <id> --expected-revision <n> [--json]
+  operator apply --data-dir <d> --operation-id <id> [--json]
+                                            应用一条已批准但未执行的操作
+  operator verify --data-dir <d> --operation-id <id> [--json]
+                                            写入结果不明时核对实际文件后收敛
   run start --data-dir <d> (--session-id <id> | --workspace <slug>)
            --prompt <text> --client-request-id <id> [--wait-ms <ms>] [--json]
+           [--auto-patch] [--auto-command <id>]  同意本次自动应用补丁或执行登记命令，须符合工作区策略
   run get --data-dir <d> (--run-id <id> | --client-request-id <id>) [--json]
   run events --data-dir <d> --run-id <id> [--after-seq <n>] [--limit <n>] [--json]
   run result --data-dir <d> --run-id <id> [--json]
+  run apply --artifact-id <id> --sha256 <h> [--check] [--data-dir <d>] [--json]
+                                            在登记源目录核对或应用审核过的工作区补丁
   run stop --data-dir <d> (--run-id <id> | --client-request-id <id>)
            [--intent interrupt|cancel] [--json]
   mcp serve --data-dir <d>                  MCP stdio gateway（stdout 仅 MCP 帧，诊断走 stderr）

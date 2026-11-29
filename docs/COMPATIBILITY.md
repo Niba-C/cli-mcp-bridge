@@ -1,6 +1,6 @@
 # 兼容性与验证范围
 
-发布准备日期：2026-10-29；当前源码候选版本：0.1.0。后端版本来自迁移前已核对的安装基线，未在本轮升级。
+当前源码候选版本 0.2.0，兼容性基线沿用下表。
 
 | 后端 | 官方 CLI | SDK | 当前认证 |
 |---|---|---|---|
@@ -16,7 +16,11 @@ Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置
 
 ## OpenCode
 
-适配目标是 OpenCode 1.18.32 的 HTTP/SSE 接口，基于该版本 `/doc` 返回的 OpenAPI 1.0.0 形状实现。上游入口见 [官方 Server 文档](https://opencode.ai/docs/server/)。原始采集文件属于本地开发记录，没有包含在发布仓库中；可用自己的兼容 CLI 重新采集 `/doc` 核对。
+适配目标是 OpenCode 1.18.32 的 HTTP/SSE 接口，基于该版本 `/doc` 返回的 OpenAPI 1.0.0 形状实现。同轮追加通过 `noReply` 消息交给原生循环，事实回答走 `/question/{requestID}/reply`。 [锁定版本 SDK 类型](https://github.com/anomalyco/opencode/blob/v1.18.32/packages/sdk/js/src/v2/gen/types.gen.ts)
+
+## 审批与协作
+
+单文件变更和测试命令在 macOS Seatbelt 工作副本中执行。OpenCode 使用本地 operator 或工作区规则。CodeBuddy 单文件变更使用 SDK 的执行前回调，本地工作区规则可自动决定。Qoder 的可选 `platform_auto` 用于 `review`，其允许与拒绝来自平台。Qoder 的隔离写入仍使用本地人工审批。
 
 ## 历史实测与本轮验证
 
@@ -24,4 +28,4 @@ Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置
 
 本次干净副本的实际验证结果单独记在 [VALIDATION.md](VALIDATION.md)。离线用例使用 fake SDK 和模拟服务，验证协议、审批、停止、恢复和数据边界；通过不代表任意账号或模型在线可用。
 
-MCP 外部契约版本 2；配置 schema 版本 3；SQLite migration 版本 5。工具和字段以 `agent_capabilities` / `tools/list` 返回值为准。
+MCP 外部契约版本 9，配置 schema 版本 3，SQLite migration 版本 6。工具和字段以 `agent_capabilities` / `tools/list` 返回值为准。

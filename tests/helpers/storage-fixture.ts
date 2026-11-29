@@ -52,6 +52,7 @@ export function sequentialIds(start = 100): IdFactory {
     run: () => newId("run", value()),
     approval: () => newId("approval", value()),
     artifact: () => newId("artifact", value()),
+    operation: () => newId("operation", value()),
     attempt: () => `att_${value()}`,
     manifest: () => `res_${value()}`,
   };

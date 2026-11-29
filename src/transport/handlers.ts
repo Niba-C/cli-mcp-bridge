@@ -1,5 +1,5 @@
 /**
- * 12 个 MCP 工具的实际处理器（OC-05）。
+ * MCP 工具的实际处理器。
  *
  * 规则（任务卡 §2–§8）：
  * - 全部数据/变更操作经 daemon 的普通 client IPC 完成；gateway 不打开数据库、
@@ -8,13 +8,14 @@
  *   env/url 的容身之处（strict schema + 危险字段扫描在 contracts 层）；
  *   唯一例外是 agent_start.model：只接受配置允许列表内的 providerID/modelID，
  *   由 daemon 受理路径校验（OC-08）；
- * - 非默认取值（profile="edit"、非默认 timeoutMs、非空 contextArtifactIds）明确拒绝，
- *   不静默忽略；能力清单（agent_capabilities）同步说明这些限制；
+ * - profile、工件访问和后端交互由 daemon 按会话与工作区裁决。
+ *   timeoutMs 仍使用服务端配置；
  * - 查询类工具不会触发任何 worker 启动或模型调用。
  */
 import { z } from "zod";
 import { toMcpToolError, ZBridgeError } from "../contracts/errors.ts";
 import {
+  agentAnswerInput,
   agentCapabilitiesInput,
   agentCancelInput,
   agentCloseInput,
@@ -24,14 +25,22 @@ import {
   agentResultInput,
   agentSessionsInput,
   agentStartInput,
+  agentSteerInput,
   agentWaitInput,
   artifactReadInput,
   TOOL_MANIFEST,
   workspaceListInput,
 } from "../contracts/tools.ts";
 import { sliceByCodePoints, RESULT_PAGE_MAX_CHARS } from "../contracts/paging.ts";
+import {
+  REVIEW_ONLY_EXECUTION,
+  reviewOnlyCapability,
+  type BackendExecutionCapability,
+  type ExecutionCapabilitySummary,
+} from "../contracts/operation.ts";
 import { CONTRACT_VERSION, PRODUCT_VERSION, type BackendId } from "../contracts/version.ts";
 import type { ToolName } from "../contracts/tools.ts";
+import type { ControlChannelIsolationStatus } from "../contracts/backend.ts";
 export interface IpcCallOptions {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -83,6 +92,8 @@ interface BackendStatusSummary {
   readonly runtimeState: "not_started" | "running" | "stopped" | "unknown";
   readonly defaultModel: string | null;
   readonly allowedModels: readonly string[];
+  /** OC-10：逐后端执行能力；旧 daemon 没有该字段。 */
+  readonly execution?: BackendExecutionCapability;
 }
 
 interface DaemonStatus {
@@ -92,7 +103,9 @@ interface DaemonStatus {
   readonly serviceEpoch: number;
   readonly serverEpoch: number | null;
   readonly editEnabled: false;
-  readonly controlChannelIsolation: "unverified";
+  readonly controlChannelIsolation: ControlChannelIsolationStatus;
+  /** OC-10：产品整体执行能力；旧 daemon（未重启）没有该字段。 */
+  readonly execution?: ExecutionCapabilitySummary;
   readonly limits: {
     readonly activeRuns: number;
     readonly runTimeoutMs: number;
@@ -125,6 +138,11 @@ export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCa
     serverEpoch: status.serverEpoch,
     editEnabled: status.editEnabled,
     controlChannelIsolation: status.controlChannelIsolation,
+    /**
+     * OC-10：执行能力按「后端 × 能力」声明。旧 daemon（未重启）没有该字段时
+     * 回退到只读常量——不能因为字段缺失就把能力当成已开放。
+     */
+    execution: status.execution ?? REVIEW_ONLY_EXECUTION,
     tools: TOOL_MANIFEST.map((tool) => ({ name: tool.name, summary: tool.summary, annotations: tool.annotations })),
     limits: status.limits,
     supportedProfiles: ["review"],
@@ -141,6 +159,8 @@ export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCa
             loaded: backend.loaded,
             runtimeState: backend.runtimeState,
             profiles: ["review"],
+            // OC-10：该后端自身的能力与审批来源；缺失时按只读处理。
+            execution: backend.execution ?? reviewOnlyCapability(backend.id),
             models: {
               default: backend.defaultModel,
               allowed: backend.allowedModels,
@@ -176,11 +196,15 @@ export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCa
     artifacts: {
       readByArtifactIdOnly: true,
       generatedPerRun: ["result text", "events JSONL", "workspace diff"],
+      textualHandoff: "workspace-patch",
+      /** OC-10-03：补丁应用后追加的工件（只在该 run 有补丁时出现）。 */
+      generatedOnPatchApply: ["patch-applied"],
       mediaType: "text/plain; charset=utf-8",
     },
     unsupported: [
-      "profile=\"edit\"（控制通道隔离未建立，真实 edit 固定关闭）",
-      "contextArtifactIds 非空（首版不支持把工件注入 prompt；保持 schema 兼容并显式拒绝）",
+      "完整原生编辑与 shell 执行（execution.edit.native=false／execution.shell=false）。单文件编辑按工作区配置使用隔离副本与本地审批。",
+      "经 MCP 批准或应用补丁（批准只在本地 operator 通道；agent_get 只返回提议摘要，不回传补丁正文）",
+      "Qoder 暂无同轮交互和附加文本工件；contextArtifactIds 须是本主体可读取的文本工件",
       "timeoutMs 非默认值（run 期限在首次受理时按服务端配置固定）",
       "任意 path/URL/凭据参数（strict schema 拒绝；模型只能经 agent_start.model 从配置允许列表选择，不接受 URL/密钥/额外供应商参数）",
       "operator 审批/解除阻塞入口（不注册为 MCP 工具）",
@@ -360,17 +384,6 @@ export async function handleArtifactRead(args: Args<z.infer<typeof artifactReadI
 // ---------------------------------------------------------------- 变更类
 
 export async function handleAgentStart(args: Args<z.infer<typeof agentStartInput>>, client: DaemonClient): Promise<ToolOutcome> {
-  // 非默认取值显式拒绝，不静默忽略（capabilities 同步声明）。
-  if (args.profile !== undefined && args.profile !== "review") {
-    throw new ZBridgeError("PROFILE_NOT_ALLOWED", "profile=\"edit\" 未开放：控制通道隔离未建立，真实 edit 固定关闭", {
-      details: { profile: args.profile },
-    });
-  }
-  if (args.contextArtifactIds !== undefined && args.contextArtifactIds.length > 0) {
-    throw new ZBridgeError("INVALID_ARGUMENT", "contextArtifactIds 首版不支持把工件注入 prompt；空数组可传，非空显式拒绝", {
-      details: { provided: args.contextArtifactIds.length },
-    });
-  }
   const status = await client.call<DaemonStatus>("ping", {});
   // OC-09 §4.4：新 gateway 面对旧 daemon（无版本字段或版本不同）必须在派发前拒绝，
   // 不能把本轮静默当成 OpenCode 执行。
@@ -406,11 +419,14 @@ export async function handleAgentStart(args: Args<z.infer<typeof agentStartInput
       serviceEpoch: args.serviceEpoch,
       workspaceSlug: workspace.name,
       ...(args.sessionId === undefined ? {} : { sessionId: args.sessionId }),
+      ...(args.profile === undefined ? {} : { profile: args.profile }),
       // OC-08：显式模型选择。格式/允许列表/继承语义由 daemon 受理路径统一裁决，
       // 这里不做第二次解释，保证错误码与幂等行为与 IPC 面一致。
       ...(args.model === undefined ? {} : { model: args.model }),
       // OC-09：显式后端选择。归属/继承/冲突语义同样在 daemon 受理路径裁决。
       ...(args.backend === undefined ? {} : { backend: args.backend }),
+      ...(args.automaticOperations === undefined ? {} : { automaticOperations: args.automaticOperations }),
+      ...(args.contextArtifactIds?.length ? { contextArtifactIds: args.contextArtifactIds } : {}),
     },
     { timeoutMs: 30_000 },
   );
@@ -429,6 +445,14 @@ export async function handleAgentInterrupt(args: Args<z.infer<typeof agentInterr
     { timeoutMs: 30_000 },
   );
   return ok(result);
+}
+
+export async function handleAgentSteer(args: Args<z.infer<typeof agentSteerInput>>, client: DaemonClient): Promise<ToolOutcome> {
+  return ok(await client.call<Record<string, unknown>>("run.steer", args));
+}
+
+export async function handleAgentAnswer(args: Args<z.infer<typeof agentAnswerInput>>, client: DaemonClient): Promise<ToolOutcome> {
+  return ok(await client.call<Record<string, unknown>>("run.answer", args));
 }
 
 export async function handleAgentCancel(args: Args<z.infer<typeof agentCancelInput>>, client: DaemonClient): Promise<ToolOutcome> {
@@ -470,6 +494,8 @@ export const IMPLEMENTED_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "agent_result",
   "agent_interrupt",
   "agent_cancel",
+  "agent_steer",
+  "agent_answer",
   "agent_sessions",
   "agent_close",
   "artifact_read",

@@ -16,6 +16,7 @@ export const ID_PREFIX = {
   approval: "apr",
   input: "inp",
   artifact: "art",
+  operation: "opr",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIX;
@@ -29,6 +30,7 @@ export type DirectiveId = Id<"directive">;
 export type ApprovalId = Id<"approval">;
 export type InputRequestId = Id<"input">;
 export type ArtifactId = Id<"artifact">;
+export type OperationId = Id<"operation">;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 

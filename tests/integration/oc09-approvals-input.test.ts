@@ -1,5 +1,5 @@
 /**
- * OC-09 复核修复：SDK 审批队列、AskUserQuestion 有界停止、B06 身份矛盾。
+ * SDK 审批队列、CodeBuddy 同轮问答、Qoder 有界停止和 B06 身份矛盾。
  *
  * 链路是真实 gateway → IPC → daemon → fake SDK worker；审批由 operator
  * 通道决定。审批与输入都不经 adapter 单测的自定义 sink 绕过产品队列。
@@ -257,8 +257,163 @@ test("P0：Qoder Read 审批 deny 回到同一 attempt，审批落库为 denied"
   }
 });
 
-for (const backend of ["codebuddy", "qoder"] as const) {
-  test(`P0：${backend} AskUserQuestion 走不支持输入的有界停止，不产生审批`, async () => {
+test("CodeBuddy 两个事实问题、追加指令和工件上下文经 MCP 送达", async () => {
+  const harness = await newHarness("codebuddy");
+  const gateway = await connectGateway(harness.dataRoot, "oc11-interaction");
+  try {
+    const { workspaceId, serviceEpoch } = await mainWorkspace(gateway);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await gateway.call(name, args);
+      assert.notEqual(response.isError, true, JSON.stringify(response.structuredContent));
+      return response.structuredContent!;
+    };
+    const started = await call("agent_start", { workspaceId, serviceEpoch, prompt: "SCENARIO:question", clientRequestId: "oc11-facts" });
+    const runId = started["runId"] as string;
+    const pending = (after?: string) => harness.waitFor("CodeBuddy 事实提问", async () => {
+      const result = await call("agent_get", { runId });
+      const input = result["pendingInput"] as { inputRequestId: string; question: { kind: string } } | null | undefined;
+      return input && input.inputRequestId !== after ? input : null;
+    });
+
+    const first = await pending();
+    assert.equal(first.question.kind, "single_choice");
+    const steer = { runId, serviceEpoch, clientRequestId: "oc11-steer", message: "Use answer once." };
+    const steeringReceipt = await call("agent_steer", steer);
+    assert.deepEqual(await call("agent_steer", steer), steeringReceipt);
+    assert.equal(steeringReceipt["accepted"], true);
+    const selection = {
+      runId, serviceEpoch, clientRequestId: "oc11-answer-1", inputRequestId: first.inputRequestId,
+      answer: { kind: "single_choice", selections: ["青色"], text: null },
+    };
+    const invalid = await gateway.call("agent_answer", { ...selection, answer: { ...selection.answer, selections: ["超出选项"] } });
+    assert.equal(invalid.isError, true);
+    assert.match(JSON.stringify(invalid.structuredContent), /INPUT_ANSWER_UNREPRESENTABLE/);
+    const receipt = await call("agent_answer", selection);
+    const second = await pending(first.inputRequestId);
+    assert.equal(second.question.kind, "multi_choice");
+    assert.deepEqual(await call("agent_answer", selection), receipt);
+    await call("agent_answer", {
+      ...selection, clientRequestId: "oc11-answer-2", inputRequestId: second.inputRequestId,
+      answer: { kind: "multi_choice", selections: ["简单", "清晰"], text: null },
+    });
+    await call("agent_wait", { runs: [{ runId }], returnWhen: "all_terminal", timeoutMs: 10_000 });
+    const get = await call("agent_get", { runId });
+    assert.equal(get["state"], "completed");
+    const captured = readFakeLog(harness.dataRoot, "codebuddy", "fake-sdk.json");
+    assert.equal((captured["steeringRequests"] as unknown[]).length, 1);
+    const calls = captured["canUseToolCalls"] as { decision: { behavior: string; updatedInput: { answers: Record<string, unknown> } } }[];
+    assert.equal(calls[0]?.decision.behavior, "allow");
+    assert.equal(calls[0]?.decision.updatedInput.answers["选哪个？"], "青色");
+    assert.deepEqual((await harness.operator<{ approvals: unknown[] }>("approval.list")).approvals, []);
+
+    const result = await call("agent_result", { runId });
+    const manifest = result["artifacts"] as { label: string; artifactId: string }[];
+    const artifact = manifest.find(({ label }) => label === "result");
+    assert.ok(artifact);
+    const args = {
+      workspaceId, serviceEpoch, sessionId: get["sessionId"], prompt: "SCENARIO:text",
+      clientRequestId: "oc11-context-1", contextArtifactIds: [artifact.artifactId],
+    };
+    const follow = await call("agent_start", args);
+    await call("agent_wait", { runs: [{ runId: follow["runId"] }], returnWhen: "all_terminal", timeoutMs: 10_000 });
+    assert.match(String(readFakeLog(harness.dataRoot, "codebuddy", "fake-sdk.json")["prompt"]), /调用方附加的工件数据.*FAKE 结果/s);
+    assert.equal((await call("agent_start", args))["reused"], true);
+    const conflict = await gateway.call("agent_start", { ...args, contextArtifactIds: [] });
+    assert.match(JSON.stringify(conflict.structuredContent), /IDEMPOTENCY_CONFLICT/);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("OpenCode 跨工作区同时提问，同一轮追加指令和转交答案，续轮读取文本工件", async () => {
+  const harness = await startDaemon({ scenario: "native-questions", activeRuns: 2 });
+  harnesses.push(harness);
+  const gateway = await connectGateway(harness.dataRoot, "opencode-interaction");
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const reply = await gateway.call(name, args);
+    assert.notEqual(reply.isError, true, JSON.stringify(reply.structuredContent));
+    return reply.structuredContent!;
+  };
+  try {
+    const { workspaceId, serviceEpoch } = await mainWorkspace(gateway);
+    const { workspaces } = await call("workspace_list") as { workspaces: { name: string; workspaceId: string }[] };
+    const alt = workspaces.find(({ name }) => name === "alt");
+    assert.ok(alt);
+    const startArgs = { workspaceId, serviceEpoch, prompt: "Native interactive run", clientRequestId: "oc12-start" };
+    const [main, other] = await Promise.all([
+      call("agent_start", startArgs),
+      call("agent_start", { ...startArgs, workspaceId: alt.workspaceId, clientRequestId: "oc12-alt" }),
+    ]);
+    const pending = (runId: unknown, after?: string) => harness.waitFor("OpenCode native question", async () => {
+      const run = await call("agent_get", { runId });
+      const input = run["pendingInput"] as { inputRequestId: string; question: { kind: string } } | null | undefined;
+      return input && input.inputRequestId !== after ? input : null;
+    });
+    const [first, unrelated] = await Promise.all([pending(main["runId"]), pending(other["runId"])]);
+    assert.equal(first.question.kind, "single_choice");
+    assert.deepEqual(new Set((await harness.status())["activeRunIds"] as string[]), new Set([main["runId"], other["runId"]]));
+    const answer = {
+      runId: main["runId"], serviceEpoch, inputRequestId: first.inputRequestId, clientRequestId: "oc12-answer",
+      answer: { kind: "single_choice", selections: ["青色"], text: null },
+    };
+    const wrong = await gateway.call("agent_answer", { ...answer, inputRequestId: unrelated.inputRequestId });
+    assert.match(JSON.stringify(wrong.structuredContent), /NOT_FOUND/);
+    const invalid = await gateway.call("agent_answer", { ...answer, answer: { ...answer.answer, selections: ["无效"] } });
+    assert.match(JSON.stringify(invalid.structuredContent), /INPUT_ANSWER_UNREPRESENTABLE/);
+    const steer = { runId: main["runId"], serviceEpoch, message: "WORKFLOW_STEER_MARKER", clientRequestId: "oc12-steer" };
+    const [steered, replayed] = await Promise.all([call("agent_steer", steer), call("agent_steer", steer)]);
+    assert.deepEqual(steered, replayed);
+    assert.equal(steered["accepted"], true);
+    const accepted = await call("agent_answer", answer);
+    const second = await pending(main["runId"], first.inputRequestId);
+    assert.equal(second.question.kind, "multi_choice");
+    assert.deepEqual(await call("agent_answer", answer), accepted);
+    await call("agent_answer", {
+      ...answer, inputRequestId: second.inputRequestId, clientRequestId: "oc12-answer-second",
+      answer: { kind: "multi_choice", selections: ["简单", "清晰"], text: null },
+    });
+    const otherRun = await call("agent_get", { runId: other["runId"] });
+    const cancelled = await call("agent_cancel", {
+      runId: other["runId"], serviceEpoch, expectedRevision: otherRun["revision"], clientRequestId: "oc12-cancel",
+    });
+    assert.equal(cancelled["state"], "cancelled");
+    assert.match(JSON.stringify((await gateway.call("agent_answer", {
+      ...answer, runId: other["runId"], inputRequestId: unrelated.inputRequestId, clientRequestId: "oc12-late",
+    })).structuredContent), /SESSION_BUSY|NOT_FOUND/);
+    await call("agent_wait", { runs: [{ runId: main["runId"] }], returnWhen: "all_terminal", timeoutMs: 10_000 });
+    const result = await call("agent_result", { runId: main["runId"], section: "agentReported" });
+    assert.match((result["page"] as { text: string }).text, /青色\|简单\|清晰 WORKFLOW_STEER_MARKER/);
+    const artifact = (result["artifacts"] as { label: string; artifactId: string }[]).find(({ label }) => label === "result");
+    assert.ok(artifact);
+    const { sessionId } = await call("agent_get", { runId: main["runId"] });
+    assert.ok(sessionId);
+    const followArgs = {
+      ...startArgs, sessionId, prompt: "WORKFLOW_FOLLOW_UP", clientRequestId: "oc12-context",
+      contextArtifactIds: [artifact.artifactId],
+    };
+    const follow = await call("agent_start", followArgs);
+    await call("agent_wait", { runs: [{ runId: follow["runId"] }], returnWhen: "all_terminal", timeoutMs: 10_000 });
+    const followResult = await call("agent_result", { runId: follow["runId"], section: "agentReported" });
+    assert.match((followResult["page"] as { text: string }).text, /attached/);
+    assert.equal((await call("agent_start", followArgs))["reused"], true);
+    assert.match(JSON.stringify((await gateway.call("agent_start", {
+      ...followArgs, contextArtifactIds: [],
+    })).structuredContent), /IDEMPOTENCY_CONFLICT/);
+    const sent = readFileSync(harness.paths.backendLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(sent.filter((row) => row.route.startsWith("POST /session/") && row.route.endsWith("/message")).length, 1);
+    const replies = sent.filter((row) => row.route.startsWith("POST /question/"));
+    assert.deepEqual(replies.map((row) => [row.route, row.body.answers]), [
+      ["POST /question/que_current/reply", [["青色"], ["简单", "清晰"]]],
+    ]);
+    assert.deepEqual((await harness.operator<{ approvals: unknown[] }>("approval.list")).approvals, []);
+  } finally {
+    await gateway.close();
+  }
+});
+
+{
+  const backend = "qoder";
+  test("Qoder AskUserQuestion 继续有界停止且不产生审批", async () => {
     const harness = await newHarness(backend);
     const gateway = await connectGateway(harness.dataRoot, `oc09-input-${backend}`);
     try {
@@ -279,7 +434,7 @@ for (const backend of ["codebuddy", "qoder"] as const) {
       const terminal = events.find((event) => event.type === "run.terminal" && event.state === "failed");
       assert.equal((terminal?.payload as Record<string, unknown> | undefined)?.["reason"], "INPUT_REQUIRED_UNSUPPORTED");
 
-      const captured = readFakeLog(harness.dataRoot, backend, backend === "codebuddy" ? "fake-sdk.json" : "fake-qoder-sdk.json");
+      const captured = readFakeLog(harness.dataRoot, backend, "fake-qoder-sdk.json");
       const calls = captured["canUseToolCalls"] as Array<{ tool: string; decision: { behavior: string; message?: string } }>;
       assert.equal(calls[0]?.tool, "AskUserQuestion");
       assert.equal(calls[0]?.decision.behavior, "deny");

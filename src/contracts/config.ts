@@ -26,7 +26,11 @@ import {
   QODER_ADAPTER_ID,
   CODEBUDDY_PINNED_CLI_VERSION,
   QODER_PINNED_CLI_VERSION,
+  isBackendId,
 } from "./version.ts";
+import { NATIVE_APPROVAL_MODES, checkNativeApprovalMode } from "./execution-policy.ts";
+import { commandParametersSchema, COMMAND_PREVIEW_ID, COMMAND_PREVIEW_MAX_TIMEOUT_MS } from "./controlled-command.ts";
+import { assertRelativeTargetPath } from "./operation.ts";
 
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
@@ -45,9 +49,11 @@ const workspaceConfigSchema = z.strictObject({
   profiles: z.array(z.enum(["review", "edit"])).min(1).max(2),
 });
 
+export const MAX_ACTIVE_RUNS = 4;
+
 const limitsSchema = z
   .strictObject({
-    activeRuns: z.number().int().min(1).max(2).default(1),
+    activeRuns: z.number().int().min(1).max(MAX_ACTIVE_RUNS).default(1),
     queuedRuns: z.number().int().min(1).max(20).default(20),
     queueTtlMs: z.number().int().min(10_000).max(600_000).default(300_000),
     runTimeoutMs: z.number().int().min(10_000).max(3_600_000).default(900_000),
@@ -106,6 +112,58 @@ const absolutePathSchema = z
   .refine((value) => isAbsolute(value), { message: "必须是绝对路径" })
   .refine((value) => !value.split(sep).includes(".."), { message: "不能包含 .. 段" });
 
+const commandPreviewIdSchema = z.string().regex(COMMAND_PREVIEW_ID, "命令 ID 只允许 1–32 个小写字母、数字和连字符");
+const commandExecutableSchema = absolutePathSchema.refine((value) => !value.includes("\0") && !value.endsWith(sep), {
+  message: "可执行文件路径不能包含 NUL 或以分隔符结尾",
+});
+const commandToolSchema = z.strictObject({ id: commandPreviewIdSchema, executable: commandExecutableSchema });
+const commandPreviewSchema = z.strictObject({
+  id: commandPreviewIdSchema,
+  backend: z.enum(["opencode", "codebuddy", "qoder"]).optional(),
+  executable: commandExecutableSchema,
+  args: commandParametersSchema,
+  timeoutMs: z.number().int().min(1).max(COMMAND_PREVIEW_MAX_TIMEOUT_MS),
+});
+
+export type CommandPreviewConfig = z.infer<typeof commandPreviewSchema>;
+export type CommandToolConfig = z.infer<typeof commandToolSchema>;
+
+const autoApprovalSchema = z.strictObject({
+  paths: z.array(z.string().refine((path) => {
+    try {
+      assertRelativeTargetPath(path);
+      return true;
+    } catch {
+      return false;
+    }
+  }, { message: "必须是工作副本内的相对路径或 glob" })).max(64).default([]),
+  commandIds: z.array(commandPreviewIdSchema).max(8).default([]),
+}).refine(({ paths, commandIds }) => paths.length + commandIds.length > 0, {
+  message: "至少声明一个文件范围或登记命令",
+});
+const commandToolsSchema = z.array(commandToolSchema).min(1).max(8).refine(
+  (tools) => new Set(tools.map((tool) => tool.id)).size === tools.length,
+  { message: "工具 ID 在同一工作区内必须唯一" },
+);
+
+const workspaceConfigV3Schema = workspaceConfigSchema.extend({
+  nativeWritePreview: z.boolean().optional(),
+  opencodeNativeDeletePreview: z.boolean().optional(),
+  opencodeAutoApproval: autoApprovalSchema.optional(),
+  opencodeCommandTools: commandToolsSchema.optional(),
+  codebuddyWritePreview: z.boolean().optional(),
+  codebuddyNativeDeletePreview: z.boolean().optional(),
+  codebuddyAutoApproval: autoApprovalSchema.optional(),
+  codebuddyCommandTools: commandToolsSchema.optional(),
+  qoderWritePreview: z.boolean().optional(),
+  qoderNativeDeletePreview: z.boolean().optional(),
+  qoderLiveSessionPreview: z.boolean().optional(),
+  commandPreview: z.array(commandPreviewSchema).max(8).refine(
+    (commands) => new Set(commands.map((command) => command.id)).size === commands.length,
+    { message: "命令 ID 在同一工作区内必须唯一" },
+  ).optional(),
+});
+
 /**
  * CodeBuddy／Qoder 的原生模型 ID：有界字符串。拒绝控制字符、空白、
  * URL 形态、绝对路径与 OpenCode 的 provider/model 双段格式——那些不是
@@ -142,6 +200,20 @@ const nativeModelsSchema = z
     message: "default 模型必须在 allowed 列表内",
   });
 
+/**
+ * 平台原生审批策略（OC-10-04）。默认 `operator`：与 OC-09 行为一致，每个
+ * 非硬拒绝工具都进一次性审批队列。
+ *
+ * `platform_auto` 只在平台侧已验证的后端上允许（当前仅 Qoder）；它**不产生**
+ * pending approval，由平台自行判断，产品侧只补执行审计。具体可接性由
+ * `checkNativeApprovalMode` 决定，配置校验层先拦一次，运行时再拦一次。
+ */
+const nativeApprovalConfigSchema = z
+  .strictObject({
+    mode: z.enum(NATIVE_APPROVAL_MODES).default("operator"),
+  })
+  .prefault({});
+
 /** 认证模式：每项只选一种；产品配置只保存模式与私有文件引用，不保存 token/key。 */
 const authConfigSchema = z.discriminatedUnion("mode", [
   z.strictObject({ mode: z.literal("cli-login") }),
@@ -169,6 +241,7 @@ const codebuddyBackendSchema = z.strictObject({
   executable: absolutePathSchema,
   auth: authConfigSchema,
   models: nativeModelsSchema,
+  approvals: nativeApprovalConfigSchema,
 });
 
 const qoderBackendSchema = z.strictObject({
@@ -178,6 +251,7 @@ const qoderBackendSchema = z.strictObject({
   executable: absolutePathSchema,
   auth: authConfigSchema,
   models: nativeModelsSchema,
+  approvals: nativeApprovalConfigSchema,
 });
 
 const backendEntrySchema = z.discriminatedUnion("adapter", [
@@ -200,18 +274,36 @@ const backendsRecordSchema = z
     { message: "backends 键只允许 opencode/codebuddy/qoder，且至少配置一项" },
   );
 
+/**
+ * OC-10-05：工具执行隔离（macOS Seatbelt）。
+ *
+ * - `off`（默认）：不包沙箱，与 05 之前的行为一致；
+ * - `auto`：探测到 `sandbox-exec` 可应用就把后端工作进程放进沙箱；不可用时
+ *   **如实报告 `unverified`** 并在日志里说明原因，不静默假装已隔离。
+ *
+ * 默认保持 `off` 是有意的：开启会改变三个后端的运行条件（可写目录、网络、
+ * 可读取的系统路径），必须逐后端真机回归后才适合做默认值——那是 OC-10-06 的
+ * 逐后端启用流程。05 交付的是「可运行、可验证」的隔离能力与边界证据。
+ */
+const isolationSchema = z
+  .strictObject({
+    mode: z.enum(["off", "auto"]).default("off"),
+  })
+  .prefault({});
+
 export const productConfigSchema = z.strictObject({
   schemaVersion: z.literal(CONFIG_SCHEMA_VERSION),
   mode: z.literal("personal"),
   defaultBackend: z.enum(["opencode", "codebuddy", "qoder"]),
   backends: backendsRecordSchema,
-  workspaces: z.array(workspaceConfigSchema).max(32).default([]),
+  workspaces: z.array(workspaceConfigV3Schema).max(32).default([]),
   limits: limitsSchema,
+  isolation: isolationSchema,
   transport: transportSchema,
 });
 
 export type ProductConfig = z.infer<typeof productConfigSchema>;
-export type WorkspaceConfig = z.infer<typeof workspaceConfigSchema>;
+export type WorkspaceConfig = z.infer<typeof workspaceConfigV3Schema>;
 export type ProductLimits = ProductConfig["limits"];
 /** v3 配置里单个后端项（按 adapter 判别后的联合）。 */
 export type BackendConfigEntry = z.infer<typeof backendEntrySchema>;
@@ -284,6 +376,12 @@ function backendTableIssues(config: ProductConfig): string[] {
     if (entry.adapter !== expectedAdapter[id]) {
       issues.push(`backends.${id}.adapter: 后端 ${id} 只接受 ${expectedAdapter[id]}，收到 ${entry.adapter}`);
     }
+    // OC-10-04：平台原生审批只在实测通过的平台上可用；未通过的后端明确报错，
+    // 不静默降级成 operator（否则用户以为开了 auto，实际还是逐次人工）。
+    if (isBackendId(id) && (entry.adapter === CODEBUDDY_ADAPTER_ID || entry.adapter === QODER_ADAPTER_ID)) {
+      const problem = checkNativeApprovalMode(id, entry.approvals.mode);
+      if (problem !== null) issues.push(`backends.${id}.approvals.mode: ${problem}`);
+    }
   }
   const defaultEntry = config.backends[config.defaultBackend];
   if (defaultEntry === undefined) {
@@ -316,6 +414,9 @@ export function normalizeLegacyV2Config(input: LegacyV2Config): ProductConfig {
     },
     workspaces: input.workspaces,
     limits: input.limits,
+    // OC-10-05 的隔离是 v3 新增能力；v2 配置没有这一项，规范化后按默认关闭处理
+    // （不猜测用户意图，也不在读取时打开会改变运行条件的开关）。
+    isolation: { mode: "off" },
     transport: input.transport,
   };
 }
@@ -395,6 +496,70 @@ export function validateConfigObject(
     if (problem) issues.push(`workspaces.${workspace.id}.root: ${problem}`);
     if (new Set(workspace.profiles).size !== workspace.profiles.length) {
       issues.push(`workspaces.${workspace.id}.profiles: 存在重复 profile`);
+    }
+    if (workspace.nativeWritePreview === true && (
+      !workspace.profiles.includes("edit") || config.isolation.mode !== "auto" || config.backends.opencode?.enabled !== true
+    )) {
+      issues.push(`workspaces.${workspace.id}.nativeWritePreview: 需要 edit profile、isolation.mode=auto 和启用的 OpenCode`);
+    }
+    const opencode = config.backends.opencode;
+    if (workspace.opencodeNativeDeletePreview === true && (
+      !workspace.profiles.includes("edit") || config.isolation.mode !== "auto" || opencode?.adapter !== OPENCODE_ADAPTER_ID ||
+      !opencode.enabled
+    )) {
+      issues.push(`workspaces.${workspace.id}.opencodeNativeDeletePreview: 需要 edit、isolation.mode=auto 和启用的 OpenCode`);
+    }
+    const codebuddy = config.backends.codebuddy;
+    const codebuddyPreview = workspace.codebuddyWritePreview === true ? "codebuddyWritePreview"
+      : workspace.codebuddyNativeDeletePreview === true ? "codebuddyNativeDeletePreview" : null;
+    if (codebuddyPreview !== null && (
+      !workspace.profiles.includes("edit") || config.isolation.mode !== "auto" ||
+      codebuddy?.adapter !== CODEBUDDY_ADAPTER_ID || !codebuddy.enabled || codebuddy.auth.mode !== "cli-login" ||
+      codebuddy.approvals.mode !== "operator"
+    )) {
+      issues.push(`workspaces.${workspace.id}.${codebuddyPreview}: 需要 edit、isolation.mode=auto、启用的 CodeBuddy CLI 登录和 operator 审批`);
+    }
+    for (const backendId of ["opencode", "codebuddy"] as const) {
+      const backend = config.backends[backendId];
+      const isolatedBackend = config.isolation.mode === "auto" && backend?.enabled === true;
+      if (workspace[`${backendId}CommandTools`] !== undefined && !isolatedBackend) {
+        issues.push(`workspaces.${workspace.id}.${backendId}CommandTools: 需要 isolation.mode=auto 和启用的 ${backendId}`);
+      }
+      const autoApproval = workspace[`${backendId}AutoApproval`];
+      if (autoApproval === undefined) continue;
+      const label = `workspaces.${workspace.id}.${backendId}AutoApproval`;
+      if (!isolatedBackend || (backend?.adapter === CODEBUDDY_ADAPTER_ID && backend.approvals.mode !== "operator")) {
+        issues.push(`${label}: 需要 isolation.mode=auto 和启用的 ${backendId} 本地审批`);
+      }
+      for (const id of autoApproval.commandIds) {
+        if (!workspace.commandPreview?.some((entry) => entry.id === id && (entry.backend ?? "opencode") === backendId)) {
+          issues.push(`${label}.commandIds: ${id} 未登记为当前工作区的 ${backendId} 命令`);
+        }
+      }
+    }
+    const qoder = config.backends.qoder;
+    const qoderPreview = workspace.qoderWritePreview === true ? "qoderWritePreview"
+      : workspace.qoderNativeDeletePreview === true ? "qoderNativeDeletePreview" : null;
+    if (qoderPreview !== null && (
+      !workspace.profiles.includes("edit") || config.isolation.mode !== "auto" ||
+      qoder?.adapter !== QODER_ADAPTER_ID || !qoder.enabled || qoder.auth.mode !== "cli-login" || qoder.approvals.mode !== "operator"
+    )) {
+      issues.push(`workspaces.${workspace.id}.${qoderPreview}: 需要 edit、isolation.mode=auto、启用的 Qoder CLI 登录和 operator 审批`);
+    }
+    if (workspace.qoderLiveSessionPreview === true && qoderPreview === null) {
+      issues.push(`workspaces.${workspace.id}.qoderLiveSessionPreview: 需要 Qoder 原生写入或删除预览`);
+    }
+    if ((workspace.commandPreview?.length ?? 0) > 0 && config.isolation.mode !== "auto") {
+      issues.push(`workspaces.${workspace.id}.commandPreview: 需要 isolation.mode=auto`);
+    }
+    for (const entry of workspace.commandPreview ?? []) {
+      const backend = entry.backend ?? "opencode";
+      if (config.backends[backend]?.enabled !== true) {
+        issues.push(`workspaces.${workspace.id}.commandPreview.${entry.id}: 后端 ${backend} 必须已启用`);
+      }
+      if (backend === "qoder" && (qoder?.adapter !== QODER_ADAPTER_ID || qoder.auth.mode !== "cli-login")) {
+        issues.push(`workspaces.${workspace.id}.commandPreview.${entry.id}: Qoder 命令预览需要 CLI 登录`);
+      }
     }
   }
 

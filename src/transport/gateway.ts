@@ -22,6 +22,7 @@ import { TOOL_MANIFEST, type ToolName } from "../contracts/tools.ts";
 import { PRODUCT_VERSION } from "../contracts/version.ts";
 import type { DaemonClient, ToolOutcome } from "./handlers.ts";
 import {
+  handleAgentAnswer,
   handleAgentCapabilities,
   handleAgentCancel,
   handleAgentClose,
@@ -31,6 +32,7 @@ import {
   handleAgentResult,
   handleAgentSessions,
   handleAgentStart,
+  handleAgentSteer,
   handleAgentWait,
   handleArtifactRead,
   handleWorkspaceList,
@@ -86,6 +88,10 @@ export async function dispatchTool(
         return handleAgentInterrupt(args as never, client);
       case "agent_cancel":
         return handleAgentCancel(args as never, client);
+      case "agent_steer":
+        return handleAgentSteer(args as never, client);
+      case "agent_answer":
+        return handleAgentAnswer(args as never, client);
       case "agent_sessions":
         return handleAgentSessions(args as never, client);
       case "agent_close":
@@ -144,7 +150,8 @@ export async function runStdioGateway(options: {
     client,
     instructions:
       "CLI MCP Bridge：通过本地 daemon 受理 review 任务、观察进度并读取结果与工件。" +
-      "所有查询不触发模型执行；profile=edit、非空 contextArtifactIds、非默认 timeoutMs 明确拒绝；" +
+      "所有查询不触发模型执行；profile=edit 按后端和工作区配置启用。" +
+      "OpenCode 和 CodeBuddy 支持附加文本工件、追加指令和转交用户回答。timeoutMs 沿用服务端设置。" +
       "模型经 agent_start.model 从本地配置允许列表选择（见 agent_capabilities.models），省略沿用会话选择。",
   });
   options.onEvent?.(`gateway ready pid=${process.pid} socket=${paths.clientSocket} tools=${gateway.registeredTools.length}`);

@@ -93,11 +93,11 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
     await gateway.close();
   });
 
-  await t.test("tools/list 发现 12 个工具且与 manifest 一致", async () => {
+  await t.test("tools/list 发现 14 个工具且与 manifest 一致", async () => {
     const tools = await gateway.client.listTools();
     const names = tools.tools.map((tool) => tool.name).sort();
     assert.deepEqual(names, TOOL_MANIFEST.map((tool) => tool.name as string).sort());
-    assert.equal(names.length, 12);
+    assert.equal(names.length, 14);
     const manifestByName = new Map(TOOL_MANIFEST.map((tool) => [tool.name, tool]));
     for (const tool of tools.tools) {
       const definition = manifestByName.get(tool.name as ToolName);
@@ -121,9 +121,32 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
     const caps = await callTool(gateway, "agent_capabilities", {});
     assert.notEqual(caps.isError, true);
     const payload = caps.structuredContent as Record<string, unknown>;
-    assert.equal(payload["contractVersion"], "2");
+    assert.equal(payload["contractVersion"], "9");
     assert.equal(payload["editEnabled"], false);
     assert.equal(payload["controlChannelIsolation"], "unverified");
+    // OC-10：执行能力按后端声明，默认全关（结构就位 ≠ 已开放）。
+    const execution = payload["execution"] as {
+      profiles: string[];
+      edit: { patch: boolean; native: boolean };
+      shell: boolean;
+      operations: { contractAvailable: boolean; proposeEnabled: boolean };
+    };
+    // OC-10-03：受控补丁开放，原生写入与 shell 仍关闭。
+    assert.deepEqual(execution.profiles, ["review"]);
+    assert.deepEqual(execution.edit, { patch: true, native: false });
+    assert.equal(execution.shell, false);
+    assert.equal(execution.operations.contractAvailable, true);
+    assert.equal(execution.operations.proposeEnabled, true);
+    const backends = payload["backends"] as
+      | Array<{ id: string; execution: { backendId: string; edit: unknown; shell: boolean } }>
+      | null;
+    if (backends !== null) {
+      for (const backend of backends) {
+        assert.equal(backend.execution.backendId, backend.id, "逐后端能力必须自己声明 backendId");
+        assert.deepEqual(backend.execution.edit, { patch: true, native: false });
+        assert.equal(backend.execution.shell, false);
+      }
+    }
     assert.equal(Number(payload["serviceEpoch"]) >= 1, true);
     epoch = Number(payload["serviceEpoch"]);
     const unsupported = payload["unsupported"] as string[];
@@ -236,7 +259,7 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
     const snapshot = get.structuredContent as Record<string, unknown>;
     assert.equal(snapshot["state"], "completed");
     assert.equal(snapshot["resultReady"], true);
-    assert.equal(snapshot["contractVersion"], "2");
+    assert.equal(snapshot["contractVersion"], "9");
     assert.equal(Number(snapshot["revision"]) > 0, true);
 
     // events 分页

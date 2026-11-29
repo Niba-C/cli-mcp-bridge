@@ -7,6 +7,22 @@
  */
 import { spawnSync } from "node:child_process";
 
+/**
+ * `ps` 子进程固定 C locale。
+ *
+ * `ps -o lstart=` 的输出随 locale 变化：中文环境是 `三 11月/18 22:05:10 2026`，
+ * 英文才是 `Wed Nov 18 22:05:10 2026`。这个字符串是 worker 的
+ * `process_identity`，要跨重启逐字比对——跟着用户界面语言漂移，
+ * 同一进程换个 shell 语言就会被判成 `pid_reused`。
+ *
+ * **必须在调用时合并**，不能在模块加载时快照 `process.env`：
+ * 测试（以及任何运行时改 PATH 的调用方）用「PATH 指向空目录」模拟
+ * `ps` 不存在，快照会把旧 PATH 带进去，`ps` 照样能跑，模拟就失效了。
+ */
+function psEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, LC_ALL: "C", LC_TIME: "C" };
+}
+
 export interface ProcessInfo {
   readonly pid: number;
   readonly ppid: number;
@@ -22,7 +38,7 @@ export type ProcessTableRead =
  * 否则父进程一死就会错误地宣称 exited=true。
  */
 export function readProcessTable(): ProcessTableRead {
-  const result = spawnSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: 5_000 });
+  const result = spawnSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: 5_000, env: psEnv() });
   if (result.error !== undefined) return { ok: false, reason: `ps 执行失败：${result.error.name}` };
   if (result.status !== 0) return { ok: false, reason: `ps 退出码 ${String(result.status)}` };
   if (typeof result.stdout !== "string") return { ok: false, reason: "ps 没有输出" };
@@ -63,7 +79,7 @@ export function isProcessAlive(pid: number): boolean {
  */
 export function processIdentity(pid: number): string | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  const result = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 5_000 });
+  const result = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 5_000, env: psEnv() });
   if (result.status !== 0 || typeof result.stdout !== "string") return null;
   const trimmed = result.stdout.trim();
   return trimmed.length > 0 ? trimmed : null;

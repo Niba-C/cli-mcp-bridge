@@ -19,6 +19,7 @@ import type {
   BackendEventSink,
   TurnSpec,
 } from "../../src/contracts/backend.ts";
+import type { InputAnswer, QuestionSchema } from "../../src/contracts/input.ts";
 import { CodebuddyAdapter } from "../../src/backend/codebuddy/adapter.ts";
 import { isProcessAlive, processIdentity } from "../../src/core/proc.ts";
 import { verifyOwnership } from "../../src/daemon/ownership.ts";
@@ -183,6 +184,30 @@ test("OC-09-03 CodeBuddy：error subtype 映射为 failed；无结构终态收�
   }
 });
 
+test("OC-09-03 CodeBuddy：CLI 自报错误必须带进终态原因（P2 回归）", async () => {
+  const root = mkdtempSync(join(tmpdir(), "oc09-cb-"));
+  const adapter = makeAdapter(root);
+  try {
+    const started = Date.now();
+    const outcome = await adapter.execute(
+      spec("SCENARIO:cli-error", {
+        session: { backendSessionId: "cb-cli-err", serverEpoch: 1, backendVersion: null },
+        runId: "run_00000000-0000-4000-8000-0000000000cd" as TurnSpec["runId"],
+      }),
+      denySink(),
+    );
+    const elapsedMs = Date.now() - started;
+    // 修复前的行为：CLI 原文被丢，终态是 failed + 「SDK 执行异常: unknown」。
+    assert.equal(outcome.kind, "failed", "CLI 自报错误是确定失败，不能记 unknown");
+    assert.equal(outcome.error?.code, "cli_error");
+    assert.match(outcome.error?.message ?? "", /Authentication required/, "CLI 原文必须出现在终态原因里");
+    assert.ok(elapsedMs < 10_000, `拿到 error 后必须立即收敛，实际 ${elapsedMs}ms`);
+  } finally {
+    await adapter.close().catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("OC-09-03 CodeBuddy：Write 硬拒绝不进审批；Read 走审批且 allow_once 放行", async () => {
   const root = mkdtempSync(join(tmpdir(), "oc09-cb-"));
   const adapter = makeAdapter(root);
@@ -232,6 +257,46 @@ test("OC-09-03 CodeBuddy：interrupt 经协议路径确认停止", async () => {
     assert.ok(captured.interruptCount >= 1, "SDK interrupt 应被调用");
   } finally {
     await adapter.close().catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CodeBuddy 正在等待答案时可受理原生 steer，并把多题答案交回同一轮", { timeout: 12_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "oc-cb-input-"));
+  const adapter = makeAdapter(root);
+  const request = spec("SCENARIO:question");
+  const questions: QuestionSchema[] = [];
+  let answerFirst!: (answer: InputAnswer) => void;
+  const first = new Promise<InputAnswer>((resolve) => { answerFirst = resolve; });
+  const sink: BackendEventSink = {
+    ...denySink(),
+    requestInput(schema) {
+      questions.push(schema);
+      return questions.length === 1 ? first : Promise.resolve({
+        kind: "multi_choice", selections: ["简单", "清晰"], text: null,
+      });
+    },
+  };
+  try {
+    const outcomePromise = adapter.execute(request, sink);
+    await waitUntil(() => questions.length > 0, 4_000);
+    assert.equal(questions[0]?.kind, "single_choice");
+    const additionalInstruction = "追加一条实际需要执行的消息";
+    await adapter.steer(request.runId, additionalInstruction);
+    answerFirst({ kind: "single_choice", selections: ["青色"], text: null });
+    const outcome = await outcomePromise;
+    assert.equal(outcome.kind, "completed");
+    assert.deepEqual(questions.map((question) => question.kind), ["single_choice", "multi_choice"]);
+    const captured = JSON.parse(readFileSync(join(root, "state", "fake-sdk.json"), "utf8"));
+    assert.deepEqual(captured.steeringRequests, [{
+      subtype: "steer", session_id: "cb-fake-session", content_blocks: [{ type: "text", text: additionalInstruction }],
+    }]);
+    const decision = captured.canUseToolCalls.at(-1).decision;
+    assert.equal(decision.behavior, "allow");
+    assert.deepEqual(decision.updatedInput.answers, { "选哪个？": "青色", "选哪些？": "简单, 清晰" });
+    await assert.rejects(adapter.steer(request.runId, additionalInstruction), { code: "RESULT_NOT_READY" });
+  } finally {
+    await adapter.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

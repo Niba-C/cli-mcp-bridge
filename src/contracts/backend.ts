@@ -9,8 +9,9 @@
  * - 不传 cwd / argv / 可执行文件：工作区根只来自已登记的 workspace，可执行文件固定；
  * - 不暴露 provider/密钥或任意后端 URL：模型只按受控 profile 映射。
  */
-import type { ApprovalDecision, ApprovalRequestKind } from "./approval.ts";
+import type { ApprovalDecision, ApprovalRequestKind, LocalApprovalActor } from "./approval.ts";
 import type { InputAnswer, QuestionSchema } from "./input.ts";
+import type { PolicyAuditEntry } from "./execution-policy.ts";
 import type { IsoTimestamp } from "./common.ts";
 import type { RunId } from "./ids.ts";
 import type { StopReason, TerminalRunState } from "./run.ts";
@@ -156,7 +157,7 @@ export interface BackendApprovalRequest {
 
 /** 适配器只能拿到这四种答复；timeout/channel_lost 都不是「用户拒绝」。 */
 export type ApprovalAnswer =
-  | { readonly decision: ApprovalDecision; readonly actor: "operator" }
+  | { readonly decision: ApprovalDecision; readonly actor: LocalApprovalActor }
   | { readonly decision: "timeout"; readonly actor: "product_expiry" }
   | { readonly decision: "channel_lost"; readonly actor: "channel_lost" };
 
@@ -166,6 +167,12 @@ export type BackendEvent =
   | { readonly type: "tool"; readonly tool: ToolCallSummary }
   | { readonly type: "approval_requested"; readonly request: BackendApprovalRequest }
   | { readonly type: "input_requested"; readonly schema: QuestionSchema }
+  /**
+   * 平台执行审计（OC-10-04）。与 `approval_requested` 严格分开：
+   * 平台自行放行的调用**不产生**审批记录，只产生这条观测；
+   * 它的 `decisionSource` 绝不能冒记成 `operator`。
+   */
+  | { readonly type: "policy"; readonly audit: PolicyAuditEntry }
   | { readonly type: "stderr"; readonly tail: string }
   | { readonly type: "warning"; readonly code: string; readonly message: string };
 
@@ -232,6 +239,18 @@ export interface Capability {
   readonly evidenceRef: string | null;
   readonly limitation?: string;
 }
+
+/**
+ * 控制通道隔离的**运行时**状态（OC-10-05）。
+ *
+ * - `enforced`：配置要求隔离，且本轮所有后端工作进程确实被 Seatbelt 包住；
+ * - `unverified`：没有 OS 级边界（未启用、或本机 Seatbelt 不可应用）。
+ *
+ * 只有这两个取值：不存在「大概隔离了」这种中间态。任何一项证据缺失都必须是
+ * `unverified`——尤其是「配置写了 auto 但 sandbox_apply 被拒」这种最容易被误读成
+ * 「已隔离」的情形。
+ */
+export type ControlChannelIsolationStatus = "enforced" | "unverified";
 
 /** 适配器对后端暴露的最小方法集；不是 MCP 工具，也不保证都已验证。 */
 export const METHOD_NAMES = [

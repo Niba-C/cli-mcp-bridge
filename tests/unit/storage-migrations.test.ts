@@ -21,16 +21,17 @@ test("migrations 只在首次应用，重复执行不重复写版本", () => {
     assert.equal(store.migrate(), CURRENT_SCHEMA_VERSION);
     assert.equal(store.migrate(), CURRENT_SCHEMA_VERSION);
     const applied = store.appliedMigrations();
-    // OC-09 migration v5（三后端身份列）之后共五版。
+    // OC-10 迁移 v6（操作记录 + 决策来源扩展）之后共六版。
     assert.deepEqual(
       applied.map((item) => item.version),
-      [1, 2, 3, 4, 5],
+      [1, 2, 3, 4, 5, 6],
     );
     assert.equal(applied[0]?.name, "initial-persistence");
     assert.equal(applied[1]?.name, "oc04-daemon-ownership");
     assert.equal(applied[2]?.name, "oc05-tool-receipts");
     assert.equal(applied[3]?.name, "oc08-model-selection");
     assert.equal(applied[4]?.name, "oc09-backend-identity");
+    assert.equal(applied[5]?.name, "oc10-operation-contract");
   } finally {
     store.close();
   }
@@ -53,10 +54,10 @@ test("OC-09 v5：默认行确定标记 opencode，新代际可登记其它后端
       const server = store.beginServerInstance({ serviceEpoch: service.serviceEpoch, backendId: "codebuddy", at: T1 });
       assert.equal(server.backendId, "codebuddy");
 
-      // 迁移列表完整：v1–v5。
+      // 迁移列表完整：v1–v6。
       assert.deepEqual(
         store.appliedMigrations().map((r) => r.version),
-        [1, 2, 3, 4, 5],
+        [1, 2, 3, 4, 5, 6],
       );
     } finally {
       store.close();
@@ -67,10 +68,65 @@ test("OC-09 v5：默认行确定标记 opencode，新代际可登记其它后端
 });
 
 test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不回填", () => {
+  /**
+   * 把 approvals 还原成 v5 的三值 CHECK 形状。
+   * v6 重建过这张表，降级不还原就等于伪造升级起点。
+   */
+  const restoreApprovalsAsV5 = (db: DatabaseSync): void => {
+    db.exec(`CREATE TABLE approvals_v5 (
+       approval_id TEXT PRIMARY KEY,
+       owner_id TEXT NOT NULL,
+       run_id TEXT NOT NULL REFERENCES runs(run_id),
+       session_id TEXT NOT NULL REFERENCES sessions(session_id),
+       workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+       attempt_id TEXT NOT NULL REFERENCES dispatch_intents(attempt_id),
+       server_epoch INTEGER NOT NULL REFERENCES server_instances(server_epoch),
+       request_kind TEXT NOT NULL
+         CHECK (request_kind IN ('tool_permission','plan_approval','scope_expansion','sandbox_write','unknown')),
+       tool_name TEXT NOT NULL,
+       tool_call_id TEXT NOT NULL,
+       arguments_text TEXT NOT NULL,
+       target_paths TEXT NOT NULL,
+       payload_hash TEXT NOT NULL,
+       policy_version TEXT NOT NULL,
+       expires_at TEXT NOT NULL,
+       repeat_count INTEGER NOT NULL CHECK (repeat_count >= 1),
+       state TEXT NOT NULL CHECK (state IN ('pending','approved','denied','expired','cancelled')),
+       decision_actor TEXT CHECK (decision_actor IN ('operator','product_expiry','channel_lost')),
+       decided_at TEXT,
+       created_at TEXT NOT NULL,
+       revision INTEGER NOT NULL CHECK (revision >= 1),
+       UNIQUE (attempt_id, tool_call_id, request_kind),
+       CHECK ((state = 'pending') = (decided_at IS NULL)),
+       CHECK (state = 'pending' OR decision_actor IS NOT NULL)
+     )`);
+    db.exec(`INSERT INTO approvals_v5
+       (approval_id, owner_id, run_id, session_id, workspace_id, attempt_id, server_epoch,
+        request_kind, tool_name, tool_call_id, arguments_text, target_paths, payload_hash,
+        policy_version, expires_at, repeat_count, state, decision_actor, decided_at,
+        created_at, revision)
+     SELECT
+        approval_id, owner_id, run_id, session_id, workspace_id, attempt_id, server_epoch,
+        request_kind, tool_name, tool_call_id, arguments_text, target_paths, payload_hash,
+        policy_version, expires_at, repeat_count, state, decision_actor, decided_at,
+        created_at, revision
+       FROM approvals`);
+    db.exec("DROP TABLE approvals");
+    db.exec("ALTER TABLE approvals_v5 RENAME TO approvals");
+    db.exec("CREATE INDEX ix_approvals_run ON approvals(run_id, state)");
+  };
+
   /** 把当前库降回目标版本形状；仅用于构造真实升级起点。 */
   const downgrade = (dbPath: string, target: 3 | 4): void => {
     const db = new DatabaseSync(dbPath);
     db.exec("BEGIN");
+    // 先撤 v6：operations 引用 approvals，必须先去引用再换表。
+    db.exec("DROP INDEX IF EXISTS ix_operations_run");
+    db.exec("DROP INDEX IF EXISTS ix_operations_pending");
+    db.exec("DROP INDEX IF EXISTS ix_operations_approval");
+    db.exec("DROP TABLE IF EXISTS operations");
+    restoreApprovalsAsV5(db);
+    db.prepare("DELETE FROM schema_migrations WHERE version = 6").run();
     db.exec("DROP INDEX IF EXISTS ix_sessions_backend");
     db.exec("DROP INDEX IF EXISTS ix_runs_backend");
     db.exec("ALTER TABLE sessions DROP COLUMN backend_id");
@@ -101,8 +157,8 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
     try {
       assert.deepEqual(
         store.appliedMigrations().map((row) => row.version),
-        [1, 2, 3, 4, 5],
-        `v${target} 起点应补齐到 v5`,
+        [1, 2, 3, 4, 5, 6],
+        `v${target} 起点应补齐到 v6`,
       );
       assert.equal(store.sessions.require(fixture.session.sessionId).backendId, "opencode");
       assert.equal(store.runs.require(runId).backendId, "opencode");
@@ -139,8 +195,8 @@ test("文件数据库重开后数据仍在：实体、回执、事件、绑定",
     store.close();
 
     store = BridgeStore.open(temp.path);
-    // OC-09 后共五版 migration。
-    assert.equal(store.appliedMigrations().length, 5);
+    // OC-10 后共六版 migration。
+    assert.equal(store.appliedMigrations().length, 6);
     assert.equal(store.workspaces.get(fixture.workspaceId)?.name, "oc02-fixture");
 
     const session = store.sessions.require(fixture.session.sessionId);

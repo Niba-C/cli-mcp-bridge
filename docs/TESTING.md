@@ -16,7 +16,7 @@ npm run check:release
 
 ## 真实模型验收
 
-真实测试会消耗本人账号资源，默认关闭；本次发布整理不执行真实调用。普通 CI 只运行离线测试。
+真实测试默认关闭。显式开启会使用本人账号的模型配额，普通 CI 运行离线测试。
 
 CodeBuddy / Qoder：
 
@@ -37,5 +37,13 @@ ZB_OC03_LIVE=1 npm run test:oc03-live -- \
 ```
 
 该入口固定 MiniMax 供应商，最多 8 个用户轮次；供应商或模型错误会停止。通用 `npm run test:live` 始终拒绝，要求选择具体入口。
+
+OpenCode / CodeBuddy 协作及自动审批验收使用已安装的 Codex app-server 和本机私有桥接配置。使用 `--decision workflows` 验证并行、问答、临时命令、工件及补丁交付。自动审批矩阵使用 `--decision auto-approval`，或加 `--auto-case` 选单项。
+
+```sh
+ZB_OC10_LIVE=1 node tests/live/oc10-opencode-edit-daemon.mjs \
+  --backend opencode --config /absolute/private/config.json \
+  --decision workflows --codex-app-server
+```
 
 验收产生的日志、数据库、工件和配置只留本机，不上传到 Issue、GitHub Actions artifact 或 Release；报告问题只提供版本、错误码、复现步骤和脱敏摘要。

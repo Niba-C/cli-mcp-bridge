@@ -12,6 +12,7 @@ export * from "./session.ts";
 export * from "./run.ts";
 export * from "./events.ts";
 export * from "./approval.ts";
+export * from "./operation.ts";
 export * from "./input.ts";
 export * from "./artifacts.ts";
 export * from "./paging.ts";

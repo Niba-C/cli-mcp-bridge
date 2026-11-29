@@ -19,6 +19,7 @@ import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { readRequests } from "../helpers/oc03-harness.ts";
+import { dispatchPrompt } from "../helpers/dispatch-prompt.ts";
 import { cleanupHarness, CLI_MAIN, startDaemon, type DaemonHarness } from "../helpers/oc04-harness.ts";
 
 interface McpCallResult {
@@ -245,7 +246,7 @@ test("OC-06 MCP 运行中 cancel：daemon 强退重启后回执重放，run 不�
   const beforeDispatch = dispatchRows(harness, runId);
   assert.equal(beforeDispatch.length, 1, "取消前恰有一次派发意图");
   assert.notEqual(beforeDispatch[0]?.phase, "not_sent");
-  assert.deepEqual(promptTexts(harness), [prompt]);
+  assert.deepEqual(promptTexts(harness), [dispatchPrompt(prompt)]);
 
   const cancelled = await cancelRunningRun(gateway, {
     runId,
@@ -261,7 +262,7 @@ test("OC-06 MCP 运行中 cancel：daemon 强退重启后回执重放，run 不�
   harness.daemon.kill("SIGKILL");
   await harness.waitExit(10_000);
   assert.equal(isAlive(pid), true, "daemon 强退后 worker 仍在运行（这正是恢复要处理的孤儿）");
-  assert.deepEqual(promptTexts(harness), [prompt], "强退本身不得触发重发");
+  assert.deepEqual(promptTexts(harness), [dispatchPrompt(prompt)], "强退本身不得触发重发");
 
   await harness.respawn();
   await waitUntil("恢复后回收遗留 worker", () => !isAlive(pid), 10_000);
@@ -300,7 +301,7 @@ test("OC-06 MCP 运行中 cancel：daemon 强退重启后回执重放，run 不�
   const afterDispatch = dispatchRows(harness, runId);
   assert.equal(afterDispatch.length, 1);
   assert.equal(afterDispatch[0]?.attemptId, beforeDispatch[0]?.attemptId, "重启不得生成新 attempt");
-  assert.deepEqual(promptTexts(harness), [prompt], "整个取消流程只有一次派发");
+  assert.deepEqual(promptTexts(harness), [dispatchPrompt(prompt)], "整个取消流程只有一次派发");
 });
 
 test("OC-06 MCP 派发后 daemon 强退：unknown、回收 worker、禁止重放并阻塞同会话", async (t) => {
@@ -353,7 +354,7 @@ test("OC-06 MCP 派发后 daemon 强退：unknown、回收 worker、禁止重放
   const beforeDispatch = dispatchRows(harness, runId);
   assert.equal(beforeDispatch.length, 1, "崩溃前恰有一次派发意图");
   assert.notEqual(beforeDispatch[0]?.phase, "not_sent");
-  assert.deepEqual(promptTexts(harness), [prompt]);
+  assert.deepEqual(promptTexts(harness), [dispatchPrompt(prompt)]);
 
   // 派发后强退：没有任何终态证据，产品必须按 unknown 处理。
   harness.daemon.kill("SIGKILL");
@@ -404,7 +405,7 @@ test("OC-06 MCP 派发后 daemon 强退：unknown、回收 worker、禁止重放
   const afterCrashDispatch = dispatchRows(harness, runId);
   assert.deepEqual(afterCrashDispatch, beforeDispatch, "恢复不得新增或改写旧 run 的派发证据");
   assert.equal(afterCrashDispatch.length, 1, "重启不得为旧 run 新增派发意图");
-  assert.deepEqual(promptTexts(harness), [prompt], "重启后不得重发旧 prompt");
+  assert.deepEqual(promptTexts(harness), [dispatchPrompt(prompt)], "重启后不得重发旧 prompt");
 
   // operator 本地核对后解除阻塞——不是 MCP 工具，不能被 worker 自批。
   await harness.operator("session.release", { sessionId: running.sessionId, note: "OC-06 离线故障核对" });
@@ -428,7 +429,7 @@ test("OC-06 MCP 派发后 daemon 强退：unknown、回收 worker、禁止重放
 
   // 续接是一次全新派发：新 worker 只收到新 prompt，旧 prompt 不在日志里；
   // 旧 run 仍只有原 attempt。
-  assert.deepEqual(promptTexts(harness), ["只回复 READY"], "续接只派发新 prompt，旧 prompt 没有被重放");
+  assert.deepEqual(promptTexts(harness), [dispatchPrompt("只回复 READY")], "续接只派发新 prompt，旧 prompt 没有被重放");
   assert.equal(dispatchRows(harness, runId).length, 1);
   assert.equal(dispatchRows(harness, resumedRunId).length, 1);
 

@@ -10,6 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { payloadHash } from "../../src/contracts/json.ts";
 import { BridgeStore } from "../../src/storage/index.ts";
 import { bootstrap, admit, type Fixture } from "../helpers/storage-fixture.ts";
 
@@ -28,10 +29,45 @@ test("同 key 同后端同模型重放原回执；run 持久化 backendId", () =
     const first = admit(store, fixture, { clientRequestId: "oc09-receipt-1", model: MODEL_A, backend: "opencode" });
     assert.equal(first.reused, false);
     assert.equal(first.run.backendId, "opencode");
+    assert.equal(first.receipt.requestHash, payloadHash({
+      toolName: "agent_start", sessionId: fixture.session.sessionId, profile: null,
+      prompt: "总结这个仓库的入口", deadlineAt: first.run.deadlineAt, model: MODEL_A, backend: "opencode",
+    }));
 
     const retry = admit(store, fixture, { clientRequestId: "oc09-receipt-1", model: MODEL_A, backend: "opencode" });
     assert.equal(retry.reused, true);
     assert.equal(retry.run.runId, first.run.runId);
+    assert.equal(store.runs.countAll(), 1);
+  } finally {
+    store.close();
+  }
+});
+
+test("两种旧回执只能按原范围重放，新增自动执行授权必须冲突", () => {
+  const { store, fixture } = freshStore();
+  try {
+    const original = admit(store, fixture, { clientRequestId: "current-hash" });
+    const historic = {
+      toolName: "agent_start", sessionId: fixture.session.sessionId, profile: null,
+      prompt: "总结这个仓库的入口", deadlineAt: original.run.deadlineAt,
+    };
+    for (const [clientRequestId, hash] of [
+      ["old-no-model", payloadHash(historic)],
+      ["old-no-backend", payloadHash({ ...historic, model: MODEL_A })],
+    ] as const) {
+      const key = {
+        principalId: fixture.principal.principalId, toolName: historic.toolName,
+        clientRequestId, serviceEpoch: fixture.serviceEpoch,
+      };
+      store.receipts.insert(key, hash, original.run.runId, store.now());
+      const request = {
+        principal: fixture.principal, sessionId: historic.sessionId,
+        toolName: key.toolName, clientRequestId, serviceEpoch: key.serviceEpoch,
+        prompt: historic.prompt, deadlineAt: historic.deadlineAt, backend: "opencode" as const, model: MODEL_A,
+      };
+      assert.equal(store.admitRun(request).run.runId, original.run.runId);
+      assert.throws(() => store.admitRun({ ...request, automaticOperations: { patch: true } }), { code: "IDEMPOTENCY_CONFLICT" });
+    }
     assert.equal(store.runs.countAll(), 1);
   } finally {
     store.close();

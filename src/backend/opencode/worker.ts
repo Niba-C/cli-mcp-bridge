@@ -15,7 +15,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ZBridgeError } from "../../contracts/errors.ts";
+import { wrapWithSandbox } from "../../core/seatbelt.ts";
 import type { BackendPolicyProfile } from "../../contracts/backend.ts";
 import { assertPinnedVersion, buildControlledConfig, collectSecretValues, redactSecrets } from "./profile.ts";
 
@@ -37,6 +39,7 @@ export interface WorkerCommand {
 }
 
 const OPENCODE_HEALTH_PATH = "/global/health";
+const DELETE_SHELL_PATH = fileURLToPath(new URL("../../../bin/ocbridge-delete-shell.mjs", import.meta.url));
 
 /** 生产命令：可执行文件由调用方给出绝对路径，参数固定不可改。 */
 export function pinnedServeCommand(executable: string): WorkerCommand {
@@ -132,6 +135,10 @@ export function buildWorkerEnv(input: {
   readonly configPath: string;
   readonly password: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
+  /** 沙箱内的临时目录：给了就把 TMPDIR 指过去（全局 TMPDIR 不在可写清单里）。 */
+  readonly tempDir?: string;
+  readonly strictNativeWriteApprovals?: boolean;
+  readonly deleteShellWorkspace?: string;
 }): BuiltEnv {
   const base = input.baseEnv ?? process.env;
   const env: Record<string, string> = {};
@@ -164,6 +171,12 @@ export function buildWorkerEnv(input: {
     OPENCODE_CONFIG: input.configPath,
     OPENCODE_SERVER_PASSWORD: input.password,
     OPENCODE_DISABLE_AUTOUPDATE: "1",
+    ...(input.tempDir === undefined ? {} : { TMPDIR: input.tempDir }),
+    ...(input.deleteShellWorkspace === undefined ? {} : { ZB_OPENCODE_DELETE_ROOT: input.deleteShellWorkspace }),
+    ...(input.strictNativeWriteApprovals === true ? {
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
+    } : {}),
   });
   return { env, forwarded, rejectedForeign };
 }
@@ -211,7 +224,15 @@ export interface WorkerOptions {
   /** default profile 的完整引用；写入 config.model／small_model。 */
   readonly defaultModelRef: string;
   readonly policyProfile: BackendPolicyProfile;
+  readonly strictNativeWriteApprovals?: boolean;
+  readonly deleteShell?: boolean;
   readonly pinnedVersion: string;
+  /**
+   * OC-10-05 隔离 profile 的落盘路径。给了就把 **serve 进程树**（serve → 工具子进程）
+   * 包进 `sandbox-exec`，worker 自身留在外面——worker 要通过 loopback HTTP 跟 serve
+   * 通信，而工具不应能连那条通道（所以 profile 里禁 loopback 出站）。
+   */
+  readonly sandboxProfile?: string | null;
   readonly startupTimeoutMs?: number;
   readonly stopGraceMs?: number;
   readonly healthCheck?: (baseUrl: string) => Promise<{ ok: boolean; version: string | null }>;
@@ -248,6 +269,7 @@ export class OpenCodeWorker {
   private stdoutBuffer = "";
   private stderrTail = "";
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  private readonly exited = new AbortController();
   private stopped = false;
   /** 曾经观察到属于本 worker 的后代 PID；用于「服务先死」时核对是否还有存活者。 */
   private readonly knownDescendants = new Set<number>();
@@ -273,6 +295,10 @@ export class OpenCodeWorker {
     return this.exitInfo !== null;
   }
 
+  get exitSignal(): AbortSignal {
+    return this.exited.signal;
+  }
+
   /** 供证据记录的诊断尾部（已脱敏、有界）。 */
   get stderr(): string {
     return this.stderrTail;
@@ -289,36 +315,49 @@ export class OpenCodeWorker {
 
   async start(): Promise<WorkerStartResult> {
     if (this.child !== null) throw new ZBridgeError("INVALID_ARGUMENT", "worker 已经启动过");
-    const { command, runDir, workspaceRoot, providerConfigs, registeredProviderIDs, defaultModelRef, policyProfile } = this.options;
+    const {
+      command, runDir, workspaceRoot, providerConfigs, registeredProviderIDs, defaultModelRef, policyProfile,
+      strictNativeWriteApprovals = false,
+    } = this.options;
 
     if (!command.executable.startsWith("/")) {
       throw new ZBridgeError("INVALID_ARGUMENT", "OpenCode 可执行文件必须是绝对路径");
     }
     assertExecutable(command.executable);
+    if (this.options.deleteShell === true) assertExecutable(DELETE_SHELL_PATH);
     if (!existsSync(workspaceRoot)) {
       throw new ZBridgeError("INVALID_ARGUMENT", "工作区根不存在");
     }
-    for (const dir of ["home", "config", "data", "state", "cache"]) {
+    for (const dir of ["home", "config", "data", "state", "cache", "tmp"]) {
       mkdirSync(join(runDir, dir), { recursive: true, mode: 0o700 });
     }
 
     const password = randomBytes(24).toString("hex");
     const configPath = join(runDir, "opencode.json");
-    const config = buildControlledConfig({ providers: providerConfigs, defaultModelRef, policyProfile });
+    const config = buildControlledConfig({ providers: providerConfigs, defaultModelRef, policyProfile, strictNativeWriteApprovals,
+      ...(this.options.deleteShell === true ? { deleteShellPath: DELETE_SHELL_PATH } : {}) });
     writeFileSync(configPath, `${JSON.stringify(config)}\n`, { mode: 0o600 });
 
+    const sandboxed = this.options.sandboxProfile !== undefined && this.options.sandboxProfile !== null;
     const built = buildWorkerEnv({
       providerConfigs,
       registeredProviderIDs,
       runDir,
       configPath,
       password,
+      strictNativeWriteApprovals,
+      ...(this.options.deleteShell === true ? { deleteShellWorkspace: workspaceRoot } : {}),
+      ...(sandboxed ? { tempDir: join(runDir, "tmp") } : {}),
     });
     this.log(
       `worker env: forwarded=[${built.forwarded.join(",")}] foreignRejected=[${built.rejectedForeign.join(",")}]`,
     );
 
-    const child = spawn(command.executable, [...command.args], {
+    const serveTarget =
+      this.options.sandboxProfile === undefined || this.options.sandboxProfile === null
+        ? { executable: command.executable, args: [...command.args] }
+        : wrapWithSandbox(this.options.sandboxProfile, { executable: command.executable, args: command.args });
+    const child = spawn(serveTarget.executable, [...serveTarget.args], {
       cwd: workspaceRoot,
       env: built.env,
       detached: true,
@@ -341,6 +380,7 @@ export class OpenCodeWorker {
     });
     child.on("exit", (code, signal) => {
       this.exitInfo = { code, signal };
+      this.exited.abort();
     });
 
     this.authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
@@ -548,7 +588,8 @@ export class OpenCodeWorker {
       signalSent = signal;
     }
     await this.waitForExit(pid, graceMs);
-    const stillThere = (this.owned() ?? []).length > 0 || before.some((row) => isProcessAlive(row.pid));
+    const stillThere = (!this.hasExited && isProcessAlive(pid)) ||
+      (this.owned() ?? []).length > 0 || before.some((row) => isProcessAlive(row.pid));
     if (stillThere && signal !== "SIGKILL") {
       this.signalGroup(pid, "SIGKILL");
       signalSent = "SIGKILL";

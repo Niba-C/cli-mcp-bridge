@@ -30,4 +30,6 @@ export interface WorkspaceSummary {
   readonly name: string;
   readonly profiles: readonly WorkspaceProfile[];
   readonly generation: number;
+  readonly opencodeCommandTools?: readonly string[];
+  readonly codebuddyCommandTools?: readonly string[];
 }

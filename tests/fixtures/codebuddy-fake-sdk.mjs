@@ -8,7 +8,7 @@
  *   SCENARIO:no-result       → 迭代直接结束（无结构终态）
  *   SCENARIO:hard-tool       → 调 canUseTool("Write")（应被 worker 硬拒绝）
  *   SCENARIO:ask-tool        → 调 canUseTool("Read")（走 daemon 审批队列）
- *   SCENARIO:question        → 调 canUseTool("AskUserQuestion")（应走不支持输入停止）
+ *   SCENARIO:question        → 调 canUseTool("AskUserQuestion") 并记录回答和 steer
  *   SCENARIO:mismatch        → assistant 报 glm-mismatch（验证 B06 身份矛盾）
  *   SCENARIO:hang            → 不产出任何消息直到 interrupt/abort
  *   SCENARIO:stuck           → interrupt/abort/return 都不生效（adapter 超时与组回收升级路径）
@@ -41,8 +41,12 @@ const captured = {
   sessionId: null,
   resume: null,
   permissionMode: null,
+  disallowedTools: null,
+  hookEvents: [],
+  hookInputs: [],
   interruptCount: 0,
   canUseToolCalls: [],
+  steeringRequests: [],
   cliChildPid: null,
 };
 
@@ -74,8 +78,20 @@ function query(params) {
   captured.sessionId = options.sessionId ?? null;
   captured.resume = options.resume ?? null;
   captured.permissionMode = options.permissionMode ?? null;
+  captured.disallowedTools = Array.isArray(options.disallowedTools) ? options.disallowedTools : null;
+  captured.hookEvents = options.hooks !== null && typeof options.hooks === "object" ? Object.keys(options.hooks) : [];
+  captured.hookInputs = [];
+  captured.steeringRequests = [];
 
   const prompt = String(params.prompt ?? "");
+  const proposedOperations = prompt.includes("SCENARIO:oc10-auto-operation-examples") ? [
+    "<<<ZBRIDGE_PATCH", "*** Begin Patch", "*** Update File: seed.txt", "+changed", "*** End Patch", "ZBRIDGE_PATCH>>>",
+    "<<<ZBRIDGE_COMMAND", "smoke", "ZBRIDGE_COMMAND>>>",
+  ].join("\n") : prompt.includes("SCENARIO:oc11-temporary-command") ? [
+    "<<<ZBRIDGE_COMMAND",
+    JSON.stringify({ tool: "node", parameters: ["--test", "--test-isolation=none", "smoke.test.mjs"], timeoutMs: 5000 }),
+    "ZBRIDGE_COMMAND>>>",
+  ].join("\n") : null;
   const writerMarker =
     typeof captured.envCodebuddyConfigDir === "string"
       ? `${captured.envCodebuddyConfigDir.replace(/\/config$/, "")}/background-marker`
@@ -96,6 +112,14 @@ function query(params) {
   let abortSignal = options.abortController?.signal ?? null;
 
   return {
+    transport: {
+      async sendControlRequest(request) {
+        captured.steeringRequests.push(request);
+        persist();
+        return { session_id: "cb-fake-session", steered: request.subtype === "steer" &&
+          request.session_id === "cb-fake-session" && prompt.includes("SCENARIO:question") };
+      },
+    },
     async connect() {
       await new Promise((resolve) => setTimeout(resolve, 20));
     },
@@ -129,6 +153,23 @@ function query(params) {
       return (async function* () {
         const yield_ = async function* (message) {
           yield message;
+        };
+        // toolUseIdOverride 模拟真实 SDK 的第二参数：PermissionRequest 的 input 里
+        // 没有 tool_use_id，编号只有这一条来源。
+        const fireHook = async (name, input, toolUseIdOverride) => {
+          const matchers = options.hooks?.[name];
+          const toolUseId = toolUseIdOverride ?? input.tool_use_id;
+          captured.hookInputs.push({ name, tool: input.tool_name ?? null, toolUseId: toolUseId ?? null });
+          if (!Array.isArray(matchers)) {
+            persist();
+            return;
+          }
+          for (const matcher of matchers) {
+            for (const hook of matcher.hooks ?? []) {
+              await hook(input, toolUseId, { signal: abortSignal ?? new AbortController().signal });
+            }
+          }
+          persist();
         };
         if (prompt.includes("SCENARIO:hang") || prompt.includes("SCENARIO:bg-writer")) {
           await new Promise((resolve) => {
@@ -165,6 +206,20 @@ function query(params) {
           tools: ["Read", "Write", "Bash"],
           permissionMode: "default",
         };
+        if (prompt.includes("SCENARIO:cli-error")) {
+          // 真实 CLI 的行为：先吐一条 {"type":"error"}，进程不退出（永远等不到终态）。
+          // worker 必须据此快速失败，并把原文带进最终 errors（P2 回归）。
+          yield { type: "error", error: "Authentication required. Please use /login command to sign in to your account" };
+          await new Promise((resolve) => {
+            const timer = setInterval(() => {
+              if (interrupted || abortSignal?.aborted) {
+                clearInterval(timer);
+                resolve(undefined);
+              }
+            }, 50);
+          });
+          return;
+        }
         if (prompt.includes("SCENARIO:iterate-throw")) {
           throw new Error("fake 迭代异常");
         }
@@ -182,13 +237,81 @@ function query(params) {
           captured.canUseToolCalls.push({ tool: "Write", decision });
           persist();
         }
+        if (prompt.includes("SCENARIO:policy-auto")) {
+          // 平台 auto：不调 canUseTool，只触发 hooks。
+          await fireHook("PreToolUse", {
+            hook_event_name: "PreToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "src/a.ts" },
+            tool_use_id: "tu_auto_1",
+            permission_mode: "auto",
+          });
+          await fireHook("PostToolUse", {
+            hook_event_name: "PostToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "src/a.ts" },
+            tool_response: "ok",
+            tool_use_id: "tu_auto_1",
+            permission_mode: "auto",
+          });
+        }
+        if (prompt.includes("SCENARIO:policy-permission")) {
+          // 真实 PermissionRequest 的 input **没有** tool_use_id，编号只在第二参数。
+          await fireHook(
+            "PermissionRequest",
+            {
+              hook_event_name: "PermissionRequest",
+              tool_name: "Read",
+              tool_input: { file_path: "src/a.ts" },
+              permission_suggestions: [],
+              permission_mode: "default",
+            },
+            "tu_perm_1",
+          );
+        }
+        if (prompt.includes("SCENARIO:policy-failure")) {
+          await fireHook("PostToolUseFailure", {
+            hook_event_name: "PostToolUseFailure",
+            tool_name: "Read",
+            tool_input: { file_path: "missing.txt" },
+            tool_use_id: "tu_fail_1",
+            error: "ENOENT: no such file or directory, open 'missing.txt'",
+            is_interrupt: true,
+            permission_mode: "auto",
+          });
+        }
+        if (prompt.includes("SCENARIO:policy-fallback")) {
+          await fireHook("PreToolUse", {
+            hook_event_name: "PreToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "src/a.ts" },
+            tool_use_id: "tu_fb_1",
+            permission_mode: "auto",
+          });
+          const decision = await options.canUseTool?.("Read", { file_path: "src/a.ts" }, { toolUseID: "tu_fb_1" });
+          captured.canUseToolCalls.push({ tool: "Read", decision });
+          await fireHook("PostToolUse", {
+            hook_event_name: "PostToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "src/a.ts" },
+            tool_response: "ok",
+            tool_use_id: "tu_fb_1",
+            permission_mode: "auto",
+          });
+        }
         if (prompt.includes("SCENARIO:ask-tool")) {
           const decision = await options.canUseTool?.("Read", { file_path: "src/a.ts" }, { toolUseID: "tu_soft" });
           captured.canUseToolCalls.push({ tool: "Read", decision });
           persist();
         }
         if (prompt.includes("SCENARIO:question")) {
-          const decision = await options.canUseTool?.("AskUserQuestion", { questions: [{ question: "选哪个？" }] }, { toolUseID: "tu_question" });
+          const questions = [
+            { question: "选哪个？", header: "颜色", multiSelect: false,
+              options: [{ label: "青色" }, { label: "白色" }] },
+            { question: "选哪些？", header: "样式", multiSelect: true,
+              options: [{ label: "简单" }, { label: "清晰" }] },
+          ];
+          const decision = await options.canUseTool?.("AskUserQuestion", { questions }, { toolUseID: "tu_question" });
           captured.canUseToolCalls.push({ tool: "AskUserQuestion", decision });
           persist();
         }
@@ -203,7 +326,7 @@ function query(params) {
             id: "msg_1",
             role: "assistant",
             model: prompt.includes("SCENARIO:mismatch") ? "glm-mismatch" : (captured.model ?? "fake-model"),
-            content: [{ type: "text", text: "FAKE 完成文本" }],
+            content: [{ type: "text", text: proposedOperations ?? "FAKE 完成文本" }],
             stop_reason: null,
             usage: { input_tokens: 3, output_tokens: 5 },
           },
@@ -225,7 +348,7 @@ function query(params) {
           type: "result",
           subtype: "success",
           is_error: false,
-          result: "FAKE 结果",
+          result: proposedOperations ?? "FAKE 结果",
           session_id: "cb-fake-session",
           usage: { input_tokens: 3, output_tokens: 5 },
           num_turns: 1,

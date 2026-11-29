@@ -20,19 +20,19 @@ test("version --json 报告契约版本、配置版本与基线", () => {
   const { status, stdout } = cli(["version", "--json"]);
   assert.equal(status, 0);
   const payload = JSON.parse(stdout) as Record<string, unknown>;
-  assert.equal(payload["contractVersion"], "2");
+  assert.equal(payload["contractVersion"], "9");
   assert.equal(payload["name"], "cli-mcp-bridge");
   assert.equal(payload["displayName"], "CLI MCP Bridge");
   assert.equal(payload["configSchemaVersion"], 3);
   assert.equal(typeof payload["nodeVersion"], "string");
 });
 
-test("tools list 显示 12 个已实现工具（OC-05 后与 MCP tools/list 集合一致）", () => {
+test("tools list 显示 14 个已实现工具且与 MCP tools/list 一致", () => {
   const { status, stdout } = cli(["tools", "list", "--json"]);
   assert.equal(status, 0);
   const payload = JSON.parse(stdout) as { registrableCount: number; tools: Array<{ implemented: boolean }> };
-  assert.equal(payload.registrableCount, 12);
-  assert.ok(payload.tools.length >= 12);
+  assert.equal(payload.registrableCount, 14);
+  assert.ok(payload.tools.length >= 14);
   assert.equal(payload.tools.every((tool) => tool.implemented === true), true);
 });
 
@@ -82,6 +82,16 @@ test("未知参数不再被静默接受（exit 2）", () => {
 test("缺值参数同样是用法错误（exit 2）", () => {
   const { status } = cli(["fake", "run", "--scenario", "happy-path", "--dry-run"]);
   assert.equal(status, 2);
+});
+
+test("run start 拒绝自动补丁标志的值和非法登记命令 ID", () => {
+  const start = ["run", "start", "--data-dir", workDir, "--workspace", "main", "--prompt", "hi", "--client-request-id", "req-1"];
+  const valuedFlag = cli([...start, "--auto-patch", "false"]);
+  assert.equal(valuedFlag.status, 2);
+  assert.match(valuedFlag.stderr, /--auto-patch 不接受取值/);
+  const invalidCommand = cli([...start, "--auto-command", "../smoke"]);
+  assert.equal(invalidCommand.status, 2);
+  assert.match(invalidCommand.stderr, /--auto-command 需要合法的登记命令 ID/);
 });
 
 test("未知场景是用法错误（exit 2），不是内部错误", () => {
@@ -171,5 +181,5 @@ test("bin/zbridge.mjs 可执行入口与源码入口行为一致", () => {
     encoding: "utf8",
   });
   assert.equal(result.status, 0);
-  assert.equal(JSON.parse(result.stdout)["contractVersion"], "2");
+  assert.equal(JSON.parse(result.stdout)["contractVersion"], "9");
 });

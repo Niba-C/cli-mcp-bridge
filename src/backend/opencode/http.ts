@@ -132,7 +132,13 @@ export class OpencodeHttpClient {
       };
     }
 
-    const { text, truncated } = await readBounded(response);
+    let read: { text: string; truncated: boolean };
+    try {
+      read = await readBounded(response);
+    } catch {
+      return { ok: false, kind: "unknown", status: response.status, body: null, message: "响应体读取中断，结果不明" };
+    }
+    const { text, truncated } = read;
     const body = parseBody(text);
     if (response.ok) {
       return { ok: true, status: response.status, body: truncated ? null : body, bytes: text.length };

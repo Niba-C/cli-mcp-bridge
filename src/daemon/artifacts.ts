@@ -14,7 +14,7 @@
  *   artifactBytesGlobal；超限时截断并写入显式标记，不假装完整。
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
 import type { ProductLimits } from "../contracts/config.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
@@ -23,6 +23,7 @@ import { sliceByCodePoints, type TextPage } from "../contracts/paging.ts";
 import type { Artifact, ArtifactMeta } from "../contracts/artifacts.ts";
 import type { Principal } from "../contracts/common.ts";
 import type { BridgeStore } from "../storage/index.ts";
+import { renderWorkspacePatch, WORKSPACE_PATCH_LABEL, workspacePatchText, type WorkspacePatchChange } from "../core/workspace-patch.ts";
 
 const MAX_WALK_FILES = 10_000;
 const MAX_WALK_BYTES = 256 * 1024 * 1024;
@@ -30,8 +31,9 @@ const WALK_MAX_DEPTH = 32;
 /** 单次读取与 contracts/paging.ts 的上限一致。 */
 const READ_MAX_CHARS = 16_000;
 
-export interface WorkspaceFileSnapshot {
-  readonly files: ReadonlyMap<string, { readonly sha256: string; readonly bytes: number }>;
+interface WorkspaceFileSnapshot {
+  readonly files: ReadonlyMap<string, { readonly sha256: string; readonly text?: string }>;
+  readonly otherEntries: ReadonlyMap<string, "directory" | "special">;
   readonly truncated: boolean;
 }
 
@@ -40,17 +42,19 @@ export interface CaptureReport {
   readonly notes: readonly string[];
 }
 
-interface WalkResult {
-  readonly files: Map<string, { sha256: string; bytes: number }>;
-  readonly truncated: boolean;
+export interface WorkspacePatchHandoffTarget {
+  readonly workspaceRoot: string;
+  readonly runId: RunId;
+  readonly artifact: Pick<Artifact, "artifactId" | "internalPath" | "bytes" | "sha256">;
 }
 
 function sha256Hex(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
 }
 
-function walkFiles(root: string): WalkResult {
-  const files = new Map<string, { sha256: string; bytes: number }>();
+function walkFiles(root: string, textBudget: number, baseline?: WorkspaceFileSnapshot): WorkspaceFileSnapshot {
+  const files = new Map<string, { sha256: string; text?: string }>();
+  const otherEntries = new Map<string, "directory" | "special">();
   let truncated = false;
   let totalBytes = 0;
   const visit = (dir: string, prefix: string, depth: number): void => {
@@ -70,41 +74,94 @@ function walkFiles(root: string): WalkResult {
       if (truncated) return;
       const relative = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
       const full = join(dir, entry.name);
-      if (entry.isSymbolicLink()) continue; // 不跟随：逃逸与外部内容都不进快照
       if (entry.isDirectory()) {
+        otherEntries.set(relative, "directory");
         visit(full, relative, depth + 1);
         continue;
       }
-      if (!entry.isFile()) continue;
-      let stat;
-      try {
-        stat = statSync(full);
-      } catch {
-        truncated = true;
-        return;
-      }
-      totalBytes += stat.size;
-      if (files.size >= MAX_WALK_FILES || totalBytes > MAX_WALK_BYTES) {
-        truncated = true;
-        return;
+      if (!entry.isFile()) {
+        // Record the kind without following links or reading special files.
+        otherEntries.set(relative, "special");
+        continue;
       }
       try {
-        files.set(relative, { sha256: sha256Hex(readFileSync(full)), bytes: stat.size });
+        if (realpathSync(full) !== full) {
+          truncated = true;
+          return;
+        }
+        const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        let bytes: Buffer;
+        try {
+          const stat = fstatSync(fd);
+          totalBytes += stat.size;
+          if (!stat.isFile() || files.size >= MAX_WALK_FILES || totalBytes > MAX_WALK_BYTES) {
+            truncated = true;
+            return;
+          }
+          bytes = readFileSync(fd);
+          if (bytes.byteLength !== stat.size) {
+            truncated = true;
+            return;
+          }
+        } finally {
+          closeSync(fd);
+        }
+        const sha256 = sha256Hex(bytes);
+        const changed = baseline === undefined || baseline.files.get(relative)?.sha256 !== sha256;
+        const text = changed && bytes.byteLength <= textBudget ? workspacePatchText(bytes) : null;
+        if (text === null) {
+          files.set(relative, { sha256 });
+        } else {
+          textBudget -= bytes.byteLength;
+          files.set(relative, { sha256, text });
+        }
       } catch {
         truncated = true;
         return;
       }
     }
   };
-  visit(root, "", 0);
-  return { files, truncated };
+  try {
+    visit(realpathSync(root), "", 0);
+  } catch {
+    truncated = true;
+  }
+  return { files, otherEntries, truncated };
+}
+
+function hasNonFileConflict(snapshot: WorkspaceFileSnapshot, path: string): boolean {
+  if (snapshot.otherEntries.has(path)) return true;
+  const parts = path.split("/");
+  while (parts.length > 1) {
+    parts.pop();
+    if (snapshot.otherEntries.get(parts.join("/")) === "special") return true;
+  }
+  return false;
+}
+
+function makeWorkspacePatch(
+  paths: readonly string[], baseline: WorkspaceFileSnapshot, current: WorkspaceFileSnapshot,
+): string {
+  if (baseline.truncated || current.truncated) {
+    throw new Error("基线或当前快照不完整");
+  }
+  const changes = paths.map((path): WorkspacePatchChange => {
+    const before = baseline.files.get(path);
+    const after = current.files.get(path);
+    if (hasNonFileConflict(baseline, path) || hasNonFileConflict(current, path) ||
+        (before !== undefined && before.text === undefined) || (after !== undefined && after.text === undefined)) {
+      throw new Error("文件类型、UTF-8 文本大小或快照配额不支持交回 " + JSON.stringify(path));
+    }
+    return { path, before: before?.text ?? null, after: after?.text ?? null };
+  });
+  return renderWorkspacePatch(changes);
 }
 
 export class ArtifactManager {
   private readonly store: BridgeStore;
   private readonly root: string;
   private readonly limits: ProductLimits;
-  private readonly baselines = new Map<RunId, WorkspaceFileSnapshot>();
+  private readonly baselines = new Map<string, { readonly runId: RunId; readonly snapshot: WorkspaceFileSnapshot }>();
 
   constructor(store: BridgeStore, artifactsDir: string, limits: ProductLimits) {
     this.store = store;
@@ -114,8 +171,7 @@ export class ArtifactManager {
 
   /** 派发前快照工作副本；daemon 重启会丢失内存基线，diff 工件将如实标注。 */
   captureBaseline(runId: RunId, copyRoot: string): void {
-    const walk = walkFiles(copyRoot);
-    this.baselines.set(runId, { files: walk.files, truncated: walk.truncated });
+    this.baselines.set(copyRoot, { runId, snapshot: walkFiles(copyRoot, this.limits.artifactBytesPerRun) });
   }
 
   private artifactPath(runId: RunId, artifactId: ArtifactId): string {
@@ -278,36 +334,73 @@ export class ArtifactManager {
       notes.push(`事件工件生成失败: ${error instanceof Error ? error.message : String(error)}`);
     }
 
-    // 3) 工作副本 diff（基线 -> 当前；排除登记前已有改动）
+    // 3) 工作副本变更清单及成功任务的逐行补丁。
     try {
-      const content = this.diffContent(input.runId, input.copyRoot);
+      const { list, patch } = this.workspaceChanges(input);
       const artifact = this.registerArtifact({
         runId: input.runId,
         ownerId: input.ownerId,
         name: "workspace-diff",
-        content,
+        content: list,
         notes,
       });
       if (artifact !== null) artifacts.push(artifact);
+      if (patch !== null) {
+        const patchArtifact = this.registerArtifact({
+          runId: input.runId,
+          ownerId: input.ownerId,
+          name: WORKSPACE_PATCH_LABEL,
+          content: patch,
+          notes,
+        });
+        if (patchArtifact !== null) artifacts.push(patchArtifact);
+      }
     } catch (error) {
       notes.push(`diff 工件生成失败: ${error instanceof Error ? error.message : String(error)}`);
     }
 
     // diff 已经生成完毕，现在才能释放内存基线。
-    this.baselines.delete(input.runId);
+    if (input.copyRoot !== null && this.baselines.get(input.copyRoot)?.runId === input.runId) {
+      this.baselines.delete(input.copyRoot);
+    }
     return { artifacts, notes };
   }
 
-  private diffContent(runId: RunId, copyRoot: string | null): string {
-    const header = [`# workspace diff (本轮派发前基线 -> run 收敛时)`, `# runId: ${runId}`];
-    const baseline = this.baselines.get(runId);
+  /**
+   * OC-10-03：业务模块（补丁执行器）登记一段文本工件。
+   *
+   * 与 run 收敛时的三类工件走同一套配额、排他落盘与登记流程；
+   * 失败只返回 null，不影响调用方的主流程（补丁本身已经落地）。
+   */
+  recordText(input: {
+    readonly runId: RunId;
+    readonly ownerId: PrincipalId;
+    readonly name: string;
+    readonly content: string;
+  }): ArtifactMeta | null {
+    try {
+      return this.registerArtifact({ ...input, notes: [] });
+    } catch {
+      return null;
+    }
+  }
+
+  private workspaceChanges(input: {
+    readonly runId: RunId;
+    readonly state: string;
+    readonly copyRoot: string | null;
+  }): { readonly list: string; readonly patch: string | null } {
+    const { runId, state, copyRoot } = input;
+    const header = ["# workspace diff (本轮派发前基线 -> run 收敛时)", "# runId: " + runId];
     if (copyRoot === null) {
-      return [...header, "# 工作副本缺失，无法生成 diff", ""].join("\n");
+      return { list: [...header, "# 工作副本缺失，无法生成 diff", ""].join("\n"), patch: null };
     }
-    if (baseline === undefined) {
-      return [...header, "# 基线不可用（daemon 在本轮执行期间重启，内存基线丢失）；不声称空 diff 也不声称有改动", ""].join("\n");
+    const captured = this.baselines.get(copyRoot);
+    if (captured?.runId !== runId) {
+      return { list: [...header, "# 基线不可用（daemon 在本轮执行期间重启，内存基线丢失）；不声称空 diff 也不声称有改动", ""].join("\n"), patch: null };
     }
-    const current = walkFiles(copyRoot);
+    const baseline = captured.snapshot;
+    const current = walkFiles(copyRoot, state === "completed" ? this.limits.artifactBytesPerRun : 0, baseline);
     const added: string[] = [];
     const modified: string[] = [];
     const removed: string[] = [];
@@ -330,8 +423,20 @@ export class ArtifactManager {
     if (added.length === 0 && modified.length === 0 && removed.length === 0) {
       lines.push("no file changes");
     }
+    let patch: string | null = null;
+    const changedPaths = [...added, ...modified, ...removed].sort();
+    if (changedPaths.length > 0 && state === "completed") {
+      try {
+        if (this.store.listOperations(runId).some(({ state }) => state === "unknown")) {
+          throw new Error("有受控操作的写入结果尚未确认");
+        }
+        patch = makeWorkspacePatch(changedPaths, baseline, current);
+      } catch (error) {
+        lines.push("# workspace-patch 不可用：" + (error instanceof Error ? error.message : String(error)));
+      }
+    }
     lines.push("");
-    return lines.join("\n");
+    return { list: lines.join("\n"), patch };
   }
 
   // ---------------------------------------------------------------- 读取
@@ -355,48 +460,57 @@ export class ArtifactManager {
         details: { artifactId: input.artifactId, mediaType: artifact.mediaType },
       });
     }
-    const relative = artifact.internalPath;
-    if (relative.includes("..") || relative.startsWith("/") || relative.startsWith("~")) {
-      throw new ZBridgeError("INVALID_ARGUMENT", "工件路径非法");
-    }
-    const full = join(this.root, relative);
-    let real: string;
-    let realRoot: string;
-    try {
-      real = realpathSync(full);
-      realRoot = realpathSync(this.root);
-    } catch {
-      throw new ZBridgeError("NOT_FOUND", "工件文件不存在");
-    }
-    if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) {
-      throw new ZBridgeError("UNAUTHORIZED", "工件路径逃逸出受控目录，拒绝读取");
-    }
-    let buffer: Buffer;
-    try {
-      buffer = readFileSync(real);
-    } catch {
-      throw new ZBridgeError("NOT_FOUND", "工件文件不可读");
-    }
-    if (buffer.byteLength !== artifact.bytes) {
-      throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "工件实际大小与登记不一致", {
-        details: { registered: artifact.bytes, actual: buffer.byteLength },
-      });
-    }
-    const actualHash = sha256Hex(buffer);
-    if (actualHash !== artifact.sha256) {
-      throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "工件 sha256 校验失败", {
-        details: { artifactId: input.artifactId },
-      });
-    }
-    let text: string;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
-    } catch {
-      throw new ZBridgeError("INVALID_ARGUMENT", "工件内容不是合法 UTF-8 文本，拒绝按损坏文本返回");
-    }
+    const text = readVerifiedArtifactText(this.root, artifact);
     const page = sliceByCodePoints(text, input.offset ?? 0, Math.min(input.limitChars ?? READ_MAX_CHARS, READ_MAX_CHARS));
     return { artifact: toMeta(artifact), page };
   }
+}
+
+/** Shared by paged MCP reads and the local operator's handoff. */
+export function readVerifiedArtifactText(
+  root: string,
+  artifact: Pick<Artifact, "artifactId" | "internalPath" | "bytes" | "sha256">,
+): string {
+  const relative = artifact.internalPath;
+  if (relative.includes("..") || relative.startsWith("/") || relative.startsWith("~")) {
+    throw new ZBridgeError("INVALID_ARGUMENT", "工件路径非法");
+  }
+  const full = join(root, relative);
+  let real: string;
+  let realRoot: string;
+  try {
+    real = realpathSync(full);
+    realRoot = realpathSync(root);
+  } catch {
+    throw new ZBridgeError("NOT_FOUND", "工件文件不存在");
+  }
+  if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) {
+    throw new ZBridgeError("UNAUTHORIZED", "工件路径逃逸出受控目录，拒绝读取");
+  }
+  let buffer: Buffer;
+  try {
+    buffer = readFileSync(real);
+  } catch {
+    throw new ZBridgeError("NOT_FOUND", "工件文件不可读");
+  }
+  if (buffer.byteLength !== artifact.bytes) {
+    throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "工件实际大小与登记不一致", {
+      details: { registered: artifact.bytes, actual: buffer.byteLength },
+    });
+  }
+  const actualHash = sha256Hex(buffer);
+  if (actualHash !== artifact.sha256) {
+    throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "工件 sha256 校验失败", {
+      details: { artifactId: artifact.artifactId },
+    });
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch {
+    throw new ZBridgeError("INVALID_ARGUMENT", "工件内容不是合法 UTF-8 文本，拒绝按损坏文本返回");
+  }
+  return text;
 }
 
 /** 对外 meta：绝不含 internalPath。 */

@@ -5,7 +5,7 @@
  * 从自身 stdout 读地址、独占进程组、临时 Basic 认证），但完全不联网、不调用模型。
  *
  * 用途：
- * - 协议回放：消息／part／事件形状来自锁定 OpenCode 版本的采集样本；
+ * - 协议回放：消息／part／事件形状照抄 evidence/opencode/2026-10-23 的样本；
  * - 故障注入：SSE 分片/CRLF/重复/未知事件/中途断开、HTTP 无响应、abort 无响应、
  *   工具子进程比服务活得久、错归属、错供应商。
  *
@@ -15,7 +15,7 @@
 import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 const argv = process.argv.slice(2);
 function arg(name: string): string | null {
@@ -73,6 +73,9 @@ interface MessageRecord {
 
 const messages: MessageRecord[] = [];
 const permissions: Record<string, unknown>[] = [];
+const questions: Record<string, unknown>[] = [];
+let steerText = "";
+let steerUserId: string | null = null;
 const sseClients = new Set<ServerResponse>();
 const requestLog: unknown[] = [];
 
@@ -300,6 +303,7 @@ function toolStep(
   callID: string,
   tool: string,
   status: "pending" | "running" | "completed" | "error",
+  input: Record<string, unknown> = { command: "sh ./work.sh" },
 ) {
   return {
     delay: at,
@@ -308,10 +312,10 @@ function toolStep(
       if (message === null) return;
       const state: Record<string, unknown> =
         status === "completed"
-          ? { status, input: { command: "sh ./work.sh" }, output: "ok", title: "work.sh", metadata: {}, time: { start: nowMs(), end: nowMs() } }
+          ? { status, input, output: "ok", title: "work.sh", metadata: {}, time: { start: nowMs(), end: nowMs() } }
           : status === "error"
-            ? { status, input: { command: "sh ./work.sh" }, error: "permission denied", time: { start: nowMs(), end: nowMs() } }
-            : { status, input: { command: "sh ./work.sh" }, time: { start: nowMs() } };
+            ? { status, input, error: "permission denied", time: { start: nowMs(), end: nowMs() } }
+            : { status, input, time: { start: nowMs() } };
       const part: PartRecord = {
         id: partId,
         sessionID: sessionId,
@@ -374,28 +378,24 @@ function closeSseStep(at: number) {
   };
 }
 
-function permissionStep(at: number, requestId: string, messageId: string, callID: string, permission: string, command: string) {
+function permissionStep(
+  at: number, requestId: string, messageId: string, callID: string, permission: string,
+  pattern: string, metadata: Record<string, unknown> = { command: pattern }, always = ["sh *"],
+) {
   return {
     delay: at,
     run: () => {
-      permissions.push({
+      const permissionRequest = {
         id: requestId,
         sessionID: sessionId,
         permission,
-        patterns: [command],
-        metadata: { command },
-        always: ["sh *"],
+        patterns: [pattern],
+        metadata,
+        always,
         tool: { messageID: messageId, callID },
-      });
-      pushEvent("permission.asked", {
-        id: requestId,
-        sessionID: sessionId,
-        permission,
-        patterns: [command],
-        metadata: { command },
-        always: ["sh *"],
-        tool: { messageID: messageId, callID },
-      });
+      };
+      permissions.push(permissionRequest);
+      pushEvent("permission.asked", permissionRequest);
     },
   };
 }
@@ -418,8 +418,76 @@ function childStep(at: number, marker: string, delayMs: number, escaped: boolean
 
 const M1 = "msg_asst0000000000000000000001";
 const M2 = "msg_asst0000000000000000000002";
+const nativeWriteTarget = join(workdir, "seed.txt");
+const nativeWritePrefix = "new first line\n";
+const nativeWriteContent = `${nativeWritePrefix}new second line\n`;
 
 const SCENARIOS: Record<string, Scenario> = {
+  "ignore-sigterm": { steps: [] },
+  "native-questions": {
+    steps: [
+      userMessage(10), assistantStart(30, M1, parentUser),
+      toolStep(30, M1, "prt_question", "call_question", "question", "running"),
+      { delay: 10, run: () => {
+        const request = { id: "que_current", sessionID: sessionId, tool: { messageID: M1, callID: "call_question" },
+          questions: [
+            { question: "选什么颜色？", options: [{ label: "青色" }, { label: "白色" }] },
+            { question: "选哪些样式？", multiple: true, options: [{ label: "简单" }, { label: "清晰" }] },
+          ] };
+        // Only the real current call may consume an answer. The same-session stale request appears first.
+        questions.push({ ...request, id: "que_stale", tool: { messageID: M1, callID: "call_old" } }, request);
+      } },
+    ],
+    onAbort: "settle",
+  },
+  "oc10-native-write-partial": {
+    steps: [
+      userMessage(10), assistantStart(30, M1, parentUser),
+      toolStep(40, M1, "prt_write", "call_1", "write", "running", { filePath: nativeWriteTarget, content: nativeWriteContent }),
+      permissionStep(50, "per_fake0001", M1, "call_1", "edit", nativeWriteTarget, { filepath: nativeWriteTarget }, []),
+    ],
+    onReply: {
+      once: [{ delay: 0, run: () => { writeFileSync(nativeWriteTarget, nativeWritePrefix); } }],
+    },
+  },
+  "oc10-command-happy": {
+    steps: [
+      userMessage(10), assistantStart(40, M1, parentUser),
+      textStep(60, M1, "prt_command", "<<<ZBRIDGE_COMMAND\nsmoke\nZBRIDGE_COMMAND>>>"),
+      finishStep(90, M1, "stop"), idleStep(100),
+    ],
+  },
+  "temporary-command": {
+    restartTimelineOnPrompt: true,
+    steps: [
+      { delay: 0, run: () => { messages.length = 0; } },
+      userMessage(10), assistantStart(20, M1, parentUser),
+      textStep(20, M1, "prt_command", '<<<ZBRIDGE_COMMAND\n{"tool":"node","parameters":["--test","--test-isolation=none","smoke.test.mjs"],"timeoutMs":5000}\nZBRIDGE_COMMAND>>>'),
+      finishStep(20, M1, "stop"), idleStep(20),
+    ],
+  },
+  "oc10-patch-happy": {
+    steps: [
+      userMessage(10),
+      assistantStart(40, M1, parentUser),
+      textStep(60, M1, "prt_patch", [
+        "<<<ZBRIDGE_PATCH", "*** Begin Patch", "*** Update File: seed.txt", "+changed",
+        "*** End Patch", "ZBRIDGE_PATCH>>>",
+      ].join("\n")),
+      finishStep(90, M1, "stop"),
+      idleStep(100),
+    ],
+  },
+  "oc10-patch-two-files": {
+    steps: [
+      userMessage(10), assistantStart(40, M1, parentUser),
+      textStep(60, M1, "prt_patch", [
+        "<<<ZBRIDGE_PATCH", "*** Begin Patch", "*** Update File: first.txt", "+new first",
+        "*** Update File: second.txt", "+new second", "*** End Patch", "ZBRIDGE_PATCH>>>",
+      ].join("\n")),
+      finishStep(90, M1, "stop"), idleStep(100),
+    ],
+  },
   "oc05-long-unicode": {
     steps: [
       userMessage(10),
@@ -982,7 +1050,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
 
   if (route === "GET /session/status") {
     record({ at: nowMs(), route });
-    json(response, 200, {});
+    json(response, 200, questions.length === 0 ? {} : { [sessionId]: { type: "busy" } });
     return;
   }
 
@@ -1001,6 +1069,44 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       firstId: messages.at(0)?.info["id"] ?? null,
     });
     json(response, 200, messages);
+    return;
+  }
+
+  if (url.pathname === `/session/${sessionId}/message` && request.method === "POST" && scenarioName === "native-questions") {
+    const body = JSON.parse(await readBody(request)) as { messageID: string; noReply: boolean; parts: [{ text: string }] };
+    record({ at: nowMs(), route, body });
+    if (!body.noReply || questions.length === 0) {
+      json(response, 409, false);
+      return;
+    }
+    steerText = body.parts[0].text;
+    steerUserId = body.messageID;
+    const message = {
+      info: { id: steerUserId, sessionID: sessionId, role: "user", model: activeModel, time: { created: nowMs() } },
+      parts: [{ id: "prt_steer", messageID: steerUserId, sessionID: sessionId, type: "text", text: steerText }],
+    };
+    messages.push(message);
+    json(response, 200, message);
+    return;
+  }
+
+  if (route === "GET /question") {
+    json(response, 200, questions);
+    return;
+  }
+
+  if (route === "POST /question/que_current/reply" && scenarioName === "native-questions") {
+    const body = JSON.parse(await readBody(request)) as { answers: string[][] };
+    record({ at: nowMs(), route, body });
+    questions.length = 0;
+    json(response, 200, true);
+    void runSteps([
+      toolStep(10, M1, "prt_question", "call_question", "question", "completed"),
+      finishStep(10, M1, "tool-calls"),
+      assistantStart(10, M2, steerUserId ?? activeUserId),
+      textStep(10, M2, "prt_answers", `${body.answers.flat().join("|")} ${steerText}`),
+      finishStep(10, M2, "stop"), idleStep(10),
+    ]);
     return;
   }
 
@@ -1034,6 +1140,15 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     }
     response.writeHead(204);
     response.end();
+    const text = (parsed["parts"] as Array<{ text?: string }> | undefined)?.[0]?.text;
+    if (scenarioName === "native-questions" && text?.includes("WORKFLOW_FOLLOW_UP")) {
+      void runSteps([
+        userMessage(10), assistantStart(10, "msg_follow", parentUser),
+        textStep(10, "msg_follow", "prt_follow", text.includes(steerText) ? "attached" : "missing"),
+        finishStep(10, "msg_follow", "stop"), idleStep(10),
+      ]);
+      return;
+    }
     if (scenario.restartTimelineOnPrompt === true) timeline = null;
     startTimeline();
     return;
@@ -1047,6 +1162,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       return;
     }
     if (scenario.onAbort === "settle") {
+      questions.length = 0;
       // abort 可能早于 assistant 消息出现（例如 tool 还没开始）：短暂等一下，
       // 让 abort 打在真实存在的消息上，而不是静默什么都不做。
       for (let attempt = 0; attempt < 100 && messageById(M1) === null; attempt += 1) await delay(10);
@@ -1113,6 +1229,7 @@ server.listen(0, "127.0.0.1", () => {
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, () => {
+    if (signal === "SIGTERM" && scenarioName === "ignore-sigterm") return;
     for (const client of sseClients) client.end();
     server.close();
     process.exit(0);

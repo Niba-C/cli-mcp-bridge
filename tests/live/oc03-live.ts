@@ -113,7 +113,7 @@ const secrets = collectSecretValues(providerConfig);
 const providerFileHash = createHash("sha256").update(readFileSync(resolvedProviderPath)).digest("hex");
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-const outDir = resolve(arg("out") ?? join("evidence", "oc03", "2026-10-23", `live-${stamp}`));
+const outDir = resolve(arg("out") ?? join(".local", "live", "opencode", `live-${stamp}`));
 mkdirSync(outDir, { recursive: true });
 
 const runtimeRoot = mkdtempSync(join(tmpdir(), "oc03-live-"));

@@ -81,6 +81,25 @@ test("主 worker 已死且组号仍有成员：不按组发信号，不可归因
   assert.equal(result.survivors.includes(4300), true);
 });
 
+test("主 worker 先退出时，回收前已核对身份的 CLI 后代仍可单独回收", async () => {
+  const log = makeSignalLog();
+  const alive = new Set([4400, 4460]);
+  const result = await reclaimWorkerRecord(
+    { pid: 4400, pgid: 4400, processIdentity: "old-worker", descendants: [] },
+    {
+      ...BASE,
+      identityOf: (pid) => pid === 4400 ? "old-worker" : pid === 4460 ? "owned-cli" : null,
+      isAlive: (pid) => alive.has(pid),
+      readTable: () => table([row(4400, 1, 4400), row(4460, 4400, 4400)].filter(({ pid }) => alive.has(pid))),
+      signalGroup: (target, signal) => { log.signalGroup(target, signal); alive.delete(4400); },
+      signalPid: (target, signal) => { log.signalPid(target, signal); alive.delete(target); },
+    },
+  );
+  assert.deepEqual(log.targets, [{ target: 4400, signal: "SIGTERM", via: "group" },
+    { target: 4460, signal: "SIGKILL", via: "pid" }]);
+  assert.equal(result.confirmedStopped, true);
+});
+
 test("PID 复用（身份不符）：一个信号都不发，unknown", async () => {
   const log = makeSignalLog();
   const alive = new Set([5000, 5100]);

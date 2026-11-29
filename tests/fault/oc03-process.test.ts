@@ -19,6 +19,20 @@ import { createAdapterHarness, makeDirs, readRequests, FAKE_SERVER } from "../he
 const RUN_ID = newId("run", "00000000-0000-4000-8000-0000000000c1");
 const CRASH_CHILD = fileURLToPath(new URL("../fixtures/oc03-crash-child.ts", import.meta.url));
 
+test("没有工具后代的 OpenCode worker 忽略 SIGTERM 时也升级回收", async () => {
+  const harness = await createAdapterHarness({ scenario: "ignore-sigterm", stopGraceMs: 200 });
+  const pid = harness.adapter.workerPid;
+  assert.ok(pid !== null);
+  try {
+    assert.deepEqual(harness.adapter.ownedProcessIds(), []);
+    await harness.adapter.close();
+    assert.equal(isAlive(pid), false);
+  } finally {
+    if (isAlive(pid)) process.kill(pid, "SIGKILL");
+    await harness.close();
+  }
+});
+
 test("abort 不被确认时回收独占进程组，并验证工具后代退出", async () => {
   const harness = await createAdapterHarness({ scenario: "abort-ignore", stopGraceMs: 600 });
   try {

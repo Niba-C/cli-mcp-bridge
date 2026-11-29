@@ -18,6 +18,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { ApprovalListItem } from "../../src/daemon/approvals.ts";
 import { IpcServer } from "../../src/daemon/ipc.ts";
 import { resolveDaemonPaths } from "../../src/daemon/layout.ts";
 import { cleanupHarness, CLI_MAIN, startDaemon } from "../helpers/oc04-harness.ts";
@@ -82,7 +83,7 @@ test("OC-09-05：能力表与三后端查询经 gateway 返回稳定归属，run
   const caps = await gateway.call("agent_capabilities", {});
   assert.notEqual(caps.isError, true, JSON.stringify(caps.structuredContent));
   const capsPayload = caps.structuredContent as Record<string, unknown>;
-  assert.equal(capsPayload["contractVersion"], "2");
+  assert.equal(capsPayload["contractVersion"], "9");
   assert.equal(capsPayload["defaultBackend"], "codebuddy");
   // 顶层 models 必须保持 OpenCode 兼容视图，不随 defaultBackend 改变。
   const opencodeModels = capsPayload["models"] as { default: string; allowed: string[] } | null;
@@ -253,13 +254,90 @@ test("OC-09-07 / B12：gateway 断连不取消 CodeBuddy run，重连凭原 runI
   }
 });
 
-test("OC-09-05 / B16：旧 daemon 无契约版本时，新 gateway 在派发前明确要求重启", async (t) => {
+test("CodeBuddy 跨副本可并行待批，同一副本仍排队，取消一个 run 不影响另一个", async (t) => {
+  const harness = await startDaemon({
+    scenario: "text-happy", activeRuns: 2,
+    sdkBackends: { codebuddy: { executable: NODE, model: "glm-5.3", fakeModule: CB_FAKE } },
+    defaultBackend: "codebuddy", runTimeoutMs: 30_000, approvalTimeoutMs: 20_000,
+  });
+  const gateway = await connectGateway(harness.dataRoot, "codebuddy-parallel");
+  t.after(async () => {
+    await gateway.close();
+    await harness.shutdown();
+    cleanupHarness(harness);
+  });
+
+  const call = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const reply = await gateway.call(name, args);
+    assert.notEqual(reply.isError, true, JSON.stringify(reply.structuredContent));
+    return reply.structuredContent!;
+  };
+  const { serviceEpoch, limits } = await call("agent_capabilities", {});
+  assert.equal((limits as { activeRuns: number }).activeRuns, 2);
+  const { workspaces } = await call("workspace_list", {});
+  const workspaceIds = new Map((workspaces as Array<{ name: string; workspaceId: string }>)
+    .map(({ name, workspaceId }) => [name, workspaceId]));
+  const start = (workspace: string, prompt: string, clientRequestId: string) =>
+    call("agent_start", { workspaceId: workspaceIds.get(workspace), serviceEpoch, prompt, clientRequestId });
+
+  const first = await start("main", "SCENARIO:ask-tool", "parallel-main");
+  const queued = await start("main", "SCENARIO:text", "parallel-queued");
+  const second = await start("alt", "SCENARIO:ask-tool", "parallel-alt");
+  assert.equal(first["queued"], false);
+  assert.equal(queued["queued"], true);
+  assert.equal(second["queued"], false, "另一个副本不等排队队首释放同一个副本");
+  const firstId = first["runId"] as string;
+  const queuedId = queued["runId"] as string;
+  const secondId = second["runId"] as string;
+
+  const approvals = await harness.waitFor("两个 run 同时待批", async () => {
+    const { approvals } = await harness.operator<{ approvals: ApprovalListItem[] }>("approval.list");
+    return approvals.length === 2 && approvals.every((approval) => approval.waitlisted) ? approvals : null;
+  }, 10_000);
+  const mainApproval = approvals.find(({ runId }) => runId === firstId);
+  const altApproval = approvals.find(({ runId }) => runId === secondId);
+  assert.ok(mainApproval && altApproval);
+  assert.equal(mainApproval.toolCallId, altApproval.toolCallId, "两 worker 的工具 ID 可相同");
+  assert.notEqual(mainApproval.serverEpoch, altApproval.serverEpoch);
+  const active = await harness.status();
+  assert.deepEqual(active["activeRunIds"], [firstId, secondId]);
+  assert.equal(active["activeRunId"], firstId);
+  assert.equal((await call("agent_get", { runId: queuedId }))["state"], "queued");
+
+  const snapshot = await call("agent_get", { runId: firstId });
+  await call("agent_cancel", {
+    runId: firstId, expectedRevision: snapshot["revision"], serviceEpoch, clientRequestId: "parallel-cancel-main",
+  });
+  const waitAny = await call("agent_wait", {
+    runs: [{ runId: firstId }, { runId: secondId }], returnWhen: "any_terminal", timeoutMs: 10_000,
+  });
+  assert.equal(waitAny["waitTimedOut"], false);
+  const snapshots = waitAny["runs"] as Array<{ state: string; terminal: boolean }>;
+  assert.equal(snapshots[0]?.terminal, true);
+  assert.equal(snapshots[1]?.state, "waiting_approval");
+
+  const next = await call("agent_wait", { runs: [{ runId: queuedId }], returnWhen: "all_terminal", timeoutMs: 10_000 });
+  assert.equal(next["waitTimedOut"], false);
+  assert.equal((next["runs"] as Array<{ state: string }>)[0]?.state, "completed");
+  await harness.operator("approval.decide", {
+    approvalId: altApproval.approvalId, decision: "allow_once", payloadHash: altApproval.payloadHash,
+    serverEpoch: altApproval.serverEpoch, attemptId: altApproval.attemptId,
+  });
+  const waitAll = await call("agent_wait", {
+    runs: [{ runId: firstId }, { runId: queuedId }, { runId: secondId }], returnWhen: "all_terminal", timeoutMs: 10_000,
+  });
+  assert.equal(waitAll["waitTimedOut"], false);
+  assert.equal((waitAll["runs"] as Array<{ state: string }>)[2]?.state, "completed");
+});
+
+test("OC-09-05 / B16：旧 daemon 契约缺失或过期时，新 gateway 在派发前明确要求重启", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "oc09-old-daemon-"));
   const dataRoot = join(root, "data");
   mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
   const paths = resolveDaemonPaths(dataRoot);
   mkdirSync(paths.daemonDir, { recursive: true, mode: 0o700 });
   const calls: string[] = [];
+  let legacyContractVersion: string | undefined;
   const workspaceId = "ws_11111111-1111-4111-8111-111111111111";
   const server = new IpcServer({
     path: paths.clientSocket,
@@ -267,8 +345,9 @@ test("OC-09-05 / B16：旧 daemon 无契约版本时，新 gateway 在派发前�
     handler: ({ envelope }) => {
       calls.push(envelope.kind);
       if (envelope.kind === "ping") {
-        // 旧 daemon：没有 contractVersion/defaultBackend/backends。
+        // 旧 daemon 可以没有契约版本，也可以带上一版契约。
         return {
+          ...(legacyContractVersion === undefined ? {} : { contractVersion: legacyContractVersion }),
           pid: 4242,
           serviceEpoch: 7,
           serverEpoch: 7,
@@ -317,6 +396,19 @@ test("OC-09-05 / B16：旧 daemon 无契约版本时，新 gateway 在派发前�
   assert.equal(wire?.code, "BACKEND_PROTOCOL_MISMATCH");
   assert.equal(wire?.details?.["reason"], "daemon_contract_upgrade_required");
   assert.equal(wire?.details?.["daemonContractVersion"], null);
+
+  legacyContractVersion = "6";
+  const preview = await gateway.call("agent_start", {
+    workspaceId,
+    prompt: "hello",
+    clientRequestId: "oc10-old-daemon-preview",
+    serviceEpoch: 7,
+    profile: "edit",
+  });
+  assert.equal(preview.isError, true, JSON.stringify(preview.structuredContent));
+  const previewError = (preview.structuredContent as { error?: { code?: string; details?: Record<string, unknown> } }).error;
+  assert.equal(previewError?.code, "BACKEND_PROTOCOL_MISMATCH");
+  assert.equal(previewError?.details?.["daemonContractVersion"], "6");
   assert.equal(
     calls.includes("run.start"),
     false,

@@ -34,6 +34,7 @@ import {
   type ProductConfig,
 } from "../contracts/config.ts";
 import { canonicalJson } from "../contracts/json.ts";
+import { checkNativeApprovalMode, isNativeApprovalMode } from "../contracts/execution-policy.ts";
 import {
   CODEBUDDY_ADAPTER_ID,
   CODEBUDDY_PINNED_CLI_VERSION,
@@ -836,10 +837,12 @@ function snapshotJson(snapshot: Snapshot, filter: BackendId | null): ObjectValue
 function snapshotText(snapshot: Snapshot, filter: BackendId | null): string {
   const status = snapshot.status ?? {};
   const queue = arrayValue(status["queue"]).length;
+  const activeRunIds = arrayValue(status["activeRunIds"]);
+  const activeRuns = activeRunIds.length > 0 ? activeRunIds.join(", ") : String(status["activeRunId"] ?? "无");
   const lines: string[] = [];
   if (snapshot.state === "running") {
     lines.push(
-      `MCP 后台运行中：pid=${String(status["pid"] ?? "?")}，serviceEpoch=${String(status["serviceEpoch"] ?? "?")}，活动任务=${String(status["activeRunId"] ?? "无")}，排队=${queue}，待批=${String(status["pendingApprovals"] ?? 0)}`,
+      `MCP 后台运行中：pid=${String(status["pid"] ?? "?")}，serviceEpoch=${String(status["serviceEpoch"] ?? "?")}，活动任务=${activeRuns}，排队=${queue}，待批=${String(status["pendingApprovals"] ?? 0)}`,
     );
   } else if (snapshot.state === "stopped") {
     lines.push("MCP 后台未启动；执行 ocbridge start");
@@ -897,6 +900,9 @@ function busyState(status: ObjectValue | null): boolean {
   if (status === null) return false;
   return (
     status["activeRunId"] != null ||
+    status["activeCommandOperationId"] != null ||
+    arrayValue(status["activeRunIds"]).length > 0 ||
+    arrayValue(status["activeCommandOperationIds"]).length > 0 ||
     arrayValue(status["queue"]).length > 0 ||
     Number(status["pendingApprovals"] ?? 0) > 0
   );
@@ -959,6 +965,9 @@ async function serviceCommand(action: string, flags: Flags, delegate: Delegate):
             ok: false,
             state: "busy",
             activeRunId: current.status?.["activeRunId"] ?? null,
+            activeRunIds: arrayValue(current.status?.["activeRunIds"]),
+            activeCommandOperationId: current.status?.["activeCommandOperationId"] ?? null,
+            activeCommandOperationIds: arrayValue(current.status?.["activeCommandOperationIds"]),
             queued: arrayValue(current.status?.["queue"]).length,
             pendingApprovals: current.status?.["pendingApprovals"] ?? 0,
           },
@@ -1024,6 +1033,9 @@ async function serviceCommand(action: string, flags: Flags, delegate: Delegate):
         ok: false,
         state: "busy",
         activeRunId: current.status?.["activeRunId"] ?? null,
+        activeRunIds: arrayValue(current.status?.["activeRunIds"]),
+        activeCommandOperationId: current.status?.["activeCommandOperationId"] ?? null,
+        activeCommandOperationIds: arrayValue(current.status?.["activeCommandOperationIds"]),
         queued: arrayValue(current.status?.["queue"]).length,
         pendingApprovals: current.status?.["pendingApprovals"] ?? 0,
       },
@@ -1064,6 +1076,7 @@ function v3ConfigText(
     workspaces: raw["workspaces"] ?? loaded.config.workspaces,
     limits: raw["limits"] ?? loaded.config.limits,
     transport: raw["transport"] ?? loaded.config.transport,
+    ...(raw["isolation"] === undefined ? {} : { isolation: raw["isolation"] }),
   };
   const checked = validateConfigObject(next);
   if (!checked.ok) {
@@ -1353,6 +1366,8 @@ function buildConfiguredEntry(
         executable: checked.path,
         auth,
         models,
+        // OC-10-04：重新配置保留已有审批策略，默认 operator。
+        approvals: previous?.approvals ?? { mode: "operator" },
       },
       configuredVersion: checked.version,
     };
@@ -1365,6 +1380,7 @@ function buildConfiguredEntry(
       executable: checked.path,
       auth,
       models,
+      approvals: previous?.approvals ?? { mode: "operator" },
     },
     configuredVersion: checked.version,
   };
@@ -1385,12 +1401,22 @@ function assertCompleteForEnable(id: BackendId, entry: BackendConfigEntry): void
 
 async function backendsCommand(positional: readonly string[], flags: Flags): Promise<CommandResult> {
   const action = positional[1];
-  if (action === undefined || !["list", "show", "configure", "enable", "disable", "default", "probe"].includes(action)) {
-    throw new UsageError("用法: ocbridge backends <list|show|configure|enable|disable|default|probe> …");
+  if (
+    action === undefined ||
+    !["list", "show", "configure", "enable", "disable", "default", "probe", "approvals"].includes(action)
+  ) {
+    throw new UsageError(
+      "用法: ocbridge backends <list|show|configure|enable|disable|default|probe|approvals> …；" +
+        "approvals 形如 `backends approvals qoder platform_auto`",
+    );
   }
   const paths = managementPaths(flags);
   const id = action === "list" ? null : parseBackendId(positional[2] ?? "", "后端 ID");
-  if (action !== "list" && positional.length !== 3) throw new UsageError(`backends ${action} 需要且只需要一个后端 ID`);
+  // approvals 需要一个额外的模式位置参数，其余操作固定一个后端 ID。
+  const arityOk = action === "approvals" ? positional.length === 4 : positional.length === 3;
+  if (action !== "list" && !arityOk) {
+    throw new UsageError(action === "approvals" ? "backends approvals 需要后端 ID 与模式（operator|platform_auto）" : `backends ${action} 需要且只需要一个后端 ID`);
+  }
 
   if (action === "list") {
     assertKnownFlags(flags, ["config", "data-dir"]);
@@ -1451,6 +1477,8 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
       providerConfigFile: entry.adapter === OPENCODE_ADAPTER_ID ? entry.providerConfigFile : null,
       authMode: entry.adapter === OPENCODE_ADAPTER_ID ? null : entry.auth.mode,
       authFile: entry.adapter === OPENCODE_ADAPTER_ID || entry.auth.mode === "cli-login" ? null : entry.auth.file,
+      // OC-10-04：审批来源与模式；opencode 没有这项配置。
+      approvals: entry.adapter === OPENCODE_ADAPTER_ID ? null : entry.approvals,
       probe: readProbeCache(paths.data, id as BackendId),
       differences: view?.differences ?? [],
     };
@@ -1494,6 +1522,39 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
         restartRequired: true,
       },
       `${String(id)} 已登记：${built.entry.enabled ? "启用" : "禁用"}；锁定版本 ${built.configuredVersion}\n${RESTART_NOTE}${written.backup === null ? "" : `\n备份：${written.backup}`}`,
+    );
+  }
+
+  if (action === "approvals") {
+    assertKnownFlags(flags, ["config", "data-dir"]);
+    const rawMode = positional[3] ?? "";
+    if (!isNativeApprovalMode(rawMode)) {
+      throw new UsageError("approvals 只接受 operator | platform_auto");
+    }
+    const loaded = requireDiskConfig(paths.config);
+    const entry = requireBackendEntry(loaded, id as BackendId);
+    if (entry.adapter === OPENCODE_ADAPTER_ID) {
+      throw new UsageError("opencode 不提供平台原生审批，没有 approvals 配置；它的工具授权恒定走 operator");
+    }
+    const problem = checkNativeApprovalMode(id as BackendId, rawMode);
+    if (problem !== null) throw new UsageError(problem);
+    if (entry.approvals.mode === rawMode) {
+      return response(
+        flags,
+        { changed: false, backendId: id, approvals: { mode: rawMode } },
+        `${String(id)} 审批模式已经是 ${rawMode}；未写文件`,
+      );
+    }
+    const next = { ...entry, approvals: { mode: rawMode } } as BackendConfigEntry;
+    const written = writeBackends(paths, loaded, id as BackendId, next);
+    return response(
+      flags,
+      { changed: written.changed, backendId: id, approvals: { mode: rawMode }, backup: written.backup, restartRequired: true },
+      `${String(id)} 审批模式=${rawMode}\n` +
+        (rawMode === "platform_auto"
+          ? "平台自行判断的工具调用不产生待批记录，只写 run.tool_policy 审计；review 的禁用工具仍由静态清单拦截\n"
+          : "所有非硬拒绝工具都进一次性审批队列\n") +
+        `${RESTART_NOTE}${written.backup === null ? "" : `\n备份：${written.backup}`}`,
     );
   }
 

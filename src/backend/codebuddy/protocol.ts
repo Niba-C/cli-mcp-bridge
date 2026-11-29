@@ -10,13 +10,51 @@
  * - 发送证据、终态、observedModel 都以「结构化消息」为准，CLI 退出码与
  *   进程存活只是观察项，不充当成功判据。
  */
+import type { InputAnswer, QuestionSchema } from "../../contracts/input.ts";
+
+export const CODEBUDDY_STEER_MAX_CHARS = 8_000;
+export const CODEBUDDY_STEER_TIMEOUT_MS = 5_000;
+
+/**
+ * 每轮下发的原生审批策略（OC-10-04）。
+ *
+ * CodeBuddy 当前只允许 `operator`（自动拒绝场景未取证，见
+ * `NATIVE_APPROVAL_SUPPORT`）；协议保留 `platform_auto` 字段是为了让
+ * worker 不必在放宽时改协议，但配置层会先拒绝该组合。
+ */
+export interface CbPolicyWire {
+  readonly mode: "operator" | "platform_auto";
+  /** 恒非空；`platform_auto` 下这是 review 语义唯一的执行前限制。 */
+  readonly disallowedTools: readonly string[];
+  readonly auditHooks: boolean;
+  readonly policyVersion: string;
+}
 
 /** daemon → worker。 */
 export type WorkerCommand =
-  | { readonly kind: "run"; readonly runId: string; readonly prompt: string; readonly model: string; readonly deadlineAt: string; readonly attemptId: string; readonly resume: string | null; readonly sessionId: string | null }
+  | {
+      readonly kind: "run";
+      readonly runId: string;
+      readonly prompt: string;
+      readonly model: string;
+      readonly deadlineAt: string;
+      readonly attemptId: string;
+      readonly resume: string | null;
+      readonly sessionId: string | null;
+      /** 缺省按 operator + worker 内置 review 名单处理（旧调用方兼容）。 */
+      readonly policy?: CbPolicyWire;
+    }
   | { readonly kind: "interrupt"; readonly runId: string }
   | { readonly kind: "cancel"; readonly runId: string }
-  | { readonly kind: "approval_decision"; readonly approvalId: string; readonly decision: "allow_once" | "deny" | "timeout" | "channel_lost" }
+  | { readonly kind: "steer"; readonly runId: string; readonly requestId: string; readonly text: string }
+  | { readonly kind: "input_answer"; readonly runId: string; readonly requestId: string; readonly answer: InputAnswer | "unsupported" }
+  | {
+      readonly kind: "approval_decision";
+      readonly approvalId: string;
+      readonly decision: "allow_once" | "deny" | "timeout" | "channel_lost";
+      /** 授权回传到达 worker 时，严格写入仍须处于 operator 所见的期限内。 */
+      readonly expiresAt?: string;
+    }
   | { readonly kind: "shutdown" };
 
 /** worker → daemon。 */
@@ -59,15 +97,41 @@ export type WorkerReport =
   | {
       readonly kind: "input_requested";
       readonly runId: string;
-      readonly schema: {
-        readonly kind: "text";
-        readonly question: string;
-        readonly options: readonly { readonly value: string; readonly label: string }[];
-      };
+      readonly requestId: string;
+      readonly schema: QuestionSchema;
+    }
+  | {
+      readonly kind: "steer_result";
+      readonly runId: string;
+      readonly requestId: string;
+      readonly state: "accepted" | "not_ready" | "unsupported" | "unconfirmed";
     }
   /** worker 观察到的自身子进程（CLI 等）：daemon 记录归属并用于回收。 */
   | { readonly kind: "owned_pids"; readonly pids: readonly number[]; readonly note?: string }
   | { readonly kind: "observed_model"; readonly runId: string; readonly model: string }
+  /** 执行审计（OC-10-04）：语义与 Qoder 侧一致，决定来源不合成平台没给的 verdict。 */
+  | {
+      readonly kind: "policy_audit";
+      readonly runId: string;
+      readonly phase: "pre_tool" | "post_tool" | "post_tool_failure" | "permission_request" | "permission_denied";
+      readonly toolName: string;
+      readonly toolUseId: string | null;
+      readonly decisionSource: "platform_native" | "callback" | "unknown";
+      readonly reasonText: string | null;
+      readonly policyVersion: string;
+      /** `post_tool_failure` 的错误原文（有界 ≤512）；平台没给时省略，不写空串。 */
+      readonly errorText?: string;
+      /** `post_tool_failure` 的 `is_interrupt`；平台没给时省略（不默认 false）。 */
+      readonly interrupted?: boolean;
+      readonly argumentsPreview?: string;
+    }
+  /** 策略降级告警：配了 platform_auto 但平台仍在调回调，说明没按 auto 运行。 */
+  | {
+      readonly kind: "policy_warning";
+      readonly runId: string;
+      readonly code: "native_policy_fallback";
+      readonly message: string;
+    }
   | {
       readonly kind: "outcome";
       readonly runId: string;

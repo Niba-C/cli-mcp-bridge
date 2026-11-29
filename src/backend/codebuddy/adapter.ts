@@ -26,11 +26,24 @@ import type {
 import type { SessionSpec } from "../../contracts/backend.ts";
 import { CODEBUDDY_SDK_VERSION } from "../../contracts/version.ts";
 import { isProcessAlive, ownedProcesses, processIdentity, readProcessTable } from "../../core/proc.ts";
+import { wrapWithSandbox } from "../../core/seatbelt.ts";
+import { sandboxTempDir, scrubWorkerEnv } from "../sdk-env.ts";
 import type { ManagedAdapter } from "../registry.ts";
 import { ZBridgeError } from "../../contracts/errors.ts";
+import type { RunId } from "../../contracts/ids.ts";
+import type { InputAnswer } from "../../contracts/input.ts";
+import {
+  resolveExecutionPolicy,
+  type NativeApprovalMode,
+} from "../../contracts/execution-policy.ts";
+import { CODEBUDDY_REVIEW_DISALLOWED_TOOLS } from "./mapping.ts";
+import { codebuddyNativeFilePolicy } from "./native-write.ts";
 import { sdkApprovalExpiresAt } from "../sdk-approval.ts";
 import {
   decodeWorkerReport,
+  CODEBUDDY_STEER_MAX_CHARS,
+  CODEBUDDY_STEER_TIMEOUT_MS,
+  type CbPolicyWire,
   type WorkerCommand,
   type WorkerReport,
 } from "./protocol.ts";
@@ -50,9 +63,24 @@ export interface CodebuddyAdapterOptions {
   readonly stateRoot: string;
   /** 已 realpath 的工作副本根（worker cwd）。 */
   readonly workspaceRoot: string;
+  /**
+   * OC-10-05 隔离 profile 的落盘路径。给了就把整棵 worker 树包进 `sandbox-exec`；
+   * 不给（或 null）保持历史行为，daemon 侧必须报告「未隔离」而不是默认已隔离。
+   */
+  readonly sandboxProfile?: string | null;
+  /** 严格原生文本写入试验入口，仅供隔离的 edit 会话使用。 */
+  readonly strictNativeWriteApprovals?: boolean;
+  readonly allowNativeWrite?: boolean;
+  readonly allowNativeDelete?: boolean;
+  readonly allowStaticPreauthorization?: boolean;
   readonly serverEpoch: number;
   /** 测试注入：worker 的 --sdk-module（默认真实 SDK 包名）。 */
   readonly sdkModuleId?: string;
+  /**
+   * 原生审批模式（OC-10-04）。daemon 只传已验证的配置值；缺省 `operator`。
+   * 禁用清单由 adapter 用本方言的 review 名单组装。
+   */
+  readonly approvalMode?: NativeApprovalMode;
   /** 本地审批有效期；同时受 run deadline 约束。 */
   readonly approvalTimeoutMs?: number;
   /** deadline 之后的终态宽限（默认 worker 启动超时）；测试可缩短。 */
@@ -74,6 +102,8 @@ interface PendingRun {
   observedModel: string | null;
 }
 
+type SteerState = Extract<WorkerReport, { kind: "steer_result" }>["state"];
+
 export class CodebuddyAdapter implements ManagedAdapter {
   readonly backendId = "codebuddy" as const;
   private worker: ChildProcess | null = null;
@@ -85,15 +115,30 @@ export class CodebuddyAdapter implements ManagedAdapter {
   private nativeSessionId: string | null = null;
   private cliVersionObserved: string | null = null;
   private readonly pending = new Map<string, PendingRun>();
+  private readonly pendingSteers = new Map<string, { readonly runId: RunId; settle(state: SteerState): void }>();
   /** 已发往 worker、尚未收到终态 report 的 run；停止确认不能只看 pending。 */
   private readonly activeRuns = new Set<string>();
   private stderrTail = "";
+  /** 本轮 worker 上报的错误原文（按到达顺序，最多 4 条）；终态时并入 error.message。 */
+  private workerErrors: string[] = [];
   private closed = false;
 
   private readonly options: CodebuddyAdapterOptions;
+  /** 本实例固定策略：模式来自已验证配置，禁用清单来自本方言 review 名单。 */
+  private readonly policy: CbPolicyWire;
 
   constructor(options: CodebuddyAdapterOptions) {
+    if (options.strictNativeWriteApprovals === true &&
+      (!options.sandboxProfile?.trim() || (options.approvalMode ?? "operator") !== "operator")) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生写入预览要求执行隔离及 operator 审批");
+    }
     this.options = options;
+    if (options.allowNativeDelete === true && options.strictNativeWriteApprovals !== true) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生删除要求文件变更审批策略");
+    }
+    this.policy = options.strictNativeWriteApprovals === true ? codebuddyNativeFilePolicy(options.allowNativeDelete === true) : resolveExecutionPolicy(
+      this.backendId, options.approvalMode ?? "operator", CODEBUDDY_REVIEW_DISALLOWED_TOOLS,
+    );
   }
 
   get isWorkerAlive(): boolean {
@@ -127,7 +172,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
     const now = this.options.now?.() ?? new Date().toISOString();
     return {
       adapterId: "codebuddy-sdk",
-      policyProfile: "review",
+      policyProfile: this.options.strictNativeWriteApprovals === true ? "edit" : "review",
       runDirRef: "codebuddy-sdk-worker",
       versions: {
         adapter: { support: "supported", verifiedAt: null, evidenceRef: null, version: CODEBUDDY_SDK_VERSION },
@@ -155,7 +200,10 @@ export class CodebuddyAdapter implements ManagedAdapter {
     };
   }
 
-  async createSession(_spec: SessionSpec): Promise<BackendSessionRef> {
+  async createSession(spec: SessionSpec): Promise<BackendSessionRef> {
+    if (this.options.strictNativeWriteApprovals === true && (spec.profile !== "edit" || spec.policyProfile !== "edit")) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生写入预览仅支持 edit 会话");
+    }
     // 会话 ID 由产品生成（SDK 支持自定义 sessionId 创建）；首轮 query 时物化。
     await this.ensureWorker();
     return { backendSessionId: `cb-${randomUUID()}`, serverEpoch: this.options.serverEpoch, backendVersion: null };
@@ -190,6 +238,8 @@ export class CodebuddyAdapter implements ManagedAdapter {
     });
 
     this.activeRuns.add(spec.runId);
+    // 每轮清空：上一轮的错误不能串到这一轮的终态里。
+    this.workerErrors = [];
     this.send({
       kind: "run",
       runId: spec.runId,
@@ -199,6 +249,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
       attemptId: spec.attemptId ?? spec.runId,
       resume,
       sessionId: resume === null ? this.pendingSessionId(spec) : null,
+      policy: this.policy,
     });
 
     try {
@@ -216,6 +267,30 @@ export class CodebuddyAdapter implements ManagedAdapter {
     // 首轮：会话尚未物化，用 createSession 记录的 ID（协调器在 prepareSession 绑定）。
     const ref = (spec.session as BackendSessionRef).backendSessionId;
     return ref;
+  }
+
+  async steer(runId: RunId, message: string): Promise<void> {
+    if (!message.trim() || message.length > CODEBUDDY_STEER_MAX_CHARS) {
+      throw new ZBridgeError("INVALID_ARGUMENT", "CodeBuddy 追加指令为空或超过上限");
+    }
+    if (this.closed || !this.activeRuns.has(runId) || !this.pending.has(runId)) {
+      throw new ZBridgeError("RESULT_NOT_READY", "CodeBuddy 任务当前没有运行中的轮次");
+    }
+    const requestId = randomUUID();
+    const state = await new Promise<SteerState>((resolve) => {
+      const timer = setTimeout(() => settle("unconfirmed"), CODEBUDDY_STEER_TIMEOUT_MS + 1_000);
+      const settle = (value: SteerState): void => {
+        clearTimeout(timer);
+        this.pendingSteers.delete(requestId);
+        resolve(value);
+      };
+      this.pendingSteers.set(requestId, { runId, settle });
+      this.send({ kind: "steer", runId, requestId, text: message });
+    });
+    if (state === "accepted") return;
+    if (state === "not_ready") throw new ZBridgeError("RESULT_NOT_READY", "CodeBuddy 当前轮次暂不接受追加指令");
+    if (state === "unsupported") throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "当前 CodeBuddy SDK 不支持原生追加指令");
+    throw new ZBridgeError("BACKEND_UNAVAILABLE", "未收到 CodeBuddy 追加指令的受理回执", { retryable: false });
   }
 
   async stop(spec: import("../../contracts/backend.ts").StopSpec): Promise<StopOutcome> {
@@ -261,6 +336,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const pending of this.pendingSteers.values()) pending.settle("unconfirmed");
     const worker = this.worker;
     if (worker !== null && worker.exitCode === null) {
       this.send({ kind: "shutdown" });
@@ -285,23 +361,45 @@ export class CodebuddyAdapter implements ManagedAdapter {
   }
 
   private startWorker(): Promise<void> {
+    const workerArgs = [
+      WORKER_ENTRY,
+      "--executable",
+      this.options.executable,
+      "--exe-binding",
+      `${this.options.stateRoot}/binding`,
+      "--state-dir",
+      `${this.options.stateRoot}/config`,
+      "--cwd",
+      this.options.workspaceRoot,
+      ...(this.options.strictNativeWriteApprovals === true ? ["--strict-native-write-approvals"] : []),
+      ...(this.options.allowNativeWrite === false ? ["--no-native-write"] : []),
+      ...(this.options.allowNativeDelete === true ? ["--native-delete-preview"] : []),
+      ...(this.options.sdkModuleId === undefined ? [] : ["--sdk-module", this.options.sdkModuleId]),
+    ];
+    // OC-10-05：有 profile 就把整棵 worker 树（worker → CLI → 工具子进程）包进 Seatbelt。
+    const target =
+      this.options.sandboxProfile === undefined || this.options.sandboxProfile === null
+        ? { executable: process.execPath, args: workerArgs }
+        : wrapWithSandbox(this.options.sandboxProfile, { executable: process.execPath, args: workerArgs });
     const worker = spawn(
-      process.execPath,
-      [
-        WORKER_ENTRY,
-        "--executable",
-        this.options.executable,
-        "--exe-binding",
-        `${this.options.stateRoot}/binding`,
-        "--state-dir",
-        `${this.options.stateRoot}/config`,
-        "--cwd",
-        this.options.workspaceRoot,
-        ...(this.options.sdkModuleId === undefined ? [] : ["--sdk-module", this.options.sdkModuleId]),
-      ],
+      target.executable,
+      [...target.args],
       // detached：worker 自成进程组（pgid == pid），恢复时的组级回收才指向它自己；
       // daemon 崩溃后 worker 仍凭 stdin EOF 自尽。
-      { stdio: ["pipe", "pipe", "pipe"], detached: true, env: { ...process.env, QODER_SKIP_DOWNLOAD: "1" } },
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: true,
+        // OC-10-05：不再把 daemon 的整个环境（可能含用户 shell 里的各家 API KEY）
+        // 交给 worker → CLI → 工具子进程；只剔除敏感命名，不做白名单（会漏项）。
+        env: {
+          ...scrubWorkerEnv(process.env),
+          QODER_SKIP_DOWNLOAD: "1",
+          // 沙箱内 TMPDIR 必须是本会话可写根（全局 TMPDIR 已不放行）。
+          ...(this.options.sandboxProfile === undefined || this.options.sandboxProfile === null
+            ? {}
+            : { TMPDIR: sandboxTempDir(this.options.stateRoot) }),
+        },
+      },
     );
     this.worker = worker;
     this.workerGroupId = worker.pid ?? null;
@@ -372,9 +470,18 @@ export class CodebuddyAdapter implements ManagedAdapter {
       if (report.cliVersion !== null) this.cliVersionObserved = report.cliVersion;
       return;
     }
+    if (report.kind === "steer_result") {
+      const request = this.pendingSteers.get(report.requestId);
+      if (request?.runId === report.runId) request.settle(report.state);
+      return;
+    }
     if (report.kind === "worker_error") {
-      if (this.stderrTail.length > 0 || report.message) {
-        // stderr 尾部进观察，不冒充失败终态。
+      // worker 上报的错误（CLI 原文、迭代异常…）必须留到终态里：
+      // 以前这里什么都不做，outcome 只剩「SDK 执行异常: unknown」，
+      // 调用方看不到真正原因（审核复现的 P2）。
+      if (report.message.length > 0) {
+        this.workerErrors.push(report.message.slice(0, 500));
+        if (this.workerErrors.length > 4) this.workerErrors.shift();
       }
       return;
     }
@@ -396,6 +503,27 @@ export class CodebuddyAdapter implements ManagedAdapter {
       case "observed_model":
         pending.observedModel = report.model;
         return;
+      case "policy_audit": {
+        pending.sink.emit({
+          type: "policy",
+          audit: {
+            phase: report.phase,
+            toolName: report.toolName,
+            toolUseId: report.toolUseId,
+            decisionSource: report.decisionSource,
+            reasonText: report.reasonText,
+            policyVersion: report.policyVersion,
+            ...(report.errorText === undefined ? {} : { errorText: report.errorText }),
+            ...(report.interrupted === undefined ? {} : { interrupted: report.interrupted }),
+            ...(report.argumentsPreview === undefined ? {} : { argumentsPreview: report.argumentsPreview }),
+          },
+        });
+        return;
+      }
+      case "policy_warning": {
+        pending.sink.emit({ type: "warning", code: report.code, message: report.message });
+        return;
+      }
       case "event": {
         if (report.type === "message") {
           pending.sink.emit({ type: "message", text: report.text, final: report.final === true });
@@ -414,10 +542,18 @@ export class CodebuddyAdapter implements ManagedAdapter {
       }
       case "input_requested": {
         pending.sink.emit({ type: "input_requested", schema: report.schema });
-        void pending.sink.requestInput(report.schema).catch(() => undefined);
+        void this.forwardInput(pending, report);
         return;
       }
       case "outcome": {
+        // 终态原因 = worker 的结构化 errors + 期间上报的错误原文（去重、截断）。
+        // 只有前者时，CLI 原文（如 Authentication required）会被丢掉，调用方只看到泛化文案。
+        const details: string[] = [];
+        for (const item of [...report.errors, ...this.workerErrors]) {
+          const text = item.trim();
+          if (text.length > 0 && !details.some((seen) => seen.includes(text))) details.push(text);
+        }
+        const detailText = details.join("; ").slice(0, 500);
         const outcome: TurnOutcome = {
           kind: report.failureCode !== undefined ? "failed" : report.subtype === "success" && !report.isError ? "completed" : report.subtype === "unknown" ? "unknown" : "failed",
           stopReason: report.stopReason === "turn_complete" || report.stopReason === "output_limit" || report.stopReason === "backend_error" ? report.stopReason : report.stopReason === null ? null : `unknown:${report.stopReason}`,
@@ -429,9 +565,9 @@ export class CodebuddyAdapter implements ManagedAdapter {
             ? { source: "unavailable", inputTokens: null, outputTokens: null }
             : { source: "backend", inputTokens: report.usage.inputTokens, outputTokens: report.usage.outputTokens },
           error: report.failureCode !== undefined
-            ? { code: report.failureCode, message: report.failureMessage ?? report.errors.join("; ").slice(0, 500) }
-            : report.isError && report.errors.length > 0
-              ? { code: report.subtype === "unknown" ? "no_structured_result" : report.subtype, message: report.errors.join("; ").slice(0, 500) }
+            ? { code: report.failureCode, message: report.failureMessage ?? detailText }
+            : report.isError && detailText.length > 0
+              ? { code: report.subtype === "unknown" ? "no_structured_result" : report.subtype, message: detailText }
               : null,
           startedAt: new Date().toISOString(),
           endedAt: new Date().toISOString(),
@@ -444,7 +580,21 @@ export class CodebuddyAdapter implements ManagedAdapter {
     }
   }
 
+  private async forwardInput(pending: PendingRun, report: Extract<WorkerReport, { kind: "input_requested" }>): Promise<void> {
+    const worker = this.worker;
+    let answer: InputAnswer | "unsupported";
+    try {
+      answer = await pending.sink.requestInput(report.schema);
+    } catch {
+      answer = "unsupported";
+    }
+    if (this.worker === worker && this.activeRuns.has(report.runId) && this.pending.get(report.runId) === pending) {
+      this.send({ kind: "input_answer", runId: report.runId, requestId: report.requestId, answer });
+    }
+  }
+
   private async forwardApproval(pending: PendingRun, report: Extract<WorkerReport, { kind: "approval_requested" }>): Promise<void> {
+    const worker = this.worker;
     const request: BackendApprovalRequest = {
       requestKind: "tool_permission",
       toolName: report.toolName,
@@ -460,7 +610,15 @@ export class CodebuddyAdapter implements ManagedAdapter {
       ),
     };
     const answer: ApprovalAnswer = await pending.sink.requestApproval(request);
-    this.send({ kind: "approval_decision", approvalId: report.approvalId, decision: answer.decision });
+    if (this.options.strictNativeWriteApprovals === true &&
+      (this.worker !== worker || this.pending.get(pending.spec.runId) !== pending)) return;
+    const decision = answer.decision === "allow_once" && answer.actor === "static_preauthorization" &&
+      this.options.allowStaticPreauthorization !== true
+      ? "channel_lost" : answer.decision;
+    this.send({
+      kind: "approval_decision", approvalId: report.approvalId, decision,
+      ...(this.options.strictNativeWriteApprovals === true ? { expiresAt: request.expiresAt } : {}),
+    });
   }
 
   private send(command: WorkerCommand): void {

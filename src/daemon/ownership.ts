@@ -12,7 +12,7 @@
  *
  * 测试注入：signalGroup/signalPid 可注入记录器，测试**绝不**向真实无关进程发信号。
  */
-import { groupHasMembers, isProcessAlive, processIdentity, readProcessTable, type ProcessTableRead } from "../core/proc.ts";
+import { groupHasMembers, isProcessAlive, ownedProcesses, processIdentity, readProcessTable, type ProcessTableRead } from "../core/proc.ts";
 import type { WorkerProcessRecord } from "../storage/index.ts";
 
 export { processIdentity };
@@ -124,6 +124,7 @@ export async function reclaimWorkerRecord(
   // ---- 主 worker ----
   const verdict = verifyOwnership(record, identityOf, alive);
   const mainPid = record.pid;
+  const descendants = new Map(record.descendants.filter((entry) => entry.pid !== mainPid).map((entry) => [entry.pid, entry]));
   if (verdict.kind === "confirmed") {
     // 组长身份确认且存活：它的进程组只可能是它自己的后代（无关进程无法加入别人的组）。
     // 额外防线：绝不对自己所在的进程组发信号。
@@ -136,15 +137,23 @@ export async function reclaimWorkerRecord(
         detail: "记录的进程组与当前进程组相同，拒绝发信号，按 unknown 处理",
       };
     }
-    attempted = true;
-    signalGroup(record.pgid, "SIGTERM");
-    const deadline = now() + graceMs;
-    while (now() < deadline && alive(mainPid)) {
-      await sleep(50);
-    }
-    if (alive(mainPid)) {
-      signalGroup(record.pgid, "SIGKILL");
-      await sleep(Math.min(1_000, graceMs));
+    // 组长可能早于 CLI 退出，趁归属可证时核对各后代的启动身份。
+    const observed = ownedProcesses(firstTable.rows, mainPid, record.pgid)
+      .map(({ pid }) => ({ pid, identity: identityOf(pid) }));
+    if (verifyOwnership(record, identityOf, alive).kind === "confirmed") {
+      for (const child of observed) {
+        if (child.identity !== null) descendants.set(child.pid, child);
+      }
+      attempted = true;
+      signalGroup(record.pgid, "SIGTERM");
+      const deadline = now() + graceMs;
+      while (now() < deadline && alive(mainPid)) {
+        await sleep(50);
+      }
+      if (verifyOwnership(record, identityOf, alive).kind === "confirmed") {
+        signalGroup(record.pgid, "SIGKILL");
+        await sleep(Math.min(1_000, graceMs));
+      }
     }
     details.push(alive(mainPid) ? "主 worker 回收后仍存活" : "主 worker（身份确认）已停止");
   } else if (verdict.kind === "process_dead") {
@@ -163,7 +172,7 @@ export async function reclaimWorkerRecord(
   // ---- 已记录后代：逐个身份核对 ----
   const unresolved: number[] = [];
   const survivors: number[] = [];
-  for (const entry of record.descendants) {
+  for (const entry of descendants.values()) {
     if (!alive(entry.pid)) continue; // 已结束
     const current = identityOf(entry.pid);
     if (entry.identity !== null && current === entry.identity) {

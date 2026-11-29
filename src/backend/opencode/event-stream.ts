@@ -87,7 +87,7 @@ export class TurnEventStream {
   private parseErrors = 0;
   private statusHint: SessionStatusKind = "absent";
   private permissionHint = false;
-  private questionPending = false;
+  private questionHint = false;
   private sessionError: string | null = null;
 
   constructor(options: TurnEventStreamOptions) {
@@ -123,8 +123,10 @@ export class TurnEventStream {
     return value;
   }
 
-  get hasQuestion(): boolean {
-    return this.questionPending;
+  consumeQuestionHint(): boolean {
+    const value = this.questionHint;
+    this.questionHint = false;
+    return value;
   }
 
   get errorName(): string | null {
@@ -310,7 +312,7 @@ export class TurnEventStream {
         return;
       }
       case "question.asked": {
-        if (!foreign) this.questionPending = true;
+        if (sessionId === this.options.sessionId) this.questionHint = true;
         return;
       }
       default:

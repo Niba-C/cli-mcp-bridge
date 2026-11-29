@@ -39,8 +39,8 @@ test("配置文件 permission 是 PermissionConfig（对象），session 规则�
   const permission = config["permission"];
   assert.equal(Array.isArray(permission), false, "Config.permission 不能写 PermissionRuleset 数组");
   assert.equal(typeof permission, "object");
-  assert.deepEqual(permissionConfig("review"), { "*": "deny", read: "allow", edit: "deny", bash: "deny", shell: "deny" });
-  assert.deepEqual(permissionConfig("edit"), { "*": "deny", read: "allow", edit: "ask", bash: "ask", shell: "ask" });
+  assert.deepEqual(permissionConfig("review"), { "*": "deny", read: "allow", question: "allow", edit: "deny", bash: "deny", shell: "deny" });
+  assert.deepEqual(permissionConfig("edit"), { "*": "deny", read: "allow", question: "allow", edit: "ask", bash: "ask", shell: "ask" });
   // 对照：POST /session 用数组。
   assert.equal(Array.isArray(permissionRules("review")), true);
   assert.equal((permissionRules("review")[0] as { permission: string }).permission, "*");
@@ -142,8 +142,10 @@ function rawPermission(overrides: Record<string, unknown> = {}) {
     sessionId: "ses_fake",
     permission: "bash",
     patterns: ["sh ./x.sh"],
+    patternsWellFormed: true,
     command: "sh ./x.sh",
     diff: null,
+    filePath: null,
     toolMessageId: "msg_asst",
     toolCallId: "call_1",
     ...overrides,

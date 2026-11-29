@@ -6,7 +6,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { newId } from "../contracts/ids.ts";
-import type { ApprovalId, ArtifactId, RunId, SessionId, WorkspaceId } from "../contracts/ids.ts";
+import type { ApprovalId, ArtifactId, OperationId, RunId, SessionId, WorkspaceId } from "../contracts/ids.ts";
 
 export interface IdFactory {
   workspace(): WorkspaceId;
@@ -14,6 +14,7 @@ export interface IdFactory {
   run(): RunId;
   approval(): ApprovalId;
   artifact(): ArtifactId;
+  operation(): OperationId;
   attempt(): string;
   manifest(): string;
 }
@@ -24,6 +25,7 @@ export const defaultIdFactory: IdFactory = {
   run: () => newId("run"),
   approval: () => newId("approval"),
   artifact: () => newId("artifact"),
+  operation: () => newId("operation"),
   attempt: () => `att_${randomUUID()}`,
   manifest: () => `res_${randomUUID()}`,
 };

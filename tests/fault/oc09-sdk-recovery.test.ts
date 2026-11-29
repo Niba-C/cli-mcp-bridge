@@ -15,6 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cleanupHarness, startDaemon, type DaemonHarness } from "../helpers/oc04-harness.ts";
+import { dispatchPrompt } from "../helpers/dispatch-prompt.ts";
 
 const CB_FAKE = fileURLToPath(new URL("../fixtures/codebuddy-fake-sdk.mjs", import.meta.url));
 const NODE = process.execPath;
@@ -138,7 +139,7 @@ test("B13：CodeBuddy 派发后 daemon 强退→unknown、回收 worker、禁重
   assert.notEqual(followup["runId"], runId);
 
   const captured = fakeLog(harness);
-  assert.equal(captured?.["prompt"], "SCENARIO:text 恢复后", "重启后不得重放旧 hang prompt");
+  assert.equal(captured?.["prompt"], dispatchPrompt("SCENARIO:text 恢复后"), "重启后不得重放旧 hang prompt");
 
   const dispatch = new DatabaseSync(join(harness.dataRoot, "data", "opencode-bridge.sqlite"), { readOnly: true });
   try {
@@ -146,6 +147,91 @@ test("B13：CodeBuddy 派发后 daemon 强退→unknown、回收 worker、禁重
     assert.equal(Number(row["n"]), 1, "原 run 的派发证据不新增");
   } finally {
     dispatch.close();
+  }
+});
+
+test("并行 CodeBuddy worker 强退后分别回收，恢复不重放已派发或排队的 run", async () => {
+  const harness = await startDaemon({
+    scenario: "text-happy", activeRuns: 2,
+    sdkBackends: { codebuddy: { executable: NODE, model: "glm-5.3", fakeModule: CB_FAKE } },
+  });
+  harnesses.push(harness);
+  const start = (workspaceSlug: string, clientRequestId: string) => harness.client<{ runId: string; queued: boolean }>("run.start", {
+    workspaceSlug, clientRequestId, backend: "codebuddy", prompt: "SCENARIO:hang",
+  });
+  const main = await start("main", "parallel-recover-main");
+  const alt = await start("alt", "parallel-recover-alt");
+  const queued = await start("main", "parallel-recover-queued");
+  assert.equal(main.queued, false);
+  assert.equal(alt.queued, false);
+  assert.equal(queued.queued, true);
+  const stateRoot = join(harness.dataRoot, "backends", "codebuddy");
+  const descendants = await harness.waitFor("两个 fake CLI 均已实际启动", async () => {
+    const logs = readdirSync(stateRoot).map((entry) => join(stateRoot, entry, "fake-sdk.json")).filter(existsSync);
+    if (logs.length !== 2) return null;
+    return logs.map((path) => Number(JSON.parse(readFileSync(path, "utf8"))["cliChildPid"]));
+  });
+  assert.ok(descendants.every((pid) => pid > 0 && isAlive(pid)));
+  const dbPath = join(harness.dataRoot, "data", "opencode-bridge.sqlite");
+  const initial = new DatabaseSync(dbPath, { readOnly: true });
+  let workers: number[];
+  try {
+    workers = initial.prepare("SELECT pid FROM worker_processes WHERE status = 'active' AND backend_id = 'codebuddy'")
+      .all().map((row) => Number(row["pid"]));
+  } finally {
+    initial.close();
+  }
+  assert.equal(workers.length, 2);
+
+  harness.daemon.kill("SIGKILL");
+  await harness.waitExit();
+  await harness.respawn();
+  await harness.waitFor("并行 worker 及其后代均已退出", async () => [...workers, ...descendants].some(isAlive) ? null : true);
+
+  const recovered = await Promise.all([main, alt, queued].map(({ runId }) => harness.client<{ state: string }>("run.get", { runId })));
+  assert.deepEqual(recovered.map(({ state }) => state), ["unknown", "unknown", "cancelled"]);
+  const recoveredDb = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const count = recoveredDb.prepare("SELECT COUNT(*) AS n FROM dispatch_intents WHERE run_id = ?");
+    assert.deepEqual([main, alt, queued].map(({ runId }) => Number(count.get(runId)?.["n"])), [1, 1, 0]);
+  } finally {
+    recoveredDb.close();
+  }
+});
+
+test("空闲 OpenCode worker 回收不会等待另一副本中的 CodeBuddy 活动任务", async () => {
+  const harness = await startDaemon({
+    scenario: "text-happy", activeRuns: 2, runTimeoutMs: 30_000,
+    sdkBackends: { codebuddy: { executable: NODE, model: "glm-5.3", fakeModule: CB_FAKE } },
+  });
+  harnesses.push(harness);
+  const initial = await harness.client<{ state: string }>("run.start", {
+    workspaceSlug: "main", prompt: "准备工作区", clientRequestId: "before-observer-cleanup", waitMs: 10_000,
+  });
+  assert.equal(initial.state, "completed");
+  const peer = await harness.client<{ runId: string }>("run.start", {
+    workspaceSlug: "alt", backend: "codebuddy", prompt: "SCENARIO:hang", clientRequestId: "observer-cleanup-peer",
+  });
+  const peerSnapshot = () => harness.client<{ state: string }>("run.get", { runId: peer.runId });
+  await harness.waitFor("另一副本已开始执行", async () => (await peerSnapshot()).state === "running" ? true : null);
+
+  const db = new DatabaseSync(join(harness.dataRoot, "data", "opencode-bridge.sqlite"), { readOnly: true });
+  try {
+    const worker = db.prepare("SELECT pid, server_epoch FROM worker_processes WHERE status = 'active' AND backend_id = 'opencode'").get();
+    assert.ok(worker);
+    process.kill(Number(worker["pid"]), "SIGKILL");
+    const status = db.prepare("SELECT status FROM worker_processes WHERE server_epoch = ?");
+    await harness.waitFor("空闲工作区的后台回收记录", async () =>
+      status.get(Number(worker["server_epoch"]))?.["status"] === "stopped" ? true : null, 8_000);
+    assert.equal((await peerSnapshot()).state, "running");
+    const replacement = await harness.client<{ state: string }>("run.start", {
+      workspaceSlug: "main", prompt: "回收后接单", clientRequestId: "after-observer-cleanup", waitMs: 10_000,
+    });
+    assert.equal(replacement.state, "completed");
+    assert.equal((await peerSnapshot()).state, "running");
+    await harness.client("run.stop", { runId: peer.runId, intent: "cancel" });
+  } finally {
+    db.close();
   }
 });
 

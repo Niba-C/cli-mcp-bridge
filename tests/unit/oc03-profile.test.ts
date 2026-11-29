@@ -123,7 +123,7 @@ test("review 拒绝写入与 shell；edit 只把写入改为 ask（仍需本地�
   const review = permissionRules("review");
   assert.deepEqual(
     review.map((rule) => `${rule.permission}:${rule.action}`),
-    ["*:deny", "read:allow", "edit:deny", "bash:deny", "shell:deny"],
+    ["*:deny", "read:allow", "question:allow", "edit:deny", "bash:deny", "shell:deny"],
   );
   const edit = permissionRules("edit");
   assert.equal(edit.find((rule) => rule.permission === "edit")?.action, "ask");

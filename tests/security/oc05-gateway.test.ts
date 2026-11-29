@@ -3,7 +3,7 @@
  * strict 输入拒绝与工件路径/哈希/编码边界。
  *
  * 外来主体/已撤销工作区的实体通过真实 BridgeStore API 种入（与 daemon 同库，
- * 先验证访问控制，再走 MCP 全链路
+ * 先验证访问控制），然后走 MCP 全链路
  * 验证拒绝——不是 handler stub。所有 client 子进程在注册后立即挂 t.after
  * 清理，断言失败也会回收。
  */
@@ -210,7 +210,7 @@ test("OC-05 访问控制与输入边界（真实 gateway + 种入实体）", asy
   });
 
   let runId = "";
-  await t.test("profile/timeout/contextArtifactIds 非默认值显式拒绝", async () => {
+  await t.test("profile、timeout 及未登记工件按当前工作区校验", async () => {
     const startArgs = {
       workspaceId: mainWorkspace,
       prompt: "边界检查",
@@ -219,8 +219,8 @@ test("OC-05 访问控制与输入边界（真实 gateway + 种入实体）", asy
     };
     await expectError(client, "agent_start", { ...startArgs, profile: "edit" }, "PROFILE_NOT_ALLOWED");
     await expectError(client, "agent_start", { ...startArgs, timeoutMs: 1234 }, "INVALID_ARGUMENT");
-    await expectError(client, "agent_start", { ...startArgs, contextArtifactIds: [`art_${randomUUID()}`] }, "INVALID_ARGUMENT");
-    // 空数组允许（schema 兼容，行为等于不支持）
+    await expectError(client, "agent_start", { ...startArgs, contextArtifactIds: [`art_${randomUUID()}`] }, "NOT_FOUND");
+    // 空数组等于省略额外上下文。
     const okStart = await callTool(client, "agent_start", { ...startArgs, contextArtifactIds: [] });
     assert.notEqual(okStart.isError, true);
     runId = String((okStart.structuredContent as Record<string, unknown>)["runId"]);

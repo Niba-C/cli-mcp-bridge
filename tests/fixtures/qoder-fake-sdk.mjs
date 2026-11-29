@@ -10,6 +10,7 @@
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const { QoderCliInitializationError } = await import(
@@ -27,6 +28,9 @@ const captured = {
   daemonRoute: false,
   resume: null,
   permissionMode: null,
+  disallowedTools: null,
+  hookEvents: [],
+  hookInputs: [],
   interruptCount: 0,
   interruptAcks: [],
   canUseToolCalls: [],
@@ -48,9 +52,38 @@ function accessToken(token) {
   return { type: "accessToken", __fake: true, present: typeof token === "string" && token.length > 0 && token !== "oc09-unconfigured-placeholder" };
 }
 
+function streamQuery(prompt, options) {
+  const session_id = "qd-fake-live-session";
+  return {
+    async interrupt() { return []; },
+    async *[Symbol.asyncIterator]() {
+      yield { type: "system", subtype: "init", session_id, tools: ["Read", "Write"] };
+      let previous = null;
+      for await (const input of prompt) {
+        if (options.abortController.signal.aborted) return;
+        const toolInput = { file_path: join(options.cwd, "stream.txt"), content: input.message.content[0].text };
+        if (previous !== null) {
+          const stale = await options.canUseTool("Write", previous.input, { toolUseID: previous.id });
+          if (stale.behavior !== "deny") throw new Error("上轮调用编号不能复用");
+        }
+        const id = `tool-${input.uuid}`;
+        const [pre] = options.hooks.PreToolUse[0].hooks;
+        const preflight = await pre({ session_id, tool_name: "Write", tool_input: toolInput, tool_use_id: id }, id);
+        if (preflight.hookSpecificOutput?.permissionDecision !== "ask") throw new Error("Write 必须逐次询问");
+        const decision = await options.canUseTool("Write", toolInput, { toolUseID: id });
+        if (decision.behavior === "allow") fs.writeFileSync(decision.updatedInput.file_path, decision.updatedInput.content);
+        previous = { input: toolInput, id };
+        yield { type: "assistant", session_id, message: { model: options.model } };
+        yield { type: "result", subtype: "success", is_error: false, session_id, result: "QODER FAKE 写入轮次" };
+      }
+    },
+  };
+}
+
 function query(params) {
   const options = params.options ?? {};
-  captured.prompt = typeof params.prompt === "string" ? params.prompt : null;
+  if (typeof params.prompt !== "string") return streamQuery(params.prompt, options);
+  captured.prompt = params.prompt;
   captured.model = options.model ?? null;
   captured.pathToQoderCLIExecutable = options.pathToQoderCLIExecutable ?? null;
   captured.configDir = options.extraArgs?.["config-dir"] ?? null;
@@ -59,6 +92,9 @@ function query(params) {
   captured.daemonRoute = options.daemon !== undefined;
   captured.resume = options.resume ?? null;
   captured.permissionMode = options.permissionMode ?? null;
+  captured.disallowedTools = Array.isArray(options.disallowedTools) ? options.disallowedTools : null;
+  captured.hookEvents = options.hooks !== null && typeof options.hooks === "object" ? Object.keys(options.hooks) : [];
+  captured.hookInputs = [];
 
   if (typeof captured.configDir === "string") {
     logPath = `${captured.configDir.replace(/\/config$/, "")}/fake-qoder-sdk.json`;
@@ -177,6 +213,97 @@ function query(params) {
             subtype: "error_during_execution",
             is_error: true,
             errors: ["fake 执行错误"],
+          });
+        }
+        // toolUseIdOverride 模拟真实 SDK 的第二参数：PermissionRequest 的 input 里
+        // 没有 tool_use_id，编号只有这一条来源。
+        const fireHook = async (name, input, toolUseIdOverride) => {
+          const matchers = options.hooks?.[name];
+          const toolUseId = toolUseIdOverride ?? input.tool_use_id;
+          captured.hookInputs.push({ name, tool: input.tool_name ?? null, toolUseId: toolUseId ?? null });
+          if (!Array.isArray(matchers)) {
+            persist();
+            return;
+          }
+          for (const matcher of matchers) {
+            for (const hook of matcher.hooks ?? []) {
+              await hook(input, toolUseId, { signal: abortSignal ?? new AbortController().signal });
+            }
+          }
+          persist();
+        };
+        if (prompt.includes("SCENARIO:policy-auto")) {
+          // 平台 auto：不调 canUseTool，只触发 hooks，工具执行成功（01B 实测形态）。
+          await fireHook("PreToolUse", {
+            hook_event_name: "PreToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "src/a.ts" },
+            tool_use_id: "tu_qd_auto_1",
+            permission_mode: "auto",
+          });
+          await fireHook("PostToolUse", {
+            hook_event_name: "PostToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "src/a.ts" },
+            tool_response: "ok",
+            tool_use_id: "tu_qd_auto_1",
+            permission_mode: "auto",
+          });
+        }
+        if (prompt.includes("SCENARIO:policy-fallback")) {
+          // 降级：配置了 auto，但平台仍在调接入方回调。
+          await fireHook("PreToolUse", {
+            hook_event_name: "PreToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "src/a.ts" },
+            tool_use_id: "tu_qd_fb_1",
+            permission_mode: "auto",
+          });
+          const decision = await options.canUseTool?.("Read", { file_path: "src/a.ts" }, { toolUseID: "tu_qd_fb_1" });
+          captured.canUseToolCalls.push({ tool: "Read", decision });
+          await fireHook("PostToolUse", {
+            hook_event_name: "PostToolUse",
+            tool_name: "Read",
+            tool_input: { file_path: "src/a.ts" },
+            tool_response: "ok",
+            tool_use_id: "tu_qd_fb_1",
+            permission_mode: "auto",
+          });
+        }
+        if (prompt.includes("SCENARIO:policy-denied")) {
+          await fireHook("PermissionDenied", {
+            hook_event_name: "PermissionDenied",
+            tool_name: "Write",
+            tool_input: { file_path: "/tmp/x" },
+            tool_use_id: "tu_qd_deny_1",
+            denial_reason: "Auto mode: action blocked by classifier — Modifies files outside the workspace",
+            permission_mode: "auto",
+          });
+        }
+        if (prompt.includes("SCENARIO:policy-permission")) {
+          // 真实 PermissionRequest 的 input **没有** tool_use_id，编号只在第二参数。
+          await fireHook(
+            "PermissionRequest",
+            {
+              hook_event_name: "PermissionRequest",
+              tool_name: "Read",
+              tool_input: { file_path: "src/a.ts" },
+              permission_suggestions: [],
+              permission_mode: "default",
+            },
+            "tu_qd_perm_1",
+          );
+        }
+        if (prompt.includes("SCENARIO:policy-failure")) {
+          // PostToolUseFailure 带错误原文与中断标记：丢了就无法区分「被拒」与「执行出错」。
+          await fireHook("PostToolUseFailure", {
+            hook_event_name: "PostToolUseFailure",
+            tool_name: "Read",
+            tool_input: { file_path: "missing.txt" },
+            tool_use_id: "tu_qd_fail_1",
+            error: "ENOENT: no such file or directory, open 'missing.txt'",
+            is_interrupt: true,
+            permission_mode: "auto",
           });
         }
         if (prompt.includes("SCENARIO:hard-tool")) {

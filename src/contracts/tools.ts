@@ -13,7 +13,9 @@
  * 黑名单里的 "model" 对其它工具与所有嵌套位置仍然生效。
  */
 import { z } from "zod";
+import { COMMAND_PREVIEW_ID, temporaryCommandSchema } from "./controlled-command.ts";
 import { ID_PREFIX, isId, type IdKind } from "./ids.ts";
+import { QUESTION_KINDS } from "./input.ts";
 
 export const TOOL_NAMES = [
   "agent_capabilities",
@@ -25,6 +27,8 @@ export const TOOL_NAMES = [
   "agent_result",
   "agent_interrupt",
   "agent_cancel",
+  "agent_steer",
+  "agent_answer",
   "agent_sessions",
   "agent_close",
   "artifact_read",
@@ -183,6 +187,21 @@ export const workspaceListInput = toolObject({
  */
 const modelRefSchema = z.string().min(3).max(257);
 
+export const automaticOperationsInput = z.strictObject({
+  patch: z.literal(true).optional().describe("同意本次请求按工作区自动审批规则应用补丁"),
+  commandId: z.string().regex(COMMAND_PREVIEW_ID, "命令 ID 只允许 1–32 个小写字母、数字和连字符")
+    .optional().describe("同意本次请求按工作区自动审批规则执行这个登记命令"),
+  temporaryCommand: temporaryCommandSchema.optional().describe("同意本次执行指定的工具与完整参数；工具必须在工作区登记"),
+}).refine((value) => value.patch !== undefined || value.commandId !== undefined || value.temporaryCommand !== undefined, {
+  message: "automaticOperations 至少提供 patch、commandId 或 temporaryCommand",
+}).refine((value) => value.commandId === undefined || value.temporaryCommand === undefined, {
+  message: "同一轮最多选择一个自动命令",
+}).meta({ minProperties: 1, description: "本次请求同意自动执行的操作，至少提供一项；须符合工作区策略" });
+
+export type AutomaticOperations = z.infer<typeof automaticOperationsInput>;
+
+export const contextArtifactIdsInput = z.array(artifactIdSchema).max(32);
+
 export const agentStartInput = toolObject(
   {
     workspaceId: workspaceIdSchema,
@@ -197,7 +216,8 @@ export const agentStartInput = toolObject(
      */
     backend: z.enum(["opencode", "codebuddy", "qoder"]).optional(),
     model: modelRefSchema.optional(),
-    contextArtifactIds: z.array(artifactIdSchema).max(32).optional(),
+    automaticOperations: automaticOperationsInput.optional(),
+    contextArtifactIds: contextArtifactIdsInput.optional().describe("显式附给 OpenCode 或 CodeBuddy 的已登记文本工件"),
     timeoutMs: z.number().int().min(1000).max(3_600_000).optional(),
   },
   { exemptTopLevel: ["model"] },
@@ -244,6 +264,25 @@ export const agentCancelInput = toolObject({
   clientRequestId: clientRequestIdSchema,
   expectedRevision: z.number().int().min(0),
   serviceEpoch: serviceEpochSchema,
+});
+
+export const agentSteerInput = toolObject({
+  runId: runIdSchema,
+  clientRequestId: clientRequestIdSchema,
+  serviceEpoch: serviceEpochSchema,
+  message: z.string().min(1).max(8000).refine((value) => value.trim().length > 0),
+});
+
+export const agentAnswerInput = toolObject({
+  runId: runIdSchema,
+  clientRequestId: clientRequestIdSchema,
+  serviceEpoch: serviceEpochSchema,
+  inputRequestId: idString("input"),
+  answer: z.strictObject({
+    kind: z.enum(QUESTION_KINDS),
+    selections: z.array(z.string().min(1).max(256)).max(12),
+    text: z.string().min(1).max(8000).nullable(),
+  }),
 });
 
 export const agentSessionsInput = toolObject({
@@ -368,6 +407,22 @@ export const TOOL_MANIFEST: readonly ToolDefinition[] = [
     annotations: mutating(true, false),
     schema: agentCancelInput,
     summary: "幂等取消 run，并撤销尚未执行的 successor",
+  },
+  {
+    name: "agent_steer",
+    stage: "v0.1",
+    implementedIn: "OC-11",
+    annotations: mutating(true, true),
+    schema: agentSteerInput,
+    summary: "给正在运行的 OpenCode 或 CodeBuddy 轮次追加指令，返回本轮接收回执",
+  },
+  {
+    name: "agent_answer",
+    stage: "v0.1",
+    implementedIn: "OC-11",
+    annotations: mutating(true, true),
+    schema: agentAnswerInput,
+    summary: "转交用户对 agent_get.pendingInput 的事实回答，继续同一 OpenCode 或 CodeBuddy 轮次；不能批准工具",
   },
   {
     name: "agent_sessions",

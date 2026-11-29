@@ -10,19 +10,29 @@
 import type { IsoTimestamp, Principal } from "../contracts/common.ts";
 import { assertIsoTimestamp, assertOwned, assertWorkspaceAllowed } from "../contracts/common.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
-import type { ApprovalId, ArtifactId, PrincipalId, RunId, SessionId, WorkspaceId } from "../contracts/ids.ts";
-import { payloadHash } from "../contracts/json.ts";
+import type { ApprovalId, ArtifactId, OperationId, PrincipalId, RunId, SessionId, WorkspaceId } from "../contracts/ids.ts";
+import { payloadHash, sha256Hex } from "../contracts/json.ts";
+import type { AutomaticOperations } from "../contracts/tools.ts";
 import { CONTRACT_VERSION } from "../contracts/version.ts";
 import {
+  isOperationAuthorizableRunState,
+  isSettledOperationState,
   isTerminalRunState,
   nextActionFor,
   LEGACY_MODEL_REF,
+  assertOperationProposal,
+  operationPayloadHash,
   type Approval,
   type ApprovalDecision,
   type ApprovalRequestKind,
   type ArtifactMeta,
   type ArtifactProvenance,
+  type DecisionActor,
+  type LocalApprovalActor,
   type EventType,
+  type OperationKind,
+  type OperationRecord,
+  type OperationTarget,
   type Run,
   type RunEvent,
   type RunSnapshot,
@@ -37,6 +47,7 @@ import { ApprovalRepository, type InsertApprovalInput } from "./repositories/app
 import { ArtifactRepository, toArtifactMeta } from "./repositories/artifact.ts";
 import { DispatchRepository } from "./repositories/dispatch.ts";
 import { EventRepository } from "./repositories/event.ts";
+import { OperationRepository, type InsertOperationInput } from "./repositories/operation.ts";
 import { ReceiptRepository, type ReceiptKey } from "./repositories/receipt.ts";
 import { ResultRepository, type InsertClaimInput, type ResultChannel } from "./repositories/result.ts";
 import { RunRepository } from "./repositories/run.ts";
@@ -79,6 +90,8 @@ export interface AdmitRunInput {
   readonly serviceEpoch: number;
   readonly prompt: string;
   readonly profile?: WorkspaceProfile;
+  readonly automaticOperations?: AutomaticOperations;
+  readonly contextArtifactIds?: readonly ArtifactId[];
   readonly deadlineAt: IsoTimestamp;
   /**
    * OC-08：受理时已解析的完整模型标识（`providerID/modelID`；新后端为原生 ID）。
@@ -127,6 +140,27 @@ export interface CreateApprovalInput {
   readonly policyVersion: string;
   readonly expiresAt: IsoTimestamp;
   readonly repeatCount?: number;
+  readonly at?: IsoTimestamp;
+}
+
+/**
+ * 操作提议输入（OC-10-02）。
+ *
+ * 刻意**不**接受 contentHash／payloadHash／decisionSource：
+ * 摘要由服务端从内容复算，决策来源由授权入口固定。
+ * 调用方能控制的只有「提议什么」，不能控制「谁批准」。
+ */
+export interface ProposeOperationInput {
+  readonly runId: RunId;
+  readonly attemptId: string;
+  readonly serverEpoch: number;
+  readonly kind: OperationKind;
+  readonly targets: readonly OperationTarget[];
+  readonly contentText: string;
+  readonly baselineFiles: Readonly<Record<string, string>>;
+  readonly policyVersion: string;
+  readonly expiresAt: IsoTimestamp;
+  readonly approvalId?: ApprovalId;
   readonly at?: IsoTimestamp;
 }
 
@@ -185,6 +219,7 @@ export class BridgeStore {
   readonly receipts: ReceiptRepository;
   readonly dispatches: DispatchRepository;
   readonly approvals: ApprovalRepository;
+  readonly operations: OperationRepository;
   readonly artifacts: ArtifactRepository;
   readonly results: ResultRepository;
   readonly workers: WorkerProcessRepository;
@@ -202,6 +237,7 @@ export class BridgeStore {
     this.receipts = new ReceiptRepository(connection);
     this.dispatches = new DispatchRepository(connection);
     this.approvals = new ApprovalRepository(connection);
+    this.operations = new OperationRepository(connection);
     this.artifacts = new ArtifactRepository(connection, this.ids);
     this.results = new ResultRepository(connection);
     this.workers = new WorkerProcessRepository(connection);
@@ -445,8 +481,9 @@ export class BridgeStore {
     };
     // OC-09 起哈希包含解析后的 backend；OC-08 形状（含 model 无 backend）与
     // 迁移前形状（无 model）只用于旧回执重放匹配，且仅当本次请求解析为
-    // opencode 时启用——旧回执全部归属 opencode，显式 codebuddy/qoder 请求
-    // 不能在删掉 backend 字段后误命中旧 OpenCode 回执。
+    // opencode 且无自动执行意图时启用，防止新增权限的请求误命中旧回执。
+    const contextArtifactIds = input.contextArtifactIds?.length ? input.contextArtifactIds : undefined;
+    const mayReplayLegacy = input.backend === "opencode" && input.automaticOperations === undefined && contextArtifactIds === undefined;
     const requestHash = payloadHash({
       toolName,
       sessionId: input.sessionId,
@@ -455,9 +492,11 @@ export class BridgeStore {
       deadlineAt: input.deadlineAt,
       model: input.model,
       backend: input.backend,
+      ...(input.automaticOperations === undefined ? {} : { automaticOperations: input.automaticOperations }),
+      ...(contextArtifactIds === undefined ? {} : { contextArtifactIds }),
     });
     const oc08RequestHash =
-      input.backend === "opencode"
+      mayReplayLegacy
         ? payloadHash({
             toolName,
             sessionId: input.sessionId,
@@ -468,7 +507,7 @@ export class BridgeStore {
           })
         : null;
     const legacyRequestHash =
-      input.backend === "opencode"
+      mayReplayLegacy
         ? payloadHash({
             toolName,
             sessionId: input.sessionId,
@@ -1134,6 +1173,7 @@ export class BridgeStore {
     approvalId: ApprovalId,
     decision: ApprovalDecision,
     atInput?: IsoTimestamp,
+    actor: LocalApprovalActor = "operator",
   ): Approval {
     const at = this.at(atInput);
     const approval = this.approvals.require(approvalId);
@@ -1145,7 +1185,7 @@ export class BridgeStore {
       this.transaction(() => this.approvals.expire(approvalId, at, "expired", "product_expiry"));
       throw new ZBridgeError("APPROVAL_EXPIRED", "审批已超过期限，许可不可复用");
     }
-    return this.transaction(() => this.approvals.decide(approvalId, decision, "operator", at));
+    return this.transaction(() => this.approvals.decide(approvalId, decision, actor, at));
   }
 
   expireApproval(
@@ -1160,6 +1200,264 @@ export class BridgeStore {
 
   listPendingApprovals(runId: RunId | null = null): readonly Approval[] {
     return this.approvals.listPending(runId);
+  }
+
+  /** 新 daemon 开始监听前作废旧工具审批，旧进程的等待者无法续接。 */
+  cancelPendingApprovalsOnRestart(): void {
+    const at = this.now();
+    this.transaction(() => {
+      for (const approval of this.approvals.listPending()) {
+        this.approvals.expire(approval.approvalId, at, "cancelled", "channel_lost");
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------- 操作（OC-10-02）
+
+  /**
+   * 登记一条不可变操作提议。**只写库，不改文件、不执行命令、不释放活动槽。**
+   *
+   * 与审批的分工：审批授权的是「后端这次工具调用」，operation 冻结的是「要落地的那份内容」。
+   * 两者可以关联（approvalId），但 operation 的 payloadHash 独立计算，
+   * 因此批准一次工具调用不等于批准任意补丁内容。
+   */
+  proposeOperation(input: ProposeOperationInput, principal?: Principal): OperationRecord {
+    const at = this.at(input.at);
+    return this.transaction(() => {
+      const run = this.runs.require(input.runId);
+      if (principal !== undefined) assertOwned(principal, this.ownerOfRun(run), "run");
+      if (isTerminalRunState(run.state)) {
+        throw new ZBridgeError("INVALID_ARGUMENT", "终态 run 不能再提议操作", {
+          details: { runId: run.runId, state: run.state },
+        });
+      }
+      const session = this.sessions.require(run.sessionId);
+      const intent = this.dispatches.require(input.attemptId);
+      if (intent.runId !== run.runId || intent.sessionId !== session.sessionId) {
+        throw new ZBridgeError("INVALID_ARGUMENT", "操作的 attempt 不属于该 run/session");
+      }
+      if (intent.serverEpoch !== input.serverEpoch || session.serverEpoch !== input.serverEpoch) {
+        throw new ZBridgeError("EPOCH_MISMATCH", "操作的 serverEpoch 与 session/dispatch 不一致", {
+          details: { operationEpoch: input.serverEpoch, sessionEpoch: session.serverEpoch },
+        });
+      }
+      this.services.requireActiveServer(input.serverEpoch);
+      const workspace = this.workspaces.require(session.workspaceId);
+      if (workspace.generation !== session.workspaceGeneration) {
+        throw new ZBridgeError("POLICY_REVOKED", "workspace generation 已变化，旧会话不能提议操作", {
+          details: { sessionGeneration: session.workspaceGeneration, workspaceGeneration: workspace.generation },
+        });
+      }
+      assertIsoTimestamp(input.expiresAt, "expiresAt");
+      if (Date.parse(input.expiresAt) <= Date.parse(at)) {
+        throw new ZBridgeError("INVALID_ARGUMENT", "操作有效期必须晚于登记时间");
+      }
+      // 形状校验先于任何写入：不合格的提议不允许出现为 proposed。
+      assertOperationProposal({
+        kind: input.kind,
+        targets: input.targets,
+        contentText: input.contentText,
+        baselineFiles: input.baselineFiles,
+      });
+      // 摘要一律服务端复算：调用方给的任何 hash 都不被采信。
+      //
+      // 顺序很关键（OC-10-02 修正轮问题 3）：**先规范化，再哈希，再落库同一份值**。
+      // 旧实现用原始 policyVersion 参与哈希、却把 trim 后的值写进库，
+      // 于是「记录的字段」重算不出记录的 payloadHash，换个写法重试还会多出一条操作。
+      const policyVersion = requireText(input.policyVersion, "policyVersion", 64);
+      // targets 按 path 升序落库：顺序不携带执行语义（补丁按内容应用），
+      // 换来「同一组目标不论顺序 = 同一条操作」与可重算的摘要。
+      const canonicalTargets = [...input.targets]
+        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+        .map((target) => ({ path: target.path, baseSha256: target.baseSha256 }));
+      const contentHash = `sha256:${sha256Hex(input.contentText)}`;
+      const hash = operationPayloadHash({
+        kind: input.kind,
+        backendId: run.backendId,
+        contentHash,
+        targets: canonicalTargets,
+        baselineFiles: input.baselineFiles,
+        runId: run.runId,
+        sessionId: session.sessionId,
+        workspaceId: session.workspaceId,
+        workspaceGeneration: session.workspaceGeneration,
+        serverEpoch: input.serverEpoch,
+        attemptId: input.attemptId,
+        policyVersion,
+      });
+      // 同一次派发 + 同一内容 = 同一条操作：重复提议回放原记录，不新建。
+      //
+      // 但**已结算的记录不能回放成「可用提议」**（OC-10-03 补充约束 4）：
+      // 同一 attemptId + 未变的基线会命中同一条记录，此时若它已经 applied／unknown／
+      // invalidated，调用方会拿到一条既不能批准也不该执行的操作。必须明确报错，
+      // 让调用方走新的 attempt（重跑一轮）而不是误以为提议还有效。
+      const existing = this.operations.findByPayload(input.attemptId, hash);
+      if (existing !== null) {
+        if (isSettledOperationState(existing.state)) {
+          throw new ZBridgeError("REVISION_CONFLICT", "同一次派发下该操作已结算，不能作为新提议复用", {
+            details: { operationId: existing.operationId, state: existing.state },
+          });
+        }
+        return existing;
+      }
+      const row: InsertOperationInput = {
+        operationId: this.ids.operation(),
+        ownerId: this.ownerOfRun(run),
+        runId: run.runId,
+        sessionId: session.sessionId,
+        workspaceId: session.workspaceId,
+        workspaceGeneration: session.workspaceGeneration,
+        serverEpoch: input.serverEpoch,
+        attemptId: input.attemptId,
+        backendId: run.backendId,
+        kind: input.kind,
+        targets: canonicalTargets,
+        contentText: input.contentText,
+        contentHash,
+        baselineFiles: input.baselineFiles,
+        payloadHash: hash,
+        policyVersion,
+        expiresAt: input.expiresAt,
+        approvalId: input.approvalId ?? null,
+        createdAt: at,
+      };
+      return this.operations.insert(row);
+    });
+  }
+
+  /**
+   * 授权一条操作。`actor` 只能由 daemon／后端适配层传入——MCP 侧没有对应工具，
+   * 也不存在可由模型填写的 actor 参数（任务书 §3 OC-10-02 工作项 7）。
+   *
+   * 授权窗口由三件事共同决定，缺一不可（OC-10-02 修正轮一／二）：
+   * 1. 操作仍是 `proposed`；
+   * 2. **所属 run 允许新授权**——见 `OPERATION_AUTHORIZABLE_RUN_STATES`。
+   *    注意这不等于「run 未终态」：正常完成（`completed`）的 run 必须仍可批准，
+   *    否则「生成结束 → 人工批准 → 应用」这条主流程会被掐断；
+   *    而 `stopping`（停止请求已发出）不是终态，却必须拒绝；
+   * 3. 未过期、workspace generation 未变、serverEpoch 仍活跃。
+   *
+   * 过期处理与 `recordLocalApprovalDecision` 一致：先把状态落成 expired（独立事务提交），
+   * 再抛 APPROVAL_EXPIRED。不能把无用的 pending 留在那里等着被再次批准。
+   */
+  approveOperation(
+    operationId: OperationId,
+    actor: DecisionActor,
+    options: { approvalId?: ApprovalId; at?: IsoTimestamp } = {},
+  ): OperationRecord {
+    const at = this.at(options.at);
+    const snapshot = this.operations.require(operationId);
+    if (snapshot.state !== "proposed") {
+      throw new ZBridgeError("REVISION_CONFLICT", "操作已不在 proposed 状态", {
+        details: { state: snapshot.state },
+      });
+    }
+    this.assertRunAllowsAuthorization(snapshot);
+    if (Date.parse(at) > Date.parse(snapshot.expiresAt)) {
+      this.transaction(() => this.operations.expire(operationId, at, "product_expiry"));
+      throw new ZBridgeError("APPROVAL_EXPIRED", "操作已超过期限，许可不可复用");
+    }
+    return this.transaction(() => {
+      const operation = this.operations.require(operationId);
+      if (operation.state !== "proposed") {
+        throw new ZBridgeError("REVISION_CONFLICT", "操作已不在 proposed 状态", {
+          details: { state: operation.state },
+        });
+      }
+      // 事务内重复校验：run 可能在上面的读取之后进入 stopping／cancelled。
+      this.assertRunAllowsAuthorization(operation);
+      const workspace = this.workspaces.require(operation.workspaceId);
+      if (workspace.generation !== operation.workspaceGeneration) {
+        throw new ZBridgeError("POLICY_REVOKED", "workspace generation 已变化，旧操作不可执行", {
+          details: { operationGeneration: operation.workspaceGeneration, workspaceGeneration: workspace.generation },
+        });
+      }
+      this.services.requireActiveServer(operation.serverEpoch);
+      return this.operations.approve(operationId, actor, at, options.approvalId);
+    });
+  }
+
+  /**
+   * run 必须允许新授权。判据是白名单 `OPERATION_AUTHORIZABLE_RUN_STATES`，不是「是否终态」：
+   * - `completed` 在名单内（正常收尾，补丁等人工批准）；
+   * - `stopping`／`cancelled`／`interrupted`／`timed_out`／`failed`／`unknown` 不在名单内。
+   *
+   * 用 POLICY_REVOKED 而不是 INVALID_ARGUMENT：参数本身合法，
+   * 是「许可窗口已关闭」这一状态变化让许可失效，与 generation 变化同类。
+   */
+  private assertRunAllowsAuthorization(operation: OperationRecord): void {
+    const run = this.runs.require(operation.runId);
+    if (isOperationAuthorizableRunState(run.state)) return;
+    throw new ZBridgeError("POLICY_REVOKED", "run 当前状态不允许新授权", {
+      details: { operationId: operation.operationId, runId: run.runId, runState: run.state },
+    });
+  }
+
+  denyOperation(operationId: OperationId, actor: DecisionActor, atInput?: IsoTimestamp): OperationRecord {
+    const at = this.at(atInput);
+    return this.transaction(() => this.operations.deny(operationId, actor, at));
+  }
+
+  /** 产品侧失效（过期／取消）；actor 只能是产品侧来源，不能冒记用户拒绝。 */
+  expireOperation(
+    operationId: OperationId,
+    input: { at?: IsoTimestamp; actor?: "product_expiry" | "channel_lost"; cancel?: boolean } = {},
+  ): OperationRecord {
+    const at = this.at(input.at);
+    const actor = input.actor ?? "product_expiry";
+    return this.transaction(() =>
+      input.cancel === true ? this.operations.cancel(operationId, at, actor) : this.operations.expire(operationId, at, actor),
+    );
+  }
+
+  /**
+   * 执行结果回执。**只有真正完成写入的执行器才能记 applied**；
+   * 结果不明必须记 unknown 并阻塞后续执行，不得自动重放（任务书 §3 OC-10-03 工作项 7）。
+   */
+  settleOperation(
+    operationId: OperationId,
+    outcome: "applied" | "failed" | "unknown",
+    resultText: string | null = null,
+    atInput?: IsoTimestamp,
+  ): OperationRecord {
+    const at = this.at(atInput);
+    return this.transaction(() => this.operations.settle(operationId, outcome, at, resultText));
+  }
+
+  getOperation(operationId: OperationId): OperationRecord {
+    return this.operations.require(operationId);
+  }
+
+  /** 写入前的执行标记：approved → unknown（`executing:` 说明），崩溃后仍可进入核对流程。 */
+  markOperationExecuting(operationId: OperationId, note: string, atInput?: IsoTimestamp): OperationRecord {
+    return this.transaction(() => this.operations.markExecuting(operationId, this.at(atInput), note));
+  }
+
+  /** 只更新 unknown 记录的说明，不推进状态。 */
+  annotateOperationUnknown(operationId: OperationId, note: string, atInput?: IsoTimestamp): OperationRecord {
+    return this.transaction(() => this.operations.annotateUnknown(operationId, this.at(atInput), note));
+  }
+
+  listOperations(runId: RunId): readonly OperationRecord[] {
+    return this.operations.listByRun(runId);
+  }
+
+  /** 全部操作（operator 展示用，含各状态）。 */
+  listAllOperations(): readonly OperationRecord[] {
+    return this.operations.listAll();
+  }
+
+  listProposedOperations(): readonly OperationRecord[] {
+    return this.operations.listProposed();
+  }
+
+  /** 同一工作区里尚未核对的操作：有它在，新补丁不允许应用。 */
+  listUnresolvedOperations(workspaceId: WorkspaceId): readonly OperationRecord[] {
+    return this.operations.listUnresolvedByWorkspace(workspaceId);
+  }
+
+  listAllUnresolvedOperations(): readonly OperationRecord[] {
+    return this.operations.listAllUnresolved();
   }
 
   // ---------------------------------------------------------------- 工件

@@ -8,6 +8,8 @@
  */
 import { z } from "zod";
 import { ZBridgeError, type ErrorCode } from "../contracts/errors.ts";
+import { agentAnswerInput, agentSteerInput, automaticOperationsInput, contextArtifactIdsInput } from "../contracts/tools.ts";
+import { WORKSPACE_PROFILES } from "../contracts/workspace.ts";
 
 export const MAX_FRAME_BYTES = 1024 * 1024;
 export const IPC_PROTOCOL_VERSION = 1;
@@ -15,6 +17,7 @@ export const IPC_PROTOCOL_VERSION = 1;
 export const SESSION_ID_RE = /^ses_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const RUN_ID_RE = /^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const APPROVAL_ID_RE = /^apr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const OPERATION_ID_RE = /^opr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 
 /** strictObject：多一个字段（哪怕是 principalId/env/path）都是 INVALID_ARGUMENT。 */
@@ -24,6 +27,7 @@ const runStartPayload = z
     clientRequestId: z.string().min(1).max(200).regex(/^[A-Za-z0-9._:-]+$/, "clientRequestId 只允许字母数字与 . _ : -"),
     sessionId: z.string().regex(SESSION_ID_RE).optional(),
     workspaceSlug: z.string().regex(SLUG_RE).optional(),
+    profile: z.enum(WORKSPACE_PROFILES).optional(),
     waitMs: z.number().int().min(0).max(25_000).optional(),
     /** OC-05：MCP agent_start 必须携带；新请求经 admitRun 校验，重试重放回执。 */
     serviceEpoch: z.number().int().min(0).optional(),
@@ -38,6 +42,8 @@ const runStartPayload = z
      * 已有会话继承其持久化归属。跨后端复用会话由受理路径拒绝。
      */
     backend: z.enum(["opencode", "codebuddy", "qoder"]).optional(),
+    automaticOperations: automaticOperationsInput.optional(),
+    contextArtifactIds: contextArtifactIdsInput.optional(),
   })
   .refine((value) => value.sessionId !== undefined || value.workspaceSlug !== undefined, {
     message: "sessionId 与 workspaceSlug 至少提供一个",
@@ -99,6 +105,8 @@ export const CLIENT_KINDS = [
   "run.stop",
   "run.interrupt",
   "run.cancel",
+  "run.steer",
+  "run.answer",
   "artifact.read",
 ] as const;
 
@@ -108,6 +116,14 @@ export const OPERATOR_KINDS = [
   "run.get",
   "approval.list",
   "approval.decide",
+  "operation.list",
+  "operation.get",
+  "operation.approve",
+  "operation.deny",
+  "operation.apply",
+  "operation.cancel",
+  "operation.verify",
+  "artifact.handoffTarget",
   "session.release",
   "daemon.status",
   "management.status",
@@ -132,7 +148,7 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
     "workspace.list": z.strictObject({}),
     "session.create": z.strictObject({
       workspaceSlug: z.string().regex(SLUG_RE),
-      profile: z.enum(["review"]).default("review"),
+      profile: z.enum(WORKSPACE_PROFILES).default("review"),
       sessionId: z.string().regex(SESSION_ID_RE).optional(),
       /** OC-09：低层创建会话时直接指定归属；省略按历史行为归 opencode。 */
       backend: z.enum(["opencode", "codebuddy", "qoder"]).optional(),
@@ -153,9 +169,15 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
     }),
     "run.interrupt": runStopReceiptPayload,
     "run.cancel": runStopReceiptPayload,
+    "run.steer": agentSteerInput,
+    "run.answer": agentAnswerInput,
     "session.list": sessionListPayload,
     "session.close": sessionClosePayload,
     "artifact.read": artifactReadPayload,
+    "artifact.handoffTarget": z.strictObject({
+      artifactId: z.string().regex(/^art_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
+      sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    }),
     "approval.list": z.strictObject({}),
     // 决定必须带上操作者在 approval.list 里看到的上下文：
     // payloadHash 证明参数未变，serverEpoch/attemptId 证明没换代、没换执行。
@@ -170,6 +192,28 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
       sessionId: z.string().regex(SESSION_ID_RE),
       note: z.string().min(1).max(256).optional(),
     }),
+    // OC-10-03：受控补丁的 operator 通道。批准必须带上「看到的那一份」：
+    // payloadHash 证明内容未变，expectedRevision 证明没有被别人先行推进。
+    "operation.list": z.strictObject({
+      runId: z.string().regex(RUN_ID_RE).optional(),
+      state: z.enum(["proposed", "approved", "applied", "denied", "expired", "cancelled", "failed", "unknown"]).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+    }),
+    "operation.get": z.strictObject({ operationId: z.string().regex(OPERATION_ID_RE) }),
+    "operation.approve": z.strictObject({
+      operationId: z.string().regex(OPERATION_ID_RE),
+      payloadHash: z.string().min(16).max(80),
+      expectedRevision: z.number().int().min(1),
+      /** 批准后是否立即应用；省略即只批准，等待单独的 apply 请求。 */
+      apply: z.boolean().optional(),
+    }),
+    "operation.deny": z.strictObject({
+      operationId: z.string().regex(OPERATION_ID_RE),
+      expectedRevision: z.number().int().min(1),
+    }),
+    "operation.apply": z.strictObject({ operationId: z.string().regex(OPERATION_ID_RE) }),
+    "operation.cancel": z.strictObject({ operationId: z.string().regex(OPERATION_ID_RE) }),
+    "operation.verify": z.strictObject({ operationId: z.string().regex(OPERATION_ID_RE) }),
     "daemon.status": z.strictObject({}),
     // management.status 只对 operator socket 开放，返回加载摘要与配置指纹（不含内容）。
     "management.status": z.strictObject({}),

@@ -1,6 +1,6 @@
 {
   "name": "cli-mcp-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Bridge local AI coding CLIs to MCP clients using your own accounts.",
   "type": "module",
@@ -25,7 +25,8 @@
     "test:oc09-live": "node tests/live/oc09-mcp-live.mjs",
     "test:soak": "node --expose-gc --test tests/soak/*.test.ts",
     "cli": "node src/cli/main.ts",
-    "check:release": "node scripts/check-release.mjs"
+    "check:release": "node scripts/check-release.mjs",
+    "test:oc10-live": "node tests/live/oc10-patch-live.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",

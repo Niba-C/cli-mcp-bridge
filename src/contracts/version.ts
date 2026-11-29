@@ -2,20 +2,45 @@
  * 对外契约版本。任何 DTO / 工具 schema / 错误码语义变化都必须改这里，
  * 并同步 docs/技术规格.md 与 docs/adr/0006-OpenCode路线.md。
  *
- * "2" 是 MCP 工具结果里 `contractVersion` 字段唯一允许的取值（技术规格 §9）。
+ * "9" 是 MCP 工具结果里 `contractVersion` 字段唯一允许的取值（技术规格 §9）。
+ * v9：OpenCode 接入同轮交互、工件上下文和按工作区明确授权的操作。
+ * v8：CodeBuddy 同轮交互、工件上下文和临时命令，独立工作副本并行与文本修改交付。
+ * v7（OC-10-06 预览）：`agent_start.profile` 由 daemon 裁决并绑定会话。
+ * OpenCode 的独立写入预览需要工作区显式配置和 Seatbelt；正式执行能力表仍为 patch。
+ * v6（OC-10-05）：`daemon status` / `runInfo` 的 `controlChannelIsolation` 由固定值
+ * `"unverified"` 变为枚举 `"enforced" | "unverified"`——`enforced` 只在「配置要求隔离 ∧
+ * 本机 Seatbelt 可应用 ∧ 本进程至少一个工作进程**确实在沙箱内就绪**（且未观测到
+ * 漏隔离启动）」时为真；只满足前两项仍是 `unverified`。配置新增可选段
+ * `isolation.mode`（`off`｜`auto`，默认 `off`，旧配置无需改动）。
+ * edit.native／shell 仍为 false，工具面仍 12 个。
+ * v5（OC-10-04）：`agent_events` 新增事件类型 `run.tool_policy`（平台执行审计：
+ * tool／phase／decision_source／policy_version，**不含正文**）；
+ * `backends[].execution.approvals.platformNative` 在 Qoder 显式配置
+ * `approvals.mode=platform_auto` 时为 true（表示平台自行判断，**不是**用户批准）。
+ * 配置新增可选段 `backends.{codebuddy,qoder}.approvals.mode`（默认 operator，
+ * 旧配置无需改动）；edit.native／shell 仍为 false，工具面仍 12 个。
+ * v4（OC-10-03）：`agent_get` / operator `run.get` 增加 `operations[]` 摘要
+ * （受控补丁提议：operationId／kind／state／targets／哈希／期限，**不含正文**）；
+ * `agent_capabilities` 的 `execution.edit.patch` 与 `operations.proposeEnabled`
+ * 转为 true，shell 与 native 仍为 false；工具面仍 12 个。
+ * v3（OC-10-02）：`agent_capabilities` 增加 `execution`（产品级执行能力）与
+ * `backends[].execution`（逐后端能力与审批来源）；决策来源枚举扩展为
+ * operator／platform_native／static_preauthorization／product_expiry／channel_lost；
+ * SQLite migration v6 新增 operations 表并重建 approvals 的 CHECK。
+ * 工具面**不变**（仍 12 个），edit／shell 仍默认关闭。
  * v2（OC-09）：agent_start 增加可选 backend；能力/回执/查询输出增加
  * defaultBackend、backends[] 与 backendId 归属字段；配置 schemaVersion=3、
  * SQLite migration v5 同期生效。宿主需重载 MCP 取得新 schema。
  * 注意：内部后端 DTO 与配置 schema 的迁移不自动改变外部 wire contract；
  * `CONFIG_SCHEMA_VERSION` 单独版本化，两者不联动。
  */
-export const CONTRACT_VERSION = "2" as const;
+export const CONTRACT_VERSION = "9" as const;
 export type ContractVersion = typeof CONTRACT_VERSION;
 
-/** 产品自身的标识，与契约版本无关；当前尚未发布。 */
+/** 产品版本与 MCP 契约版本独立。 */
 export const PRODUCT_NAME = "cli-mcp-bridge";
 export const PRODUCT_DISPLAY_NAME = "CLI MCP Bridge";
-export const PRODUCT_VERSION = "0.1.0";
+export const PRODUCT_VERSION = "0.2.0";
 
 /** 兼容命令名：工作区目录、可执行入口和旧脚本仍可用 `zbridge`。 */
 export const CLI_NAME = "cli-mcp-bridge";
@@ -51,12 +76,17 @@ export const ADAPTER_BY_BACKEND: Readonly<Record<BackendId, string>> = {
  */
 export const OPENCODE_PINNED_VERSION = "1.18.32";
 
+/** Tool selection in the pinned OpenCode registry. */
+export function opencodeModelUsesApplyPatch(modelId: string): boolean {
+  return modelId.includes("gpt-") && !modelId.includes("oss") && !modelId.includes("gpt-4");
+}
+
 /**
  * OC-09-00（2026-10-25）锁定的 SDK/CLI 组合：
  * - @tencent-ai/agent-sdk 0.3.291 + 本机 codebuddy 2.173.0（homebrew 原生二进制，
  *   经受控 .exe 绑定触发 SDK directExecute；SDK 包内自带 CLI 是 2.176.0，不可用）；
  * - @qoder-ai/qoder-agent-sdk 1.0.56（qoderCliVersion=1.1.78）+ 本机 qodercli 1.1.78。
- * 版本范围与验证边界见 docs/COMPATIBILITY.md。
+ * 兼容性记录见 docs/COMPATIBILITY.md。
  */
 export const CODEBUDDY_PINNED_CLI_VERSION = "2.173.0";
 export const QODER_PINNED_CLI_VERSION = "1.1.78";

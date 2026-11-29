@@ -13,6 +13,8 @@
 | `agent_result` | 分页读取结果、观测与验证记录 |
 | `agent_interrupt` | 中断当前执行，保留会话 |
 | `agent_cancel` | 取消任务 |
+| `agent_steer` | 向 OpenCode 或 CodeBuddy 的同一活动轮次追加指令 |
+| `agent_answer` | 转交用户对后端事实问题的回答 |
 | `agent_sessions` | 列出会话 |
 | `agent_close` | 关闭空闲会话，保留历史 |
 | `artifact_read` | 按 artifactId 读取结果工件 |
@@ -33,7 +35,7 @@
 
 `serviceEpoch` 必须取自本次 `agent_capabilities`。OpenCode 的 `model` 使用 `providerID/modelID`；CodeBuddy/Qoder 使用原生模型 ID。新会话省略 backend/model 使用配置默认；续接时传原 sessionId、省略 backend 继承绑定、省略 model 继承最近选择。跨后端续接会拒绝。
 
-同一 `clientRequestId` 和相同参数重试返回原任务；改变参数会冲突。同一会话忙碌时拒绝追加。断连后查询原 runId，不自动重建任务。
+同一 `clientRequestId` 和相同参数重试返回原任务；改变参数会冲突。同一会话忙碌时应使用 `agent_steer` 处理当前轮次。断连后查询原 runId，不自动重建任务。
 
 ## 等待与分页
 
@@ -45,14 +47,21 @@
 }
 ```
 
-等待超时只结束等待，不取消任务。最多同时等待 8 个 run，单次最多 25 秒。
+最多同时等待 8 个 run，单次最多 25 秒。等待超时后任务继续执行。`finalizing=true` 表示模型已结束，daemon 仍在执行已授权操作或保存工件。`all_terminal` 会等待收尾。
 
 结果和工件单页最多 16000 个 Unicode 码点；用 `page.nextOffset` 翻页。事件用 `afterSeq` 翻页，单页最多 100 条。`agent_result.section` 可选 `agentReported`、`observed`、`verification`；省略时返回组合文本。
 
-模型自述与实际观测、验证记录分开返回。`selectedModel` 是选择值，`observedModel` 来自后端消息，缺少证据时为 null。工件标注 `truncated`；`artifactStatus` 说明缺失和截断。文件变化工件是 hash 的 A/M/D 清单，不是逐行补丁。
+模型自述与实际观测、验证记录分开返回。`selectedModel` 是选择值，`observedModel` 来自后端消息，缺少证据时为 null。工件标注 `truncated`；`artifactStatus` 说明缺失和截断。`workspace-diff` 列出文件状态与哈希。`workspace-patch` 给出可导出的逐行文本变更，晚批应用的补丁可从 `patch-applied` 读取。
+
+## 同轮交互与工件
+
+- `agent_steer` 接受 `runId`、`serviceEpoch`、`clientRequestId` 和 `message`。OpenCode 在同一活动轮次的下一模型步骤读取追加内容。
+- `agent_get.state="waiting_input"` 时，向用户展示 `pendingInput.question`。收到实际回答后调用 `agent_answer`，带上该 `runId`、`serviceEpoch`、新的 `clientRequestId`、`pendingInput.inputRequestId` 和 `answer`。单选示例为 `{"kind":"single_choice","selections":["青色"],"text":null}`，多选用 `multi_choice`。多道问题依次展示。工具审批仍走本地配置或 operator。
+- OpenCode 和 CodeBuddy 可在 `agent_start.contextArtifactIds` 接收有权读取的文本工件。正文和工件按 64 KiB 限制，重试时保留原工件列表。
+- `workspace_list.opencodeCommandTools` 和 `workspace_list.codebuddyCommandTools` 列出可用的临时工具 ID。用 `agent_start.automaticOperations` 指定本轮操作并在 `prompt` 写明任务。 [配置示例](USAGE.md#工作区自动审批与临时命令)
 
 ## 停止与关闭
 
 `agent_interrupt` / `agent_cancel` 要求 runId、clientRequestId、当前 run 的 expectedRevision 和 serviceEpoch；`agent_close` 使用 sessionId 及当前 session revision。停止未确认时按结果中的状态处理，不把超时或连接中断当作已取消。
 
-当前明确拒绝 `profile="edit"`、非空 `contextArtifactIds` 和非默认任务 `timeoutMs`。调用方不能传路径、命令、环境变量或凭据；这些内容只由本机配置决定。完整 strict schema 以客户端 `tools/list` 为准。
+`profile="edit"` 由工作区和后端配置启用。`timeoutMs` 须与服务端设定一致。工具按 `tools/list` 返回的 schema 校验参数。

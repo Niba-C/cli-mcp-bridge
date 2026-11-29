@@ -57,3 +57,26 @@ test("toolSummary 有界且不展开超大参数", () => {
   assert.ok(summary.length <= 220);
   assert.ok(summary.startsWith("Read "));
 });
+
+test("CLI 自报错误在无结构化终态时收敛为确定失败，不留在 unknown 等超时", () => {
+  const mapped = mapCbOutcome({
+    subtype: null,
+    isError: true,
+    errors: ["cli: Failed to start server. Is port 59601 in use?"],
+    resultObserved: false,
+    cliError: "Failed to start server. Is port 59601 in use?",
+  });
+  assert.equal(mapped.kind, "failed");
+  assert.equal(mapped.errorCode, "cli_error");
+});
+
+test("已有结构化 result 时以 result 为准，cliError 不覆盖终态", () => {
+  const mapped = mapCbOutcome({
+    subtype: "success",
+    isError: false,
+    errors: [],
+    resultObserved: true,
+    cliError: "stderr 噪声",
+  });
+  assert.equal(mapped.kind, "completed");
+});

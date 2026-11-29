@@ -8,16 +8,19 @@ import {
   OPENCODE_API,
   abortPath,
   messagesPath,
+  parseMessage,
   parseMessageList,
   parsePermissionList,
   parseSessionStatus,
   permissionReplyPath,
   promptAsyncPath,
+  questionReplyPath,
   sessionPath,
   type ParsedMessages,
   type ParsedPermissions,
   type SessionStatusKind,
 } from "./protocol.ts";
+import { parseQuestions, type NativeQuestionRequest } from "./questions.ts";
 import { OpencodeHttpClient, type HttpFailure, type HttpResult } from "./http.ts";
 
 export interface SessionCreateInput {
@@ -166,6 +169,45 @@ export class OpenCodeApi {
     return { ok: true, value: parseMessageList(result.body) };
   }
 
+  /** Record a follow-up for the native loop to read at its next step, without starting another loop. */
+  async appendPrompt(sessionId: string, input: PromptInput, timeoutMs: number): Promise<VoidResult> {
+    const result = await this.http.requestJson(messagesPath(sessionId), {
+      method: "POST", write: true, timeoutMs,
+      body: {
+        messageID: input.messageID,
+        model: { providerID: input.providerID, modelID: input.modelID },
+        noReply: true,
+        parts: [{ type: "text", text: input.text }],
+      },
+    });
+    if (!result.ok) return result;
+    const message = parseMessage(result.body);
+    if (message?.id === input.messageID && message.sessionId === sessionId && message.role === "user" &&
+      message.providerId === input.providerID && message.modelId === input.modelID &&
+      message.parts.some((part) => part.type === "text" && part.text === input.text && !part.synthetic && !part.ignored)) {
+      return { ok: true };
+    }
+    return { ok: false, kind: "unknown", status: result.status, body: null, message: "追加消息回执无法确认" };
+  }
+
+  async questions(): Promise<{ readonly ok: true; readonly value: readonly NativeQuestionRequest[] } | HttpFailure> {
+    const result = await this.http.requestJson(OPENCODE_API.question);
+    if (!result.ok) return result;
+    const requests = parseQuestions(result.body);
+    return requests === null
+      ? { ok: false, kind: "unknown", status: result.status, body: null, message: "待答问题列表形状不符" }
+      : { ok: true, value: requests };
+  }
+
+  async replyQuestion(requestId: string, answers: readonly (readonly string[])[], timeoutMs: number): Promise<VoidResult> {
+    const result = await this.http.requestJson(questionReplyPath(requestId), {
+      method: "POST", write: true, timeoutMs, body: { answers },
+    });
+    if (!result.ok) return result;
+    return result.body === true ? { ok: true }
+      : { ok: false, kind: "unknown", status: result.status, body: null, message: "事实答案回复未得到确认" };
+  }
+
   async permissions(): Promise<PermissionsResult> {
     const result = await this.http.requestJson(OPENCODE_API.permission);
     if (!ok(result)) return failure(result);
@@ -188,8 +230,8 @@ export class OpenCodeApi {
     return { ok: true, acknowledged: result.body !== false };
   }
 
-  async sessionStatus(sessionId: string): Promise<StatusResult> {
-    const result = await this.http.requestJson(OPENCODE_API.sessionStatus);
+  async sessionStatus(sessionId: string, timeoutMs?: number): Promise<StatusResult> {
+    const result = await this.http.requestJson(OPENCODE_API.sessionStatus, timeoutMs === undefined ? {} : { timeoutMs });
     if (!ok(result)) return failure(result);
     return { ok: true, value: parseSessionStatus(result.body, sessionId) };
   }

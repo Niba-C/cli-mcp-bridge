@@ -71,9 +71,9 @@ cli-mcp-bridge stop --data-dir /absolute/private/data
 
 `BACKEND_PROTOCOL_MISMATCH` 通常需要检查 CLI 锁定版本；不要直接修改版本常量跳过兼容性核对。`STOP_UNCONFIRMED` 或 `unknown` 表示不能确认执行结果，需先核对本机进程和任务，不应重复提交同一操作。
 
-## 审批
+## 审批与隔离编辑
 
-MCP 不提供审批管理工具。在本机终端列出并处理待批项：
+本机终端负责列出并处理待批项。
 
 ```sh
 cli-mcp-bridge operator approvals --data-dir /absolute/private/data --json
@@ -82,7 +82,60 @@ cli-mcp-bridge operator decide --data-dir /absolute/private/data \
   --payload-hash PAYLOAD_HASH --server-epoch SERVER_EPOCH --attempt-id ATTEMPT_ID
 ```
 
-使用列表返回的实际值，审阅工具、路径和参数后决定；拒绝使用 `--decision deny`。review 禁用的工具不能通过审批放开。事实提问当前不支持输入，后端提出问题时该轮会有界停止。
+使用列表返回的实际值，审阅工具、路径和参数后决定。拒绝使用 `--decision deny`。工具事实提问通过 [MCP 同轮问答](MCP.md#同轮交互与工件) 处理。
+
+在 macOS 配置根对象设置 `"isolation":{"mode":"auto"}`。为目标 `workspaces` 项加入 `"profiles":["review","edit"]` 及需要的预览开关。校验和重启后，使用 `agent_start` 选择该工作区、后端及 `profile="edit"`。预览在登记工作区的副本内修改单个普通文本文件。
+
+| 后端 | 新建及替换 | 删除 |
+|---|---|---|
+| OpenCode | `nativeWritePreview` | `opencodeNativeDeletePreview` |
+| CodeBuddy | `codebuddyWritePreview` | `codebuddyNativeDeletePreview` |
+| Qoder | `qoderWritePreview` | `qoderNativeDeletePreview` |
+
+CodeBuddy 和 Qoder 预览要求 `auth.mode="cli-login"` 及 `approvals.mode="operator"`。OpenCode 的写入预览使用模型提供的 `write` 工具，删除按模型使用 `apply_patch` 或受控的单文件 `bash` 删除。Qoder 默认按轮新建会话，`qoderLiveSessionPreview` 可在同一运行的 daemon 中保留写入会话。
+
+### 工作区自动审批与临时命令
+
+下面字段合入已启用隔离的工作区对象。把可执行文件换成本机 Node 的绝对路径。
+
+```json
+{
+  "nativeWritePreview": true,
+  "opencodeNativeDeletePreview": true,
+  "opencodeAutoApproval": {
+    "paths": ["notes/**", "example.txt"],
+    "commandIds": ["smoke"]
+  },
+  "commandPreview": [
+    {
+      "id": "smoke",
+      "backend": "opencode",
+      "executable": "/absolute/path/to/node",
+      "args": ["--test", "--test-isolation=none", "smoke.test.mjs"],
+      "timeoutMs": 12000
+    }
+  ],
+  "opencodeCommandTools": [{"id": "node", "executable": "/absolute/path/to/node"}]
+}
+```
+
+CodeBuddy 对应字段为 `codebuddyAutoApproval` 和 `codebuddyCommandTools`，登记命令的 `backend` 设为 `codebuddy`。规则中的路径相对于副本，命令 ID 必须在当前工作区为所选后端登记。
+
+- 原生文件变更按路径规则批准或拒绝。关闭工作区自动规则后使用本地 operator 逐次批准。
+- `review` 任务可提出受控补丁。用 `automaticOperations: {"patch":true}` 选中该轮补丁，全部目标符合规则时应用到副本。登记命令使用 `automaticOperations: {"commandId":"smoke"}`。
+- 临时命令无需预登记完整参数。用 `automaticOperations: {"temporaryCommand":{"tool":"node","parameters":["--test","--test-isolation=none","smoke.test.mjs"],"timeoutMs":12000}}` 授权匹配的提议。执行器逐项传入参数，在副本内执行一个隔离进程，最长 20 秒。结果保存为 `command-result`。
+- 模型提出的其他操作保留为待批项。用 `cli-mcp-bridge operator operations --run-id RUN_ID` 查询，用 `operator operation` 读完整内容，`operator approve` 或 `operator deny` 处理。自动决定的来源为 `static_preauthorization`。
+
+### 从副本交付改动
+
+通过 `agent_result` 和 `artifact_read` 读完 `workspace-patch` 或相应的 `patch-applied`，核对 `sha256`。在登记的源目录运行检查。基线一致时去掉 `--check` 应用。
+
+```sh
+cli-mcp-bridge run apply --data-dir /absolute/private/data \
+  --artifact-id ARTIFACT_ID --sha256 SHA256 --check
+```
+
+基线变化时应先检查源目录中的改动，再重新生成补丁。
 
 ## 默认路径与兼容
 

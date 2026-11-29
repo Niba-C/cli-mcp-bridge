@@ -37,6 +37,42 @@ function withCodebuddy(mutate: (entry: Record<string, unknown>) => void = () => 
   });
 }
 
+test("CodeBuddy 自动审批范围须来自隔离工作区的相对路径和本后端登记的命令", () => {
+  const config = withCodebuddy((entry) => { entry["enabled"] = true; }) as Record<string, unknown>;
+  config["isolation"] = { mode: "auto" };
+  const workspace = {
+    id: "codebuddy-auto", root: `${homedir()}/auto-preview`, profiles: ["review", "edit"],
+    codebuddyWritePreview: true,
+    codebuddyAutoApproval: { paths: ["docs/**"], commandIds: ["smoke"] },
+    commandPreview: [{ id: "smoke", backend: "codebuddy", executable: process.execPath, args: ["--version"], timeoutMs: 5_000 }],
+  };
+  config["workspaces"] = [workspace];
+  assert.equal(validateConfigObject(config).ok, true);
+  assert.equal(validateConfigObject({ ...config, isolation: { mode: "off" } }).ok, false);
+  for (const paths of [["/tmp/*"], ["docs/../*"], ["docs\\*"]]) {
+    const invalid = { ...workspace, codebuddyAutoApproval: { paths, commandIds: ["smoke"] } };
+    assert.equal(validateConfigObject({ ...config, workspaces: [invalid] }).ok, false);
+  }
+  const otherBackend = { ...workspace, commandPreview: [{ ...workspace.commandPreview[0], backend: "opencode" }] };
+  assert.equal(validateConfigObject({ ...config, workspaces: [otherBackend] }).ok, false);
+});
+
+test("OpenCode 工作区规则与临时工具使用自己的登记及隔离", () => {
+  const config = configTemplate();
+  const workspace = {
+    id: "open-auto", root: `${homedir()}/open-preview`, profiles: ["review", "edit"],
+    nativeWritePreview: true,
+    opencodeAutoApproval: { paths: ["docs/**"], commandIds: ["smoke"] },
+    opencodeCommandTools: [{ id: "node", executable: process.execPath }],
+    commandPreview: [{ id: "smoke", executable: process.execPath, args: ["--version"], timeoutMs: 5_000 }],
+  };
+  const enabled = { ...config, isolation: { mode: "auto" }, workspaces: [workspace] };
+  assert.equal(validateConfigObject(enabled).ok, true);
+  assert.equal(validateConfigObject({ ...enabled, isolation: { mode: "off" } }).ok, false);
+  const invalid = { ...workspace, commandPreview: [{ ...workspace.commandPreview[0], backend: "codebuddy" }] };
+  assert.equal(validateConfigObject({ ...enabled, workspaces: [invalid] }).ok, false);
+});
+
 test("示例配置是 schemaVersion=3 的单 OpenCode 后端配置，默认 limits 被填充", () => {
   const result = validateConfigObject(configTemplate());
   assert.equal(result.ok, true);
@@ -83,6 +119,156 @@ test("v2 配置在内存中规范化为仅含 opencode 的 v3 表达，不改写
     assert.ok(opencode && opencode.adapter === "opencode-http");
     assert.equal(opencode.modelProfiles["default"]!.modelID, "MiniMax-M3.1-Flash");
     assert.ok(!("codebuddy" in result.config.backends));
+  }
+});
+
+test("OpenCode 写入预览要求在 v3 工作区显式登记 edit 并启用隔离", () => {
+  const workspace = { id: "preview", root: `${homedir()}/preview-project`, profiles: ["review", "edit"], nativeWritePreview: true };
+  const configured = (entry: typeof workspace, mode: "off" | "auto", enabled = true) => withConfig((config) => {
+    config["workspaces"] = [entry];
+    config["isolation"] = { mode };
+    opencodeOf(config)["enabled"] = enabled;
+  });
+  assert.equal(validateConfigObject(configured(workspace, "auto")).ok, true);
+  for (const config of [configured(workspace, "off"), configured({ ...workspace, profiles: ["review"] }, "auto"), configured(workspace, "auto", false)]) {
+    const result = validateConfigObject(config);
+    assert.ok(!result.ok && result.issues.some((issue) => issue.includes("nativeWritePreview")));
+  }
+  assert.equal(validateConfigObject(configured({ ...workspace, nativeWritePreview: false }, "off")).ok, true);
+});
+
+test("OpenCode 原生删除可独立开启并要求 edit 和隔离", () => {
+  const configured = (modelID: string, isolation = "auto", profiles = ["review", "edit"]) => withConfig((config) => {
+    config["workspaces"] = [{ id: "preview", root: `${homedir()}/preview-project`, profiles, opencodeNativeDeletePreview: true }];
+    config["isolation"] = { mode: isolation };
+    opencodeOf(config)["modelProfiles"] = { default: { providerID: "fixture", modelID } };
+  });
+  for (const modelID of ["gpt-5-test", "deepseek-flash", "gpt-4.1", "gpt-oss-20b"]) {
+    assert.equal(validateConfigObject(configured(modelID)).ok, true);
+  }
+  for (const config of [configured("gpt-5-test", "off"), configured("gpt-5-test", "auto", ["review"])]) {
+    const invalid = validateConfigObject(config);
+    assert.ok(!invalid.ok && invalid.issues.some((issue) => issue.includes("opencodeNativeDeletePreview")));
+  }
+});
+
+test("工作区通过本地配置显式登记 OpenCode 受控命令", () => {
+  const command = { id: "smoke-test", executable: "/usr/bin/true", args: ["--", "literal argument"], timeoutMs: 20_000 };
+  const workspace = { id: "preview", root: `${homedir()}/preview-project`, profiles: ["review"] };
+  const configured = (commands: unknown, mode: "off" | "auto", enabled = true) => withConfig((config) => {
+    config["workspaces"] = [{ ...workspace, commandPreview: commands }];
+    config["isolation"] = { mode };
+    opencodeOf(config)["enabled"] = enabled;
+  });
+  const valid = validateConfigObject(configured([command], "auto"));
+  assert.ok(valid.ok);
+  assert.deepEqual(valid.config.workspaces[0]?.commandPreview, [command]);
+  assert.ok(validateConfigObject(configured([], "off")).ok);
+
+  for (const config of [configured([command], "off"), configured([command], "auto", false), configured([command, command], "auto")]) {
+    const invalid = validateConfigObject(config);
+    assert.ok(!invalid.ok && invalid.issues.some((issue) => issue.includes("commandPreview")));
+  }
+  for (const changes of [
+    { id: "debug\n" }, { executable: "relative" }, { executable: "/" }, { executable: "/usr/bin/../bin/true" },
+    { args: ["nul\0arg"] }, { args: Array(33).fill("x") }, { args: ["x".repeat(1025)] },
+    { timeoutMs: 20_001 }, { timeoutMs: 0 }, { timeoutMs: 0.5 },
+    { cwd: "/tmp/elsewhere" }, { env: { HOME: "/tmp/elsewhere" } },
+  ]) {
+    const invalid = validateConfigObject(configured([{ ...command, ...changes }], "auto"));
+    assert.ok(!invalid.ok && invalid.issues.some((issue) => issue.includes("commandPreview")), JSON.stringify(changes));
+  }
+});
+
+test("Qoder 原生文件变更要求隔离、本机登录和单次 operator 审批", () => {
+  const configured = (options: {
+    mode?: string; approval?: string; auth?: Record<string, string>; profiles?: string[]; write?: boolean; remove?: boolean; live?: boolean;
+  } = {}) =>
+    withConfig((config) => {
+      const backends = config["backends"] as Record<string, unknown>;
+      backends["qoder"] = {
+        adapter: "qoder-sdk", enabled: true, pinnedVersion: QODER_PINNED_CLI_VERSION, executable: "/opt/homebrew/bin/qodercli",
+        auth: options.auth ?? { mode: "cli-login" }, models: { default: "qfmodel", allowed: ["qfmodel"] },
+        approvals: { mode: options.approval ?? "operator" },
+      };
+      config["isolation"] = { mode: options.mode ?? "auto" };
+      config["workspaces"] = [{ id: "preview", root: `${homedir()}/preview-project`,
+        profiles: options.profiles ?? ["review", "edit"], qoderWritePreview: options.write ?? true,
+        qoderNativeDeletePreview: options.remove ?? false,
+        ...(options.live === undefined ? {} : { qoderLiveSessionPreview: options.live }) }];
+    });
+  assert.equal(validateConfigObject(configured()).ok, true);
+  assert.equal(validateConfigObject(configured({ live: true })).ok, true);
+  assert.equal(validateConfigObject(configured({ live: true, write: false, remove: true })).ok, true);
+  const deleteWithoutIsolation = validateConfigObject(configured({ mode: "off", write: false, remove: true }));
+  assert.ok(!deleteWithoutIsolation.ok && deleteWithoutIsolation.issues.some((issue) => issue.includes("qoderNativeDeletePreview")));
+  const withoutWrite = validateConfigObject(configured({ live: true, write: false }));
+  assert.ok(!withoutWrite.ok && withoutWrite.issues.some((issue) => issue.includes("qoderLiveSessionPreview")));
+  for (const config of [
+    configured({ mode: "off" }),
+    configured({ approval: "platform_auto" }),
+    configured({ auth: { mode: "credential-file", file: "/absolute/qoder-auth.json" } }),
+    configured({ profiles: ["review"] }),
+  ]) {
+    const invalid = validateConfigObject(config);
+    assert.ok(!invalid.ok && invalid.issues.some((issue) => issue.includes("qoderWritePreview")));
+  }
+});
+
+test("命令登记可以显式绑定启用的 CodeBuddy", () => {
+  const command = { id: "smoke-test", backend: "codebuddy", executable: "/usr/bin/true", args: [], timeoutMs: 1_000 };
+  const configured = (enabled: boolean, backend = command.backend) => {
+    const template = withCodebuddy((entry) => { entry["enabled"] = enabled; }) as Record<string, unknown>;
+    return {
+      ...template, isolation: { mode: "auto" },
+      workspaces: [{ id: "preview", root: `${homedir()}/preview-project`, profiles: ["review"],
+        commandPreview: [{ ...command, backend }] }],
+    };
+  };
+  const valid = validateConfigObject(configured(true));
+  assert.ok(valid.ok);
+  assert.deepEqual(valid.config.workspaces[0]?.commandPreview, [command]);
+  for (const template of [configured(false), configured(true, "qoder")]) {
+    const invalid = validateConfigObject(template);
+    assert.ok(!invalid.ok && invalid.issues.some((issue) => issue.includes("commandPreview")));
+  }
+});
+
+test("CodeBuddy 原生文件变更要求显式 edit、隔离和本机登录", () => {
+  const configured = (profile: "edit" | "review", auth: Record<string, unknown>, remove = false) => ({
+    ...(withCodebuddy((entry) => { entry["enabled"] = true; entry["auth"] = auth; entry["approvals"] = { mode: "operator" }; }) as Record<string, unknown>),
+    isolation: { mode: "auto" },
+    workspaces: [{ id: "preview", root: `${homedir()}/preview-project`,
+      profiles: profile === "edit" ? ["review", "edit"] : ["review"],
+      ...(remove ? { codebuddyNativeDeletePreview: true } : { codebuddyWritePreview: true }) }],
+  });
+  assert.equal(validateConfigObject(configured("edit", { mode: "cli-login" })).ok, true);
+  assert.equal(validateConfigObject(configured("edit", { mode: "cli-login" }, true)).ok, true);
+  const deleteInReview = validateConfigObject(configured("review", { mode: "cli-login" }, true));
+  assert.ok(!deleteInReview.ok && deleteInReview.issues.some((issue) => issue.includes("codebuddyNativeDeletePreview")));
+  for (const config of [configured("review", { mode: "cli-login" }),
+    configured("edit", { mode: "credential-file", file: "/absolute/cb-auth.json" })]) {
+    const invalid = validateConfigObject(config);
+    assert.ok(!invalid.ok && invalid.issues.some((issue) => issue.includes("codebuddyWritePreview")));
+  }
+});
+
+test("Qoder 登记命令需要本机登录和隔离，review 无需启用 Write", () => {
+  const configured = (mode: "auto" | "off", auth: Record<string, unknown>) => withConfig((config) => {
+    const backends = config["backends"] as Record<string, unknown>;
+    backends["qoder"] = {
+      adapter: "qoder-sdk", enabled: true, pinnedVersion: QODER_PINNED_CLI_VERSION, executable: "/opt/homebrew/bin/qodercli",
+      auth, models: { default: "qfmodel", allowed: ["qfmodel"] },
+    };
+    config["isolation"] = { mode };
+    config["workspaces"] = [{ id: "preview", root: `${homedir()}/preview-project`, profiles: ["review"],
+      commandPreview: [{ id: "test", backend: "qoder", executable: "/usr/bin/true", args: [], timeoutMs: 1_000 }] }];
+  });
+  assert.equal(validateConfigObject(configured("auto", { mode: "cli-login" })).ok, true);
+  for (const config of [configured("off", { mode: "cli-login" }),
+    configured("auto", { mode: "credential-file", file: "/absolute/qoder-auth.json" })]) {
+    const invalid = validateConfigObject(config);
+    assert.ok(!invalid.ok && invalid.issues.some((issue) => issue.includes("commandPreview")));
   }
 });
 

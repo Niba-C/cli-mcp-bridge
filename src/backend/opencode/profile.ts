@@ -88,15 +88,10 @@ export interface PermissionRule {
  * `{permission, pattern, action}`）。配置文件的 `permission` 是另一种形状，
  * 见 `permissionConfig()`；两者不能混用（安装版本 OpenAPI：PermissionRuleset vs PermissionConfig）。
  */
-export function permissionRules(profile: BackendPolicyProfile): readonly PermissionRule[] {
-  const write = profile === "edit" ? "ask" : "deny";
-  return [
-    { permission: "*", pattern: "*", action: "deny" },
-    { permission: "read", pattern: "*", action: "allow" },
-    { permission: "edit", pattern: "*", action: write },
-    { permission: "bash", pattern: "*", action: write },
-    { permission: "shell", pattern: "*", action: write },
-  ];
+export function permissionRules(profile: BackendPolicyProfile, strictNativeWriteApprovals = false, deleteShell = false): readonly PermissionRule[] {
+  return Object.entries(permissionConfig(profile, strictNativeWriteApprovals, deleteShell)).map(([permission, action]) => ({
+    permission, pattern: "*", action,
+  }));
 }
 
 /**
@@ -104,14 +99,16 @@ export function permissionRules(profile: BackendPolicyProfile): readonly Permiss
  * 即「动作字符串」或「按工具名映射到动作/对象」的对象，**不是**规则数组。
  * 写入数组会被安装版本拒绝，不能用「模拟服务也接受」来糊过去。
  */
-export function permissionConfig(profile: BackendPolicyProfile): Readonly<Record<string, "allow" | "ask" | "deny">> {
+export function permissionConfig(profile: BackendPolicyProfile, strictNativeWriteApprovals = false, deleteShell = false): Readonly<Record<string, "allow" | "ask" | "deny">> {
   const write = profile === "edit" ? "ask" : "deny";
+  const shell = strictNativeWriteApprovals && !deleteShell ? "deny" : write;
   return {
     "*": "deny",
     read: "allow",
+    question: "allow",
     edit: write,
-    bash: write,
-    shell: write,
+    bash: shell,
+    shell,
   };
 }
 
@@ -213,6 +210,8 @@ export interface ControlledConfigInput {
   /** default profile 的完整引用；写入 config.model／small_model。 */
   readonly defaultModelRef: string;
   readonly policyProfile: BackendPolicyProfile;
+  readonly strictNativeWriteApprovals?: boolean;
+  readonly deleteShellPath?: string;
 }
 
 /**
@@ -243,7 +242,10 @@ export function buildControlledConfig(input: ControlledConfigInput): Record<stri
     mcp: {},
     autoupdate: false,
     snapshot: false,
-    permission: permissionConfig(input.policyProfile),
+    permission: permissionConfig(input.policyProfile, input.strictNativeWriteApprovals, input.deleteShellPath !== undefined),
+    ...(input.deleteShellPath === undefined ? {} : { shell: input.deleteShellPath }),
+    // A native file write must not implicitly launch project formatter or language-server commands.
+    ...(input.strictNativeWriteApprovals === true ? { formatter: false, lsp: false } : {}),
   };
 }
 
