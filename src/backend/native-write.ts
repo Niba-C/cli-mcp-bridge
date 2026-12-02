@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import { assertPatchTargetAllowed, assertRelativeTargetPath } from "../contracts/operation.ts";
+import { assertPatchTargetAllowed, assertRelativeTargetPath, OPERATION_LIMITS } from "../contracts/operation.ts";
 
 /** 原生写入需完整显示在 operator 审批列表，避免批准被截断的参数。 */
 export const MAX_VISIBLE_NATIVE_ARGUMENTS = 2_000;
@@ -35,8 +35,11 @@ export function nativeReadAllowed(input: unknown, workspaceRoot: string): boolea
   }
 }
 
-/** Read at most the bytes that could fit into the operator's complete UTF-8 text preview. */
-export function nativeWriteBaseline(filePath: string): { readonly content: string; readonly identity: string } | null {
+/** Read a bounded UTF-8 baseline. Whole-file writes use the approval preview limit. */
+export function nativeWriteBaseline(
+  filePath: string,
+  maxBytes = MAX_VISIBLE_NATIVE_ARGUMENTS * 3,
+): { readonly content: string; readonly identity: string } | null {
   const stat = lstatSync(filePath, { throwIfNoEntry: false });
   if (stat === undefined) return null;
   if (!stat.isFile() || stat.nlink !== 1 || realpathSync(filePath) !== filePath) throw new Error("Indirect or non-regular file");
@@ -44,7 +47,6 @@ export function nativeWriteBaseline(filePath: string): { readonly content: strin
   const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const opened = fstatSync(fd, { bigint: true });
-    const maxBytes = MAX_VISIBLE_NATIVE_ARGUMENTS * 3;
     if (!opened.isFile() || opened.nlink !== 1n || opened.size > maxBytes) throw new Error("Unsupported file baseline");
     const buffer = Buffer.alloc(Number(opened.size));
     const bytes = readSync(fd, buffer, 0, buffer.length, 0);
@@ -84,6 +86,57 @@ export function prepareSdkNativeWrite(input: unknown, workspaceRoot: string, abs
     });
     if (argumentsText.length > MAX_VISIBLE_NATIVE_ARGUMENTS) return null;
     return { argumentsText, targetPath: target.targetPath, baselineIdentity: baseline?.identity ?? null, input: approvedInput };
+  } catch {
+    return null;
+  }
+}
+
+export function isNativeEditText(value: unknown): value is string {
+  return typeof value === "string" && value.length <= MAX_VISIBLE_NATIVE_ARGUMENTS && !/[\r\0]/.test(value) &&
+    Buffer.from(value, "utf8").toString("utf8") === value;
+}
+
+/** Compute the exact non-overlapping replacements without interpreting replacement syntax. */
+export function literalNativeEdit(before: string, oldText: string, newText: string, replaceAll: boolean) {
+  if (oldText === "" || oldText === newText) return null;
+  const parts = before.split(oldText);
+  const matchCount = parts.length - 1;
+  if (matchCount === 0 || (matchCount > 1 && !replaceAll)) return null;
+  const bytes = Buffer.byteLength(before) + matchCount * (Buffer.byteLength(newText) - Buffer.byteLength(oldText));
+  return bytes <= OPERATION_LIMITS.maxContentBytes ? { content: parts.join(newText), matchCount } : null;
+}
+
+export interface SdkNativeEditRequest {
+  readonly argumentsText: string;
+  readonly targetPath: string;
+  readonly baselineIdentity: string;
+  readonly input: { readonly file_path: string; readonly old_string: string; readonly new_string: string; readonly replace_all: boolean };
+  readonly expectedContent: string;
+}
+
+const SDK_EDIT_FIELDS = new Set(["file_path", "old_string", "new_string", "replace_all"]);
+
+/** Approve the complete literal replacement for the SDK's Edit input. */
+export function prepareSdkNativeEdit(input: unknown, workspaceRoot: string, absoluteOnly = true): SdkNativeEditRequest | null {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return null;
+  const parameters = input as Record<string, unknown>;
+  if (Object.keys(parameters).some((key) => !SDK_EDIT_FIELDS.has(key))) return null;
+  const { file_path: filePath, old_string: oldText, new_string: newText, replace_all: replaceAll } = parameters;
+  if (typeof filePath !== "string" || (absoluteOnly && !isAbsolute(filePath)) || !isNativeEditText(oldText) ||
+      !isNativeEditText(newText) || (replaceAll !== undefined && typeof replaceAll !== "boolean")) return null;
+
+  try {
+    const target = nativeFileTarget(filePath, workspaceRoot);
+    const baseline = nativeWriteBaseline(target.filePath, OPERATION_LIMITS.maxContentBytes);
+    if (baseline === null || baseline.content.startsWith("\uFEFF") || baseline.content.includes("\r")) return null;
+    // Some SDK CLIs consume the following newline for empty replacements unless it was selected explicitly.
+    if (newText === "" && !oldText.endsWith("\n") && baseline.content.includes(`${oldText}\n`)) return null;
+    const change = literalNativeEdit(baseline.content, oldText, newText, replaceAll ?? false);
+    if (change === null) return null;
+    const approvedInput = { file_path: target.filePath, old_string: oldText, new_string: newText, replace_all: replaceAll ?? false };
+    const argumentsText = JSON.stringify({ tool: "Edit", ...approvedInput, matchCount: change.matchCount });
+    if (argumentsText.length > MAX_VISIBLE_NATIVE_ARGUMENTS) return null;
+    return { argumentsText, targetPath: target.targetPath, baselineIdentity: baseline.identity, input: approvedInput, expectedContent: change.content };
   } catch {
     return null;
   }

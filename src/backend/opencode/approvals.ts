@@ -22,9 +22,11 @@ import {
   approvalTargetPaths,
   attributeRun,
   classifyPermission,
+  opencodeToolKey,
   type OpencodeMessage,
   type RawPermissionRequest,
 } from "./protocol.ts";
+import { prepareOpenCodeV2FileChange } from "./v2-native-edit.ts";
 
 export interface ApprovalContext {
   readonly runId: RunId;
@@ -49,7 +51,7 @@ export type ApprovalProcessing =
   | { readonly kind: "none" }
   | { readonly kind: "skipped"; readonly reason: string; readonly requestId: string | null }
   | { readonly kind: "allowed"; readonly requestId: string }
-  | { readonly kind: "denied"; readonly requestId: string }
+  | { readonly kind: "denied"; readonly requestId: string; readonly recordedDecision?: true }
   | { readonly kind: "repeat_denied"; readonly requestId: string }
   | { readonly kind: "timeout"; readonly requestId: string }
   | { readonly kind: "channel_lost"; readonly requestId: string }
@@ -58,6 +60,7 @@ export type ApprovalProcessing =
 const MAX_TRACKED = 256;
 
 interface NativeFileApprovalOptions {
+  readonly protocol?: "v1" | "v2";
   readonly allowNativeWrite?: boolean;
   readonly allowNativeDelete?: boolean;
   readonly allowNativeCommandDelete?: boolean;
@@ -66,7 +69,7 @@ interface NativeFileApprovalOptions {
 type NativeWritePreparation =
   | { readonly kind: "waiting" }
   | { readonly kind: "denied" }
-  | { readonly kind: "ready"; readonly toolName: "write" | "apply_patch" | "bash";
+  | { readonly kind: "ready"; readonly toolName: "write" | "edit" | "apply_patch" | "bash";
       readonly argumentsText: string; readonly targetPath: string; readonly baselineIdentity: string | null };
 
 /** OpenCode's native patch tool is permitted to delete exactly one existing text file. */
@@ -114,13 +117,19 @@ export function prepareNativeWriteApproval(
   const parts = message.parts.filter((part) => part.type === "tool" && part.callId === request.toolCallId);
   const part = parts[0];
   if (part === undefined) return { kind: "waiting" };
-  const allowsTool = commandDelete ? part.toolName === "bash" : part.toolName === "write" ? options.allowNativeWrite !== false
-    : part.toolName === "apply_patch" && options.allowNativeDelete === true;
+  const allowsTool = options.protocol === "v2"
+    ? options.allowNativeWrite === true && request.permission === "edit" && (part.toolName === "write" || part.toolName === "edit")
+    : commandDelete ? part.toolName === "bash" : part.toolName === "write" ? options.allowNativeWrite !== false
+      : part.toolName === "apply_patch" && options.allowNativeDelete === true;
   if (parts.length !== 1 || part.messageId !== message.id || !allowsTool) return { kind: "denied" };
   if (part.toolState === "pending") return { kind: "waiting" };
   if (part.toolState !== "running") return { kind: "denied" };
   const input = part.toolInput;
   if (input === null || Object.keys(input).length === 0) return { kind: "waiting" };
+  if (options.protocol === "v2") {
+    const change = prepareOpenCodeV2FileChange(part.toolName === "edit" ? "edit" : "write", input, request, workspaceRoot);
+    return change === null ? { kind: "denied" } : { kind: "ready", ...change };
+  }
   if (commandDelete) {
     if (!request.patternsWellFormed || request.patterns.length !== 1 || request.command !== input["command"] ||
       request.patterns[0] !== input["command"]) return { kind: "denied" };
@@ -235,21 +244,23 @@ export class ApprovalCoordinator {
   ): Promise<ApprovalProcessing> {
     this.remember(request.id);
     const callId = request.toolCallId as string;
+    const strict = context.strictNativeWrite;
+    const callKey = opencodeToolKey(callId, strict?.protocol === "v2" ? request.toolMessageId : undefined);
     const remainingUntilDeadline = Math.min(context.deadlineMs, now() + context.approvalTimeoutMs) - now();
     if (remainingUntilDeadline <= 0) return { kind: "timeout", requestId: request.id };
 
-    // 同一 callID 已被拒绝：复用拒绝，不再打扰操作者，也不放行。
-    if (this.deniedCalls.has(callId) || this.nativeApprovedCalls.has(callId)) {
-      const sent = await api.replyPermission(request.id, "reject");
+    // 同一工具调用只处理一次审批，OpenCode V2 的调用 ID 以消息为作用域。
+    if (this.deniedCalls.has(callKey) || this.nativeApprovedCalls.has(callKey)) {
+      const sent = await api.replyPermission(request.id, "reject", context.sessionId);
       return sent.ok
         ? { kind: "repeat_denied", requestId: request.id }
         : { kind: "reply_failed", requestId: request.id, detail: sent.message };
     }
 
     if (native?.kind === "denied") {
-      this.deniedCalls.add(callId);
+      this.deniedCalls.add(callKey);
       sink.emit({ type: "warning", code: "NATIVE_WRITE_NOT_ALLOWED", message: "当前策略禁止该工具或无法完整核对文件变更" });
-      const sent = await api.replyPermission(request.id, "reject");
+      const sent = await api.replyPermission(request.id, "reject", context.sessionId);
       return sent.ok
         ? { kind: "denied", requestId: request.id }
         : { kind: "reply_failed", requestId: request.id, detail: sent.message };
@@ -288,7 +299,6 @@ export class ApprovalCoordinator {
     if (answer.decision === "timeout") return { kind: "timeout", requestId: request.id };
     if (answer.decision === "channel_lost") return { kind: "channel_lost", requestId: request.id };
 
-    const strict = context.strictNativeWrite;
     if (strict?.isStopping() === true) return { kind: "none" };
     if (native !== undefined && strict !== undefined && answer.decision === "allow_once") {
       const [messages, permissions] = await Promise.all([api.messages(context.sessionId), api.permissions()]);
@@ -322,15 +332,15 @@ export class ApprovalCoordinator {
     }
 
     const reply = answer.decision === "allow_once" ? "once" : "reject";
-    if (reply === "reject") this.deniedCalls.add(callId);
-    else if (native !== undefined) this.nativeApprovedCalls.add(callId);
-    const sent = await api.replyPermission(request.id, reply);
+    if (reply === "reject") this.deniedCalls.add(callKey);
+    else if (native !== undefined) this.nativeApprovedCalls.add(callKey);
+    const sent = await api.replyPermission(request.id, reply, context.sessionId);
     if (!sent.ok) {
       return { kind: "reply_failed", requestId: request.id, detail: `${sent.kind}: ${sent.message}` };
     }
     return reply === "once"
       ? { kind: "allowed", requestId: request.id }
-      : { kind: "denied", requestId: request.id };
+      : { kind: "denied", requestId: request.id, ...(strict?.protocol === "v2" ? { recordedDecision: true } : {}) };
   }
 }
 

@@ -27,9 +27,10 @@ import {
 } from "./mapping.ts";
 import { listProcessTable } from "../../core/proc.ts";
 import { POLICY_REASON_MAX_CHARS, type PolicyAuditPhase } from "../../contracts/execution-policy.ts";
+import { OPERATION_LIMITS } from "../../contracts/operation.ts";
 import { QODER_PINNED_CLI_VERSION } from "../../contracts/version.ts";
 import { prepareNativeDeleteCommand } from "../native-delete.ts";
-import { nativeReadAllowed, prepareSdkNativeWrite } from "../native-write.ts";
+import { nativeReadAllowed, nativeWriteBaseline, prepareSdkNativeEdit, prepareSdkNativeWrite, type SdkNativeEditRequest } from "../native-write.ts";
 
 const args = process.argv.slice(2);
 const flag = (name: string): string | null => {
@@ -48,10 +49,11 @@ const nativeDeletePreview = args.includes("--native-delete-preview");
 const nativeEditPreview = nativeWritePreview || nativeDeletePreview;
 const ephemeral = nativeEditPreview || args.includes("--ephemeral-review");
 const liveSessionPreview = args.includes("--live-session-preview");
-const nativeEditTools = ["Read", ...(nativeWritePreview ? ["Write"] : []), ...(nativeDeletePreview ? ["Bash"] : [])];
+const nativeEditTools = ["Read", ...(nativeWritePreview ? ["Write", "Edit"] : []), ...(nativeDeletePreview ? ["Bash"] : [])];
 
 function prepareNativeChange(tool: unknown, input: unknown) {
   if (tool === "Write" && nativeWritePreview) return prepareSdkNativeWrite(input, cwd!, false);
+  if (tool === "Edit" && nativeWritePreview) return prepareSdkNativeEdit(input, cwd!, false);
   if (tool === "Bash" && nativeDeletePreview) return prepareNativeDeleteCommand(input, cwd!);
   return null;
 }
@@ -434,10 +436,12 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
   const autoMode = policy.mode === "platform_auto";
   let live = liveWriteQuery;
   let nativePolicyConfirmed = live?.sessionId != null;
+  let toolSessionId = live?.sessionId ?? null;
   let nativeFailure: { failureCode: string; failureMessage: string } | null = null;
   /** 本轮发生过接入方回调的 toolUseID：用来区分「平台放行」与「回调放行」。 */
   const callbackToolUseIds = new Set<string>();
   const nativePreflights = new Map<string, NonNullable<ReturnType<typeof prepareNativeChange>>>();
+  const approvedEdits = new Map<string, SdkNativeEditRequest>();
   let fallbackWarningSent = false;
   const hook: TurnCallbacks["hook"] = async (phase, input, toolUseId) => {
     try {
@@ -457,15 +461,32 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
     } catch {
       // 审计失败不能影响工具执行；hooks 只观测。
     }
-    if (phase !== "pre_tool" || !nativeEditPreview) return {};
     const tool = input["tool_name"];
+    const id = input["tool_use_id"] ?? toolUseId;
+    if (phase === "post_tool" && tool === "Edit" && typeof id === "string" && input["session_id"] === toolSessionId) {
+      const edit = approvedEdits.get(id);
+      if (edit !== undefined) {
+        let exact = false;
+        try {
+          exact = nativeWriteBaseline(edit.input.file_path, OPERATION_LIMITS.maxContentBytes)?.content === edit.expectedContent;
+        } catch { /* The approved target must still be an ordinary text file. */ }
+        if (exact) approvedEdits.delete(id);
+        else {
+          nativeFailure ??= { failureCode: "BACKEND_PROTOCOL_MISMATCH", failureMessage: "Qoder Edit 的文件内容与审批不符" };
+          abort.abort();
+        }
+      }
+    }
+    if (phase !== "pre_tool" || !nativeEditPreview) return {};
     const parameters = input["tool_input"];
     if (!abort.signal.aborted && nativePolicyConfirmed && (live === null || input["session_id"] === live.sessionId)) {
       if (tool === "Read" && nativeReadAllowed(parameters, cwd!)) return {};
+      if (tool === "Edit" && (toolSessionId === null || input["session_id"] !== toolSessionId)) {
+        return denyWriteHook("Qoder Edit 缺少当前会话关联");
+      }
       const prepared = prepareNativeChange(tool, parameters);
       if (prepared !== null) {
-        if (live !== null || tool === "Bash") {
-          const id = input["tool_use_id"] ?? toolUseId;
+        if (live !== null || tool === "Bash" || tool === "Edit") {
           if (typeof id !== "string" || id.trim().length === 0 || id.length > 256) return denyWriteHook("Qoder 缺少本轮调用编号");
           const prior = nativePreflights.get(id);
           if (prior !== undefined && (prior.argumentsText !== prepared.argumentsText || prior.baselineIdentity !== prepared.baselineIdentity)) {
@@ -523,7 +544,7 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
       const prepared = prepareNativeChange(toolName, input);
       if (prepared === null) return { behavior: "deny", message: "原生文件变更仅接受已启用的工具和完整副本参数" };
       const checked = nativePreflights.get(id);
-      if ((live !== null || toolName === "Bash") && (checked?.argumentsText !== prepared.argumentsText ||
+      if ((live !== null || toolName === "Bash" || toolName === "Edit") && (checked?.argumentsText !== prepared.argumentsText ||
         checked.baselineIdentity !== prepared.baselineIdentity)) {
         return { behavior: "deny", message: "工具回调与执行前核对的文件或参数不一致" };
       }
@@ -543,6 +564,7 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
         nativeFailure ??= { failureCode: "APPROVAL_EXPIRED", failureMessage: `Qoder ${toolName} 的审批期限、任务或目标已变化` };
         return { behavior: "deny", message: "文件变更审批已失效", toolUseID: id };
       }
+      if ("expectedContent" in prepared) approvedEdits.set(id, prepared);
       return { behavior: "allow", updatedInput: prepared.input, toolUseID: id };
     }
     if (options.toolUseID !== undefined) callbackToolUseIds.add(options.toolUseID);
@@ -681,6 +703,7 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
             abort.abort();
             break;
           }
+          if (typeof sessionId === "string") toolSessionId = sessionId;
           if (live !== null && typeof sessionId === "string") live.sessionId = sessionId;
         }
         if (!reportedSession && typeof message["session_id"] === "string") {
@@ -811,6 +834,9 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
   const baseStopReason = resultObserved || structuredIteration !== null ? outcome.stopReason : null;
   if (nativeEditPreview && !nativePolicyConfirmed && outcome.kind === "completed") {
     nativeFailure ??= { failureCode: "PROFILE_NOT_ALLOWED", failureMessage: "Qoder 未提供运行时文件工具策略" };
+  }
+  if (approvedEdits.size > 0 && outcome.kind === "completed") {
+    nativeFailure ??= { failureCode: "BACKEND_PROTOCOL_MISMATCH", failureMessage: "Qoder 未确认已批准的 Edit 写入结果" };
   }
   if (ephemeral && (live === null || !resultObserved || outcome.kind !== "completed" || nativeFailure !== null || abort.signal.aborted)) {
     await closeEphemeralQuery();

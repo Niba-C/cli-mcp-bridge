@@ -13,8 +13,10 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -24,6 +26,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "../../src/cli/args.ts";
 import { runCommand } from "../../src/cli/commands.ts";
+import { configTemplate } from "../../src/contracts/config.ts";
 import { cleanupHarness, mkTestRoot, startDaemon, type TestEnv } from "../helpers/oc04-harness.ts";
 
 const CB_CLI = fileURLToPath(new URL("../fixtures/oc09-fake-codebuddy-cli.mjs", import.meta.url));
@@ -137,6 +140,55 @@ async function stopQuietly(dataRoot: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------- C02/C05/C13/C14
+
+test("OpenCode 版本管理支持显式切换 V1/V2 并校验已锁定版本", async () => {
+  const root = mkdtempSync(join(tmpdir(), "oc-version-management-"));
+  try {
+    const configPath = join(root, "config.json");
+    const dataRoot = join(root, "data");
+    const flags = ["--config", configPath, "--data-dir", dataRoot];
+    const executable = join(root, "opencode");
+    const alias = join(root, "opencode-alias");
+    const setVersion = (version: string) => writeFileSync(
+      executable,
+      `#!/bin/sh\nprintf '%s\\n' 'opencode v${version}'\n`,
+      { mode: 0o700 },
+    );
+    writeFileSync(configPath, JSON.stringify({ ...configTemplate(), workspaces: [] }), { mode: 0o600 });
+    setVersion("2.4.3");
+    symlinkSync(executable, alias);
+
+    const configure = ["backends", "configure", "opencode"];
+    const upgrade = await callJson([...configure, "--executable", alias, ...flags]);
+    assert.equal(upgrade.exitCode, 0, upgrade.output);
+    assert.equal(upgrade.value["configuredVersion"], "2.4.3");
+    const probe = await callJson(["backends", "probe", "opencode", ...flags]);
+    assert.equal(probe.exitCode, 0, probe.output);
+    assert.equal(probe.value["configuredVersion"], "2.4.3");
+    assert.equal(probe.value["observedVersion"], "2.4.3");
+    assert.equal(probe.value["executable"], realpathSync(executable));
+
+    const saved = readFileSync(configPath, "utf8");
+    setVersion("2.4.4");
+    for (const args of [configure, ["backends", "probe", "opencode"], ["start"]]) {
+      const failure = await callJson([...args, ...flags]);
+      assert.equal(failure.exitCode, 4, failure.output);
+      assert.equal((failure.value["error"] as Record<string, unknown>)["code"], "CLI_VERSION_MISMATCH");
+    }
+    setVersion("2.4.3-rc.1+build");
+    const prerelease = await callJson([...configure, "--executable", alias, ...flags]);
+    assert.equal(prerelease.exitCode, 4, prerelease.output);
+    assert.match(prerelease.output, /2\.4\.3-rc\.1\+build/);
+    assert.equal(readFileSync(configPath, "utf8"), saved);
+
+    setVersion("1.18.32");
+    const downgrade = await callJson([...configure, "--executable", alias, ...flags]);
+    assert.equal(downgrade.exitCode, 0, downgrade.output);
+    assert.equal(downgrade.value["configuredVersion"], "1.18.32");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("C02/C05/C13/C14：configure 校验、v2→v3 迁移、重复 no-op、probe 本地缓存、错误与脱敏", async () => {
   const env = mkTestRoot("oc09mgmt");

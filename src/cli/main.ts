@@ -62,10 +62,13 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
                                             写入结果不明时核对实际文件后收敛
   run start --data-dir <d> (--session-id <id> | --workspace <slug>)
            --prompt <text> --client-request-id <id> [--wait-ms <ms>] [--json]
+           [--backend <id>] [--model <id>] [--profile review|edit]
            [--auto-patch] [--auto-command <id>]  同意本次自动应用补丁或执行登记命令，须符合工作区策略
   run get --data-dir <d> (--run-id <id> | --client-request-id <id>) [--json]
   run events --data-dir <d> --run-id <id> [--after-seq <n>] [--limit <n>] [--json]
   run result --data-dir <d> --run-id <id> [--json]
+  run workspaces --data-dir <d> [--json]    查询当前登记的工作区
+  run artifact --data-dir <d> --artifact-id <id> [--offset <n>] [--limit-chars <n>] [--json]
   run apply --artifact-id <id> --sha256 <h> [--check] [--data-dir <d>] [--json]
                                             在登记源目录核对或应用审核过的工作区补丁
   run stop --data-dir <d> (--run-id <id> | --client-request-id <id>)

@@ -91,12 +91,16 @@ interface DiffCursor {
 }
 
 function takeFileDiff(cursor: DiffCursor, target: Target, oldText: string): string {
-  const { lines } = cursor;
   const expectedOld = target.before === null ? "/dev/null" : "a/" + target.path;
   const expectedNew = target.after === null ? "/dev/null" : "b/" + target.path;
-  if (lines[cursor.index++] !== "--- " + expectedOld || lines[cursor.index++] !== "+++ " + expectedNew) {
+  if (cursor.lines[cursor.index++] !== "--- " + expectedOld || cursor.lines[cursor.index++] !== "+++ " + expectedNew) {
     return invalidDiff();
   }
+  return takeDiffHunks(cursor, oldText);
+}
+
+function takeDiffHunks(cursor: DiffCursor, oldText: string): string {
+  const { lines } = cursor;
   const before = oldText.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const after: string[] = [];
   let base = 0;
@@ -135,6 +139,20 @@ function takeFileDiff(cursor: DiffCursor, target: Target, oldText: string): stri
   if (hunks === 0) return invalidDiff();
   for (; base < before.length; base += 1) after.push(before[base]!);
   return after.join("");
+}
+
+/** Confirm a single OpenCode unified diff against exact before and after text. */
+export function matchesFileDiffPreview(patch: string, file: string, before: string, after: string): boolean {
+  const lines = patch.split("\n");
+  if (lines[0] !== `Index: ${file}` || lines[1] !== "=".repeat(67) ||
+      lines[2] !== `--- ${file}` || lines[3] !== `+++ ${file}` || lines.at(-1) !== "") return false;
+  if (lines.length === 5) return before === after;
+  const cursor: DiffCursor = { lines, index: 4 };
+  try {
+    return takeDiffHunks(cursor, before) === after && cursor.index === lines.length - 1;
+  } catch {
+    return false;
+  }
 }
 
 /** Rebuild the exact reviewed changes using the current source's verified baseline. */

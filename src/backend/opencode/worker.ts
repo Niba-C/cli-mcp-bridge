@@ -17,6 +17,7 @@ import { accessSync, constants, existsSync, mkdirSync, statSync, writeFileSync }
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ZBridgeError } from "../../contracts/errors.ts";
+import { opencodeProtocol } from "../../contracts/version.ts";
 import { wrapWithSandbox } from "../../core/seatbelt.ts";
 import type { BackendPolicyProfile } from "../../contracts/backend.ts";
 import { assertPinnedVersion, buildControlledConfig, collectSecretValues, redactSecrets } from "./profile.ts";
@@ -39,11 +40,19 @@ export interface WorkerCommand {
 }
 
 const OPENCODE_HEALTH_PATH = "/global/health";
+const OPENCODE_V2_HEALTH_PATH = "/api/info";
+const OPENCODE_V2_0_HEALTH_PATH = "/api/health";
 const DELETE_SHELL_PATH = fileURLToPath(new URL("../../../bin/ocbridge-delete-shell.mjs", import.meta.url));
 
 /** 生产命令：可执行文件由调用方给出绝对路径，参数固定不可改。 */
 export function pinnedServeCommand(executable: string): WorkerCommand {
   return { executable, args: [...OPENCODE_SERVE_ARGS] };
+}
+
+export function serveCommandForVersion(executable: string, version: string): WorkerCommand {
+  assertPinnedVersion(version, version);
+  if (opencodeProtocol(version) === "v1") return pinnedServeCommand(executable);
+  return { executable, args: ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0", "--log-level", "warn"] };
 }
 
 const ENV_ALLOWLIST = [
@@ -113,6 +122,17 @@ function referencedEnvNames(value: unknown, depth = 0): string[] {
   return names;
 }
 
+function declaredProviderEnvNames(providers: Readonly<Record<string, unknown>>): string[] {
+  const names: string[] = [];
+  for (const provider of Object.values(providers)) {
+    if (provider === null || typeof provider !== "object" || !("env" in provider) || !Array.isArray(provider.env)) continue;
+    for (const name of provider.env) {
+      if (typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) names.push(name);
+    }
+  }
+  return names;
+}
+
 /** 环境变量名里出现、且不属于已登记供应商的品牌词。 */
 function unregisteredBrands(name: string, registeredKeywords: ReadonlySet<string>): readonly string[] {
   const hits: string[] = [];
@@ -125,7 +145,7 @@ function unregisteredBrands(name: string, registeredKeywords: ReadonlySet<string
 /**
  * 构造 worker 的最小环境。
  *
- * `providerConfigs`（已过滤到登记供应商）里用 `{env:NAME}` 引用的变量才会被转发
+ * `providerConfigs`（已过滤到登记供应商）里通过 `{env:NAME}` 或 V2 `env` 列表声明的变量才会被转发
  * （登记供应商自己的密钥），其余继承环境一律不要；未登记供应商品牌的名字即使被引用也拒绝。
  */
 export function buildWorkerEnv(input: {
@@ -139,6 +159,7 @@ export function buildWorkerEnv(input: {
   readonly tempDir?: string;
   readonly strictNativeWriteApprovals?: boolean;
   readonly deleteShellWorkspace?: string;
+  readonly protocol?: "v1" | "v2";
 }): BuiltEnv {
   const base = input.baseEnv ?? process.env;
   const env: Record<string, string> = {};
@@ -150,11 +171,15 @@ export function buildWorkerEnv(input: {
     const value = base[name];
     if (typeof value === "string" && value.length > 0) env[name] = value;
   }
-  for (const name of referencedEnvNames(input.providerConfigs)) {
+  const providerEnvNames = referencedEnvNames(input.providerConfigs);
+  if (input.protocol === "v2") providerEnvNames.push(...declaredProviderEnvNames(input.providerConfigs));
+  for (const name of new Set(providerEnvNames)) {
     if (unregisteredBrands(name, registeredKeywords).length > 0) {
       rejectedForeign.push(name);
       continue;
     }
+    // OpenCode 控制开关不应由 provider 的环境变量引用意外继承。
+    if (input.protocol === "v2" && name.startsWith("OPENCODE_") && name !== "OPENCODE_API_KEY") continue;
     const value = base[name];
     if (typeof value === "string" && value.length > 0 && !Object.hasOwn(env, name)) {
       env[name] = value;
@@ -173,9 +198,13 @@ export function buildWorkerEnv(input: {
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     ...(input.tempDir === undefined ? {} : { TMPDIR: input.tempDir }),
     ...(input.deleteShellWorkspace === undefined ? {} : { ZB_OPENCODE_DELETE_ROOT: input.deleteShellWorkspace }),
-    ...(input.strictNativeWriteApprovals === true ? {
+    ...(input.strictNativeWriteApprovals === true || input.protocol === "v2" ? {
       OPENCODE_DISABLE_PROJECT_CONFIG: "1",
       OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
+    } : {}),
+    ...(input.protocol === "v2" ? {
+      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
     } : {}),
   });
   return { env, forwarded, rejectedForeign };
@@ -225,6 +254,7 @@ export interface WorkerOptions {
   readonly defaultModelRef: string;
   readonly policyProfile: BackendPolicyProfile;
   readonly strictNativeWriteApprovals?: boolean;
+  readonly allowNativeWrite?: boolean;
   readonly deleteShell?: boolean;
   readonly pinnedVersion: string;
   /**
@@ -317,14 +347,17 @@ export class OpenCodeWorker {
     if (this.child !== null) throw new ZBridgeError("INVALID_ARGUMENT", "worker 已经启动过");
     const {
       command, runDir, workspaceRoot, providerConfigs, registeredProviderIDs, defaultModelRef, policyProfile,
-      strictNativeWriteApprovals = false,
+      strictNativeWriteApprovals = false, pinnedVersion,
     } = this.options;
+    assertPinnedVersion(pinnedVersion, pinnedVersion);
+    const protocol = opencodeProtocol(pinnedVersion) === "v2" ? "v2" : "v1";
+    const deleteShell = protocol === "v1" && this.options.deleteShell === true;
 
     if (!command.executable.startsWith("/")) {
       throw new ZBridgeError("INVALID_ARGUMENT", "OpenCode 可执行文件必须是绝对路径");
     }
     assertExecutable(command.executable);
-    if (this.options.deleteShell === true) assertExecutable(DELETE_SHELL_PATH);
+    if (deleteShell) assertExecutable(DELETE_SHELL_PATH);
     if (!existsSync(workspaceRoot)) {
       throw new ZBridgeError("INVALID_ARGUMENT", "工作区根不存在");
     }
@@ -334,8 +367,9 @@ export class OpenCodeWorker {
 
     const password = randomBytes(24).toString("hex");
     const configPath = join(runDir, "opencode.json");
-    const config = buildControlledConfig({ providers: providerConfigs, defaultModelRef, policyProfile, strictNativeWriteApprovals,
-      ...(this.options.deleteShell === true ? { deleteShellPath: DELETE_SHELL_PATH } : {}) });
+    const config = buildControlledConfig({ providers: providerConfigs, defaultModelRef, policyProfile, strictNativeWriteApprovals, version: pinnedVersion,
+      allowNativeWrite: this.options.allowNativeWrite === true && Boolean(this.options.sandboxProfile?.trim()),
+      ...(deleteShell ? { deleteShellPath: DELETE_SHELL_PATH } : {}) });
     writeFileSync(configPath, `${JSON.stringify(config)}\n`, { mode: 0o600 });
 
     const sandboxed = this.options.sandboxProfile !== undefined && this.options.sandboxProfile !== null;
@@ -346,7 +380,8 @@ export class OpenCodeWorker {
       configPath,
       password,
       strictNativeWriteApprovals,
-      ...(this.options.deleteShell === true ? { deleteShellWorkspace: workspaceRoot } : {}),
+      protocol,
+      ...(deleteShell ? { deleteShellWorkspace: workspaceRoot } : {}),
       ...(sandboxed ? { tempDir: join(runDir, "tmp") } : {}),
     });
     this.log(
@@ -361,7 +396,8 @@ export class OpenCodeWorker {
       cwd: workspaceRoot,
       env: built.env,
       detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      // V2 --stdio uses stdin EOF to release the worker when its parent departs.
+      stdio: [protocol === "v2" ? "pipe" : "ignore", "pipe", "pipe"],
     });
     this.child = child;
     // 归属证据必须在 spawn 之后、任何等待之前交给调用方落库：
@@ -384,11 +420,9 @@ export class OpenCodeWorker {
     });
 
     this.authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
-    const baseUrl = await this.waitForBaseUrl();
-    const version = await this.waitForHealth(baseUrl);
-    // 期望版本本身必须与基线一致；实际版本再核对一次，两者都过才算就绪。
-    assertPinnedVersion(this.options.pinnedVersion);
-    assertPinnedVersion(version);
+    const baseUrl = await this.waitForBaseUrl(protocol);
+    const version = await this.waitForHealth(baseUrl, protocol);
+    assertPinnedVersion(version, pinnedVersion);
     this.baseUrl = baseUrl;
     this.log(`worker started pid=${child.pid ?? 0} version=${version}`);
     return {
@@ -405,7 +439,7 @@ export class OpenCodeWorker {
     return this.authHeader;
   }
 
-  private async waitForBaseUrl(): Promise<string> {
+  private async waitForBaseUrl(protocol: "v1" | "v2"): Promise<string> {
     const deadline = this.now() + (this.options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
     while (this.now() < deadline) {
       if (this.exitInfo !== null) {
@@ -413,10 +447,10 @@ export class OpenCodeWorker {
           details: { exitCode: this.exitInfo.code, signal: this.exitInfo.signal ?? null, stderrTail: this.stderrTail },
         });
       }
-      const match = this.stdoutBuffer.match(/https?:\/\/[^\s]+/);
-      if (match !== null) {
-        return assertLoopbackUrl(match[0]);
-      }
+      const url = protocol === "v2"
+        ? stdioServerUrl(this.stdoutBuffer)
+        : this.stdoutBuffer.match(/https?:\/\/[^\s]+/)?.[0] ?? null;
+      if (url !== null) return assertLoopbackUrl(url);
       await this.sleep(50);
     }
     await this.stop("SIGTERM");
@@ -425,9 +459,9 @@ export class OpenCodeWorker {
     });
   }
 
-  private async waitForHealth(baseUrl: string): Promise<string | null> {
+  private async waitForHealth(baseUrl: string, protocol: "v1" | "v2"): Promise<string | null> {
     const deadline = this.now() + (this.options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
-    const check = this.options.healthCheck ?? ((url: string) => this.defaultHealthCheck(url));
+    const check = this.options.healthCheck ?? ((url: string) => this.defaultHealthCheck(url, protocol));
     let last: string | null = null;
     while (this.now() < deadline) {
       if (this.exitInfo !== null) {
@@ -446,18 +480,31 @@ export class OpenCodeWorker {
   }
 
   /** 健康检查只用于启动就绪与版本核对；失败不猜「服务在跑」。 */
-  private async defaultHealthCheck(baseUrl: string): Promise<{ ok: boolean; version: string | null }> {
+  private async defaultHealthCheck(baseUrl: string, protocol: "v1" | "v2"): Promise<{ ok: boolean; version: string | null }> {
+    const get = (path: string): Promise<Response> => fetch(`${baseUrl}${path}`, {
+      headers: { Authorization: this.authHeader },
+      signal: AbortSignal.timeout(5_000),
+      redirect: "error",
+    });
     try {
-      const response = await fetch(`${baseUrl}${OPENCODE_HEALTH_PATH}`, {
-        headers: { Authorization: this.authHeader },
-        signal: AbortSignal.timeout(5_000),
-      });
+      let response = await get(protocol === "v2" ? OPENCODE_V2_HEALTH_PATH : OPENCODE_HEALTH_PATH);
+      // The first 2.0 releases use /api/health; later 2.0 releases moved readiness to /api/info.
+      const earlyV2 = this.options.pinnedVersion.startsWith("2.0.") && (
+        response.status === 404 || (response.ok && response.headers.get("content-type")?.startsWith("text/html") === true)
+      );
+      if (earlyV2) {
+        await response.body?.cancel();
+        response = await get(OPENCODE_V2_0_HEALTH_PATH);
+      }
       if (!response.ok) return { ok: false, version: null };
       const body = (await response.json()) as unknown;
       if (body === null || typeof body !== "object") return { ok: false, version: null };
       const record = body as Record<string, unknown>;
       const version = typeof record["version"] === "string" ? record["version"] : null;
-      return { ok: record["healthy"] !== false, version };
+      const ok = protocol === "v2"
+        ? version !== null && record["pid"] === this.pid && (!earlyV2 || record["healthy"] === true)
+        : record["healthy"] !== false;
+      return { ok, version };
     } catch {
       return { ok: false, version: null };
     }
@@ -670,6 +717,23 @@ export class OpenCodeWorker {
 function appendBounded(current: string, chunk: string): string {
   const next = `${current}${chunk}`;
   return next.length > MAX_CAPTURED_OUTPUT ? next.slice(-MAX_CAPTURED_OUTPUT) : next;
+}
+
+/** --stdio 报告整行 JSON。日志或尚未接收完整的片段不能作为服务地址。 */
+function stdioServerUrl(stdout: string): string | null {
+  const lines = stdout.split("\n");
+  lines.pop();
+  for (const line of lines) {
+    try {
+      const record: unknown = JSON.parse(line);
+      if (record !== null && typeof record === "object" && "url" in record && typeof record.url === "string") {
+        return record.url;
+      }
+    } catch {
+      // stdout 可能还有其它非 JSON 输出。
+    }
+  }
+  return null;
 }
 
 function assertExecutable(executable: string): void {

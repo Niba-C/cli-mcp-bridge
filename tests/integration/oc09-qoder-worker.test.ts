@@ -92,9 +92,7 @@ function denySink(): BackendEventSink {
   };
 }
 
-test("Qoder Write 续接隔离每轮审批，废弃上一轮调用编号", async (t) => {
-  if (!detectSeatbelt().available) { t.skip("需要可用的 Seatbelt"); return; }
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "oc10-qd-live-")));
+function makeNativeAdapter(root: string, keepSession = false) {
   const workspaceRoot = join(root, "workspace");
   const stateRoot = join(root, "state");
   mkdirSync(workspaceRoot);
@@ -104,8 +102,16 @@ test("Qoder Write 续接隔离每轮审批，废弃上一轮调用编号", async
   const adapter = new QoderAdapter({
     executable: fileURLToPath(new URL("../fixtures/oc09-fake-qoder-cli.mjs", import.meta.url)),
     stateRoot, workspaceRoot, sandboxProfile, serverEpoch: 1, authFile: null, authMode: "cli-login", sdkModuleId: FAKE_SDK,
-    nativeWritePreview: true, liveSessionPreview: { idleMs: 60_000 },
+    nativeWritePreview: true,
+    ...(keepSession ? { liveSessionPreview: { idleMs: 60_000 } } : {}),
   });
+  return { adapter, workspaceRoot, stateRoot };
+}
+
+test("Qoder Write 续接隔离每轮审批，废弃上一轮调用编号", async (t) => {
+  if (!detectSeatbelt().available) { t.skip("需要可用的 Seatbelt"); return; }
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "oc10-qd-live-")));
+  const { adapter, workspaceRoot } = makeNativeAdapter(root, true);
   const requests: BackendApprovalRequest[] = [];
   const sink: BackendEventSink = {
     ...denySink(),
@@ -133,6 +139,69 @@ test("Qoder Write 续接隔离每轮审批，废弃上一轮调用编号", async
   } finally {
     await adapter.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Qoder Edit 审批绑定执行前的参数和文件，并核对执行后的字节", async (t) => {
+  if (!detectSeatbelt().available) { t.skip("需要可用的 Seatbelt"); return; }
+  const baseline = "title=fixture\nstatus=draft\nnote=keep\n";
+  const externalChange = baseline + "local change\n";
+  for (const scenario of ["approved", "mismatched", "stale", "wrong-bytes"] as const) {
+    await t.test(scenario, async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "oc10-qd-edit-")));
+      const { adapter, workspaceRoot, stateRoot } = makeNativeAdapter(root);
+      const target = join(workspaceRoot, "status.txt");
+      writeFileSync(target, baseline);
+      const approvals: BackendApprovalRequest[] = [];
+      const events: BackendEvent[] = [];
+      try {
+        const outcome = await adapter.execute(spec(`SCENARIO:native-edit-${scenario}`), {
+          ...denySink(),
+          emit(event) { events.push(event); },
+          async requestApproval(request) {
+            approvals.push(request);
+            assert.equal(readFileSync(target, "utf8"), baseline);
+            if (scenario === "stale") writeFileSync(target, externalChange);
+            return { decision: "allow_once", actor: "operator" };
+          },
+        });
+        const captured = JSON.parse(readFileSync(join(stateRoot, "fake-qoder-sdk.json"), "utf8")) as {
+          canUseToolCalls: { tool: string; decision: { behavior?: string } }[];
+        };
+        const approved = scenario === "approved" || scenario === "wrong-bytes";
+        assert.deepEqual(captured.canUseToolCalls.map(({ tool, decision }) => [tool, decision.behavior]), [
+          ["Edit", approved ? "allow" : "deny"],
+        ]);
+        assert.equal(approvals.length, scenario === "mismatched" ? 0 : 1);
+        if (approvals[0] !== undefined) {
+          const request = approvals[0];
+          assert.equal(request.toolName, "Edit");
+          assert.equal(request.toolCallId, "tu_qd_edit_1");
+          assert.deepEqual(request.targetPaths, ["status.txt"]);
+          assert.deepEqual(JSON.parse(request.argumentsText), {
+            tool: "Edit", file_path: target, old_string: "status=draft", new_string: "status=ready", replace_all: false, matchCount: 1,
+          });
+        }
+        const after = readFileSync(target, "utf8");
+        if (scenario === "approved") {
+          assert.equal(outcome.kind, "completed");
+          assert.equal(after, baseline.replace("status=draft", "status=ready"));
+          assert.ok(events.some((event) => event.type === "policy" && event.audit.phase === "post_tool" &&
+            event.audit.toolName === "Edit" && event.audit.toolUseId === "tu_qd_edit_1"));
+        } else if (scenario === "wrong-bytes") {
+          assert.equal(outcome.kind, "failed");
+          assert.equal(after, baseline.replace("status=draft", "status=unexpected"));
+        } else if (scenario === "stale") {
+          assert.equal(outcome.error?.code, "APPROVAL_EXPIRED");
+          assert.equal(after, externalChange);
+        } else {
+          assert.equal(after, baseline);
+        }
+      } finally {
+        await adapter.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
   }
 });
 

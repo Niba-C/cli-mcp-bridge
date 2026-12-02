@@ -1,23 +1,23 @@
 import { CODEBUDDY_PINNED_CLI_VERSION } from "../../contracts/version.ts";
 import type { CbPolicyWire } from "./protocol.ts";
 
-export { prepareSdkNativeWrite as prepareCodebuddyNativeWrite } from "../native-write.ts";
+export { prepareSdkNativeEdit as prepareCodebuddyNativeEdit, prepareSdkNativeWrite as prepareCodebuddyNativeWrite } from "../native-write.ts";
 
-const NATIVE_TOOLS = ["Read", "Write"];
+const NATIVE_TOOLS = ["Read", "Write", "Edit"] as const;
 
 export const CODEBUDDY_NATIVE_WRITE_POLICY = {
   mode: "operator",
   // The CLI treats static file-edit denial as a shared permission family.
-  // The strict toolset and PreToolUse gate reject edits other than Write.
+  // The PreToolUse gate permits only the file mutations validated below.
   disallowedTools: ["Bash", "Agent", "Task"],
   auditHooks: true,
-  policyVersion: "oc10-native-write-v2:codebuddy:operator",
+  policyVersion: "oc10-native-write-v3:codebuddy:operator",
 } as const satisfies CbPolicyWire;
 
 const CODEBUDDY_NATIVE_DELETE_POLICY = {
   ...CODEBUDDY_NATIVE_WRITE_POLICY,
   disallowedTools: ["Agent", "Task"],
-  policyVersion: "oc10-native-delete-v1:codebuddy:operator",
+  policyVersion: "oc10-native-delete-v2:codebuddy:operator",
 } as const satisfies CbPolicyWire;
 
 export function codebuddyNativeFilePolicy(deleteEnabled: boolean): CbPolicyWire {
@@ -28,7 +28,7 @@ export function nativeWriteQueryOptions(writeEnabled = true, deleteEnabled = fal
   tools: string[];
   strictMcpConfig: true;
 } {
-  return { tools: ["Read", ...(writeEnabled ? ["Write"] : []), ...(deleteEnabled ? ["Bash"] : [])], strictMcpConfig: true };
+  return { tools: [...(writeEnabled ? NATIVE_TOOLS : ["Read"]), ...(deleteEnabled ? ["Bash"] : [])], strictMcpConfig: true };
 }
 
 export function confirmsCodebuddyNativeWritePolicy(message: Record<string, unknown>, expectedTools: readonly string[] = NATIVE_TOOLS): boolean {

@@ -23,18 +23,20 @@ Bridge local AI coding CLIs to MCP clients using your own accounts.
 
 ## 从源码安装
 
-目前提供源码安装，尚未发布 npm 包。取得仓库源码后，在项目目录运行：
+取得源码后，在项目目录安装锁定依赖并选择安装方式。
 
 ```sh
 node --version  # 要求 >=24.18.0 <25，验证基线为 24.18.0
 npm ci --ignore-scripts
-node bin/cli-mcp-bridge.mjs version
-node bin/cli-mcp-bridge.mjs tools list --json
+npm run install:local
 ```
 
-`--ignore-scripts` 避免依赖安装脚本下载额外运行时；本项目绑定用户已安装的官方 CLI。第三方包依赖由 npm 官方源安装，不随本仓库附带。还没有配置 CLI 时，上面两个查询也可运行。
+安装时任选一种。
 
-下文在项目目录使用 `node bin/cli-mcp-bridge.mjs`。可选执行 `npm link --ignore-scripts` 安装本机命令，之后使用 `cli-mcp-bridge`；`ocbridge`、`zbridge` 为兼容别名。
+- **管理面板** `npm run install:local -- panel`。在 macOS 14 或更新版本上使用 Swift 工具链构建，安装后从「应用程序」打开 **CLI MCP Bridge**。应用内含 Node 与桥接运行时。可用 `--applications-dir <目录>` 指定安装位置。
+- **命令行** `npm run install:local -- cli`。将运行时安装到 `~/.local/lib/cli-mcp-bridge`，将命令安装到 `~/.local/bin`。主命令是 `cli-mcp-bridge`，兼容别名为 `ocbridge` 和 `zbridge`。
+
+`--ignore-scripts` 跳过依赖安装脚本。选择任一种方式都需要自行安装和登录要使用的官方后端 CLI。下文使用的 `node bin/cli-mcp-bridge.mjs` 可直接从源码运行。
 
 ## 首次配置：以 Qoder 为例
 
@@ -80,6 +82,8 @@ node bin/cli-mcp-bridge.mjs status \
 启动后台不代表模型可用；第一次提交任务才会发起模型请求。配置其他后端、在线模型目录和审批，见 [使用说明](docs/USAGE.md)。
 
 ## 接入 MCP 客户端
+
+管理面板用户可在「配置」页的更多菜单中复制 MCP 启动参数。复制的参数指向当前应用包内的运行时和已选择的数据目录。
 
 在客户端的 stdio MCP 配置中添加以下条目，将三个绝对路径替换为本机实际值。配置键名按客户端要求调整。
 

@@ -39,6 +39,7 @@ import {
   confirmsCodebuddyNativeWritePolicy,
   describeCodebuddyNativeWritePolicy,
   nativeWriteQueryOptions,
+  prepareCodebuddyNativeEdit,
   prepareCodebuddyNativeWrite,
 } from "./native-write.ts";
 import { listProcessTable } from "../../core/proc.ts";
@@ -68,6 +69,7 @@ const nativePolicy = codebuddyNativeFilePolicy(allowNativeDelete);
 
 function prepareNativeChange(tool: unknown, input: unknown) {
   if (tool === "Write" && allowNativeWrite) return prepareCodebuddyNativeWrite(input, cwd!);
+  if (tool === "Edit" && allowNativeWrite) return prepareCodebuddyNativeEdit(input, cwd!);
   if (tool === "Bash" && allowNativeDelete) return prepareNativeDeleteCommand(input, cwd!);
   return null;
 }

@@ -8,6 +8,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -15,7 +16,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import {
@@ -44,6 +45,7 @@ import {
   QODER_ADAPTER_ID,
   QODER_PINNED_CLI_VERSION,
   isBackendId,
+  isSupportedOpencodeVersion,
   type BackendId,
 } from "../contracts/version.ts";
 import { backendEntryFingerprint, privateFileDigest, providerEntriesDigest } from "../core/config-fingerprint.ts";
@@ -70,11 +72,10 @@ const EXIT = {
 
 const PATH_FLAGS = ["config", "data-dir", "provider-config"];
 const BACKEND_KEYS = ["opencode", "codebuddy", "qoder"] as const;
-const PINNED_VERSION: Readonly<Record<BackendId, string>> = {
-  opencode: OPENCODE_PINNED_VERSION,
+const SDK_PINNED_VERSION = {
   codebuddy: CODEBUDDY_PINNED_CLI_VERSION,
   qoder: QODER_PINNED_CLI_VERSION,
-};
+} as const;
 const ADAPTER_ID: Readonly<Record<BackendId, string>> = {
   opencode: OPENCODE_ADAPTER_ID,
   codebuddy: CODEBUDDY_ADAPTER_ID,
@@ -381,12 +382,12 @@ function requireAbsoluteExecutable(path: string, label: string): string {
 }
 
 /** 只读取版本号，不进入交互；输出里的其它内容一律不打印。 */
-function observedCliVersion(executable: string, expected: string): string {
+function observedCliVersion(executable: string, env: NodeJS.ProcessEnv = process.env): string {
   const result = spawnSync(executable, ["--version"], {
     encoding: "utf8",
     timeout: 5_000,
     maxBuffer: 64 * 1024,
-    env: process.env,
+    env,
   });
   if (result.error !== undefined) {
     throw new ManagementError(EXIT.precondition, "CLI_VERSION_UNAVAILABLE", `无法运行 ${executable} --version: ${result.error.message}`);
@@ -395,18 +396,20 @@ function observedCliVersion(executable: string, expected: string): string {
     throw new ManagementError(EXIT.precondition, "CLI_VERSION_UNAVAILABLE", `${executable} --version 退出码 ${String(result.status)}`);
   }
   const text = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
-  const match = /(?:^|\D)(\d+\.\d+\.\d+)(?:\D|$)/.exec(text);
+  const match = /(?<![\w.+-])v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)(?![\w.+-])/.exec(text);
   const observed = match?.[1];
   if (observed === undefined) {
     throw new ManagementError(EXIT.precondition, "CLI_VERSION_UNKNOWN", `${executable} --version 未输出可识别的语义版本`);
   }
-  if (observed !== expected) {
-    throw new ManagementError(EXIT.precondition, "CLI_VERSION_MISMATCH", `${executable} 版本为 ${observed}，本适配器只支持 ${expected}`, {
-      expected,
-      observed,
-    });
-  }
   return observed;
+}
+
+function assertCliVersion(executable: string, observed: string, expected: string): void {
+  if (observed === expected) return;
+  throw new ManagementError(EXIT.precondition, "CLI_VERSION_MISMATCH", `${executable} 版本为 ${observed}，与锁定版本 ${expected} 不符`, {
+    expected,
+    observed,
+  });
 }
 
 interface CheckedExecutable {
@@ -416,7 +419,36 @@ interface CheckedExecutable {
 
 function checkedExecutable(raw: string, expected: string): CheckedExecutable {
   const path = requireAbsoluteExecutable(raw, "CLI 可执行文件");
-  return { path, version: observedCliVersion(path, expected) };
+  const version = observedCliVersion(path);
+  assertCliVersion(path, version, expected);
+  return { path, version };
+}
+
+function checkedOpencodeExecutable(raw: string, expected?: string): CheckedExecutable {
+  const path = requireAbsoluteExecutable(raw, "OpenCode 可执行文件");
+  // 新版 CLI 在输出 --version 前也会初始化本地日志。
+  const versionRoot = mkdtempSync(join(tmpdir(), "ocbridge-version-"));
+  try {
+    const version = observedCliVersion(path, {
+      ...process.env,
+      XDG_CONFIG_HOME: versionRoot,
+      XDG_CACHE_HOME: versionRoot,
+      XDG_DATA_HOME: versionRoot,
+      XDG_STATE_HOME: versionRoot,
+    });
+    if (expected !== undefined) {
+      assertCliVersion(path, version, expected);
+    } else if (!isSupportedOpencodeVersion(version)) {
+      throw new ManagementError(
+        EXIT.precondition, "CLI_VERSION_MISMATCH",
+        `${path} 版本为 ${version}，需要 OpenCode ${OPENCODE_PINNED_VERSION} 或 2.x.y 稳定版`,
+        { observed: version },
+      );
+    }
+    return { path, version };
+  } finally {
+    rmSync(versionRoot, { recursive: true, force: true });
+  }
 }
 
 interface SdkAuth {
@@ -518,7 +550,7 @@ function assertOpencodeReady(
   if (executableRaw === null || executableRaw === undefined) {
     throw new ManagementError(EXIT.precondition, "OPENCODE_EXECUTABLE_MISSING", "缺少 OpenCode 可执行文件；用 --opencode <绝对路径> 或 backends configure opencode --executable 指定");
   }
-  const executable = checkedExecutable(executableRaw, OPENCODE_PINNED_VERSION).path;
+  const executable = checkedOpencodeExecutable(executableRaw, entry.pinnedVersion).path;
   const providerRaw = optionalString(flags, "provider-config") ?? entry.providerConfigFile;
   if (providerRaw === null || providerRaw === undefined) {
     throw new ManagementError(EXIT.precondition, "PROVIDER_CONFIG_MISSING", "缺少 OpenCode 供应商配置文件；用 --provider-config <绝对路径> 或写入配置后再启动");
@@ -1313,7 +1345,7 @@ function buildConfiguredEntry(
     }
     const executableRaw = executableFlag ?? previous?.executable ?? null;
     if (executableRaw === null) throw new UsageError("首次配置 OpenCode 必须提供 --executable <绝对路径>");
-    const executable = checkedExecutable(executableRaw, OPENCODE_PINNED_VERSION);
+    const executable = checkedOpencodeExecutable(executableRaw, executableFlag === undefined ? previous?.pinnedVersion : undefined);
     const modelProfiles = (() => {
       if (previous !== undefined) return previous.modelProfiles;
       if (modelFlag === undefined) throw new UsageError("首次配置 OpenCode 必须提供 --model <providerID/modelID>");
@@ -1325,7 +1357,7 @@ function buildConfiguredEntry(
       entry: {
         adapter: OPENCODE_ADAPTER_ID,
         enabled: previous?.enabled ?? true,
-        pinnedVersion: OPENCODE_PINNED_VERSION,
+        pinnedVersion: executable.version,
         executable: executable.path,
         providerConfigFile: providerConfigFile ?? previous?.providerConfigFile ?? null,
         modelProfiles,
@@ -1340,7 +1372,7 @@ function buildConfiguredEntry(
   }
   const executableRaw = executableFlag ?? previous?.executable;
   if (executableRaw === undefined) throw new UsageError("首次配置该后端必须提供 --executable <绝对路径>");
-  const checked = checkedExecutable(executableRaw, PINNED_VERSION[id]);
+  const checked = checkedExecutable(executableRaw, SDK_PINNED_VERSION[id]);
   const auth = (() => {
     if (authFlag !== undefined) return policyAuth(id, authFlag, authFileFlag);
     if (authFileFlag !== undefined) throw new UsageError("--auth-file 需要同时提供 --auth credential-file");
@@ -1391,7 +1423,7 @@ function assertCompleteForEnable(id: BackendId, entry: BackendConfigEntry): void
     if (entry.executable === null) {
       throw new ManagementError(EXIT.precondition, "BACKEND_INCOMPLETE", "OpenCode 缺少 --executable；先执行 backends configure opencode");
     }
-    checkedExecutable(entry.executable, OPENCODE_PINNED_VERSION);
+    checkedOpencodeExecutable(entry.executable, entry.pinnedVersion);
     if (entry.providerConfigFile !== null) readProviderFile(entry.providerConfigFile);
     return;
   }
@@ -1641,11 +1673,13 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
   assertKnownFlags(flags, ["config", "data-dir", "online", "test-sdk-module"]);
   const loaded = requireDiskConfig(paths.config);
   const entry = requireBackendEntry(loaded, id as BackendId);
-  const executableRaw = entry.adapter === OPENCODE_ADAPTER_ID ? entry.executable : entry.executable;
+  const executableRaw = entry.executable;
   if (executableRaw === null) {
     throw new ManagementError(EXIT.precondition, "EXECUTABLE_MISSING", `后端 ${String(id)} 未记录可执行文件；先执行 backends configure`);
   }
-  const checked = checkedExecutable(executableRaw, entry.pinnedVersion);
+  const checked = entry.adapter === OPENCODE_ADAPTER_ID
+    ? checkedOpencodeExecutable(executableRaw, entry.pinnedVersion)
+    : checkedExecutable(executableRaw, entry.pinnedVersion);
   if (entry.adapter !== OPENCODE_ADAPTER_ID) assertAuthUsable(id as BackendId, entry.auth);
   if (flags["online"] === true) {
     if (entry.adapter === OPENCODE_ADAPTER_ID) {
@@ -2103,11 +2137,11 @@ async function modelsCommand(positional: readonly string[], flags: Flags): Promi
 
 // ---------------------------------------------------------------- config
 
-function sdkConfigTemplate(id: BackendId, executable: string, model: string, auth: AuthConfig): ProductConfig {
+function sdkConfigTemplate(id: keyof typeof SDK_PINNED_VERSION, executable: string, model: string, auth: AuthConfig): ProductConfig {
   const entry = {
     adapter: id === "codebuddy" ? CODEBUDDY_ADAPTER_ID : QODER_ADAPTER_ID,
     enabled: true,
-    pinnedVersion: PINNED_VERSION[id],
+    pinnedVersion: SDK_PINNED_VERSION[id],
     executable,
     auth,
     models: { default: model, allowed: [model] },

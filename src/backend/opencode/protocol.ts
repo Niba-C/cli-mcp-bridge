@@ -20,6 +20,11 @@ export const OPENCODE_API = {
   question: "/question",
 } as const;
 
+/** 2.0.4 introduced session forms and durable idle transcript records. */
+export function opencodeV2HasForms(version: string): boolean {
+  return version.startsWith("2.") && !/^2\.0\.[0-3]$/.test(version);
+}
+
 export function sessionPath(sessionId: string): string {
   return `/session/${encodeURIComponent(sessionId)}`;
 }
@@ -107,6 +112,9 @@ export interface OpencodeMessage {
   readonly inputTokens: number | null;
   readonly outputTokens: number | null;
   readonly parts: readonly OpencodePart[];
+  /** OpenCode 2.x transcript order and durable idle marker, when present. */
+  readonly transcriptIndex?: number;
+  readonly v2IdleOutcome?: "succeeded" | "failed" | "interrupted";
 }
 
 export interface ParsedMessages {
@@ -224,12 +232,15 @@ export function attributeRun(
         message.sessionId === input.sessionId,
     )
     .slice()
-    .sort((a, b) => (a.createdMs ?? 0) - (b.createdMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort((a, b) => a.transcriptIndex !== undefined && b.transcriptIndex !== undefined
+      ? a.transcriptIndex - b.transcriptIndex
+      : (a.createdMs ?? 0) - (b.createdMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return { user, ...(steering.length === 0 ? {} : { steering }), assistants, confirmed: true, conflict: false };
 }
 
 export interface ToolObservation {
   readonly callId: string;
+  readonly messageId?: string;
   readonly toolName: string;
   readonly state: OpencodeToolState;
 }
@@ -238,10 +249,14 @@ export interface ToolSummary {
   /** 仍可能产生副作用：pending／running／状态缺失都算未结束。 */
   readonly pending: boolean;
   readonly observations: readonly ToolObservation[];
-  /** 同一 callID 在多个 assistant 消息里重复出现时，以最后一次状态为准。 */
+  /** 同一工具调用重复出现时，以最后一次状态为准。 */
   readonly anyError: boolean;
   /** 存在状态缺失／无法识别的工具：证据不足，不能宣称工具已结束。 */
   readonly unconfirmed: boolean;
+}
+
+export function opencodeToolKey(callId: string, messageId?: string | null): string {
+  return messageId == null ? callId : JSON.stringify([messageId, callId]);
 }
 
 /**
@@ -258,8 +273,10 @@ export function collectTools(assistants: readonly OpencodeMessage[]): ToolSummar
       if (part.type !== "tool") continue;
       // 连 callID 都缺的坏 part 也要占位，避免被当成「没有工具」。
       const callId = part.callId ?? `part:${part.id}`;
-      byCall.set(callId, {
+      const messageId = message.transcriptIndex === undefined ? undefined : message.id;
+      byCall.set(opencodeToolKey(callId, messageId), {
         callId,
+        ...(messageId === undefined ? {} : { messageId }),
         toolName: part.toolName ?? "unknown",
         state: part.toolState,
       });
@@ -321,6 +338,11 @@ export interface RawPermissionRequest {
   readonly command: string | null;
   readonly diff: string | null;
   readonly filePath: string | null;
+  readonly filePreview?: {
+    readonly file: string;
+    readonly patch: string;
+    readonly status: "added" | "modified";
+  };
   readonly toolMessageId: string | null;
   readonly toolCallId: string | null;
 }
@@ -347,6 +369,11 @@ export function parsePermissionList(raw: unknown): ParsedPermissions {
       continue;
     }
     const metadata = asRecord(record["metadata"]);
+    const files = metadata?.["files"];
+    const file = Array.isArray(files) && files.length === 1 ? asRecord(files[0]) : null;
+    const filePath = str(file?.["file"]);
+    const patch = str(file?.["patch"]);
+    const status = file?.["status"];
     const tool = asRecord(record["tool"]);
     const rawPatterns = record["patterns"];
     const patterns = asArray(rawPatterns).map((value) => str(value)).filter((value): value is string => value !== null);
@@ -359,6 +386,8 @@ export function parsePermissionList(raw: unknown): ParsedPermissions {
       command: metadata === null ? null : str(metadata["command"]),
       diff: metadata === null ? null : str(metadata["diff"]),
       filePath: metadata === null ? null : str(metadata["filepath"]),
+      ...(filePath !== null && patch !== null && (status === "added" || status === "modified")
+        ? { filePreview: { file: filePath, patch, status } } : {}),
       toolMessageId: tool === null ? null : str(tool["messageID"]),
       toolCallId: tool === null ? null : str(tool["callID"]),
     });

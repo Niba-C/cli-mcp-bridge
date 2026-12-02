@@ -49,6 +49,10 @@ export type VoidResult = { readonly ok: true } | HttpFailure;
 export type MessagesResult = { readonly ok: true; readonly value: ParsedMessages } | HttpFailure;
 export type PermissionsResult = { readonly ok: true; readonly value: ParsedPermissions } | HttpFailure;
 export type StatusResult = { readonly ok: true; readonly value: SessionStatusKind } | HttpFailure;
+export type HealthResult = { readonly ok: true; readonly version: string | null; readonly healthy: boolean } | HttpFailure;
+export type PromptResult = { readonly ok: true; readonly status: number } | HttpFailure;
+export type QuestionsResult = { readonly ok: true; readonly value: readonly NativeQuestionRequest[] } | HttpFailure;
+export type AbortResult = { readonly ok: true; readonly acknowledged: boolean } | HttpFailure;
 
 function ok(http: HttpResult): http is Extract<HttpResult, { ok: true }> {
   return http.ok;
@@ -70,7 +74,7 @@ export class OpenCodeApi {
   }
 
   /** 健康检查：版本字段缺失时返回 null，由调用方按「无法证明版本」处理。 */
-  async health(): Promise<{ readonly ok: true; readonly version: string | null; readonly healthy: boolean } | HttpFailure> {
+  async health(): Promise<HealthResult> {
     const result = await this.http.requestJson(OPENCODE_API.health, { timeoutMs: 5_000 });
     if (!ok(result)) return failure(result);
     const record = result.body !== null && typeof result.body === "object" && !Array.isArray(result.body)
@@ -149,7 +153,7 @@ export class OpenCodeApi {
    * 提交任务。返回 2xx 只表示受理：204 没有任何执行证据，
    * 必须再靠历史消息确认（技术规格 §3）。
    */
-  async promptAsync(sessionId: string, input: PromptInput): Promise<{ readonly ok: true; readonly status: number } | HttpFailure> {
+  async promptAsync(sessionId: string, input: PromptInput): Promise<PromptResult> {
     const result = await this.http.requestJson(promptAsyncPath(sessionId), {
       method: "POST",
       write: true,
@@ -190,7 +194,7 @@ export class OpenCodeApi {
     return { ok: false, kind: "unknown", status: result.status, body: null, message: "追加消息回执无法确认" };
   }
 
-  async questions(): Promise<{ readonly ok: true; readonly value: readonly NativeQuestionRequest[] } | HttpFailure> {
+  async questions(_sessionId?: string): Promise<QuestionsResult> {
     const result = await this.http.requestJson(OPENCODE_API.question);
     if (!result.ok) return result;
     const requests = parseQuestions(result.body);
@@ -199,7 +203,7 @@ export class OpenCodeApi {
       : { ok: true, value: requests };
   }
 
-  async replyQuestion(requestId: string, answers: readonly (readonly string[])[], timeoutMs: number): Promise<VoidResult> {
+  async replyQuestion(requestId: string, answers: readonly (readonly string[])[], timeoutMs: number, _sessionId?: string): Promise<VoidResult> {
     const result = await this.http.requestJson(questionReplyPath(requestId), {
       method: "POST", write: true, timeoutMs, body: { answers },
     });
@@ -214,7 +218,7 @@ export class OpenCodeApi {
     return { ok: true, value: parsePermissionList(result.body) };
   }
 
-  async replyPermission(requestId: string, reply: "once" | "reject"): Promise<VoidResult> {
+  async replyPermission(requestId: string, reply: "once" | "reject", _sessionId?: string): Promise<VoidResult> {
     const result = await this.http.requestJson(permissionReplyPath(requestId), {
       method: "POST",
       write: true,
@@ -224,7 +228,7 @@ export class OpenCodeApi {
     return { ok: true };
   }
 
-  async abort(sessionId: string): Promise<{ readonly ok: true; readonly acknowledged: boolean } | HttpFailure> {
+  async abort(sessionId: string, _messageIds?: ReadonlySet<string>): Promise<AbortResult> {
     const result = await this.http.requestJson(abortPath(sessionId), { method: "POST", write: true });
     if (!ok(result)) return failure(result);
     return { ok: true, acknowledged: result.body !== false };

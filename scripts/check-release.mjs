@@ -38,6 +38,14 @@ for (const { full, rel } of files) {
       /(?:-auth|token|credential)\.json$/i.test(name) ||
       (/(?:provider|secret).*\.json$/i.test(name) && !name.endsWith('.example.json'))) report(rel, 'private or generated file');
   const data = fs.readFileSync(full);
+  if (rel === path.join('panel', 'Assets', 'AppIcon.png')) {
+    const png = Buffer.from('89504e470d0a1a0a', 'hex');
+    if (data.length < 33 || !data.subarray(0, 8).equals(png) ||
+        data.toString('ascii', 12, 16) !== 'IHDR' || data.readUInt32BE(16) !== 1024 || data.readUInt32BE(20) !== 1024) {
+      report(rel, 'expected a 1024×1024 app icon PNG');
+    }
+    continue;
+  }
   if (data.includes(0)) { report(rel, 'unexpected binary file'); continue; }
   const content = data.toString('utf8');
   // The source must not contain the current operator's real home directory.

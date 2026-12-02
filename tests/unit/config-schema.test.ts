@@ -8,6 +8,7 @@ import {
   OPENCODE_ADAPTER_ID,
   OPENCODE_PINNED_VERSION,
   QODER_PINNED_CLI_VERSION,
+  opencodeProtocol,
 } from "../../src/contracts/version.ts";
 
 function withConfig(mutate: (config: Record<string, unknown>) => void): unknown {
@@ -120,6 +121,7 @@ test("v2 配置在内存中规范化为仅含 opencode 的 v3 表达，不改写
     assert.equal(opencode.modelProfiles["default"]!.modelID, "MiniMax-M3.1-Flash");
     assert.ok(!("codebuddy" in result.config.backends));
   }
+  assert.equal(validateConfigObject({ ...v2, backend: { ...v2.backend, pinnedVersion: "2.4.3" } }).ok, false);
 });
 
 test("OpenCode 写入预览要求在 v3 工作区显式登记 edit 并启用隔离", () => {
@@ -477,12 +479,24 @@ test("HTTP 只允许 loopback 绑定", () => {
   if (!result.ok) assert.ok(result.issues.some((issue) => issue.includes("loopback")));
 });
 
-test("OpenCode 版本必须与基线完全一致，不接受范围或未验证版本", () => {
-  for (const pinnedVersion of ["^1.18.32", "~1.18.32", "1.18.33", "1.19.0", "latest"]) {
+test("v3 配置接受精确的 OpenCode V1 基线和 V2 稳定版", () => {
+  for (const [pinnedVersion, protocol] of [["1.18.32", "v1"], ["2.0.0", "v2"], ["2.4.3", "v2"], ["2.10.15", "v2"]] as const) {
+    const result = validateConfigObject(withConfig((config) => {
+      opencodeOf(config)["pinnedVersion"] = pinnedVersion;
+    }));
+    assert.ok(result.ok, pinnedVersion);
+    assert.equal(result.config.backends.opencode?.pinnedVersion, pinnedVersion);
+    assert.equal(opencodeProtocol(pinnedVersion), protocol);
+  }
+  for (const pinnedVersion of [
+    "^1.18.32", "~1.18.32", "1.18.33", "1.19.0", "latest", "^2.4.3",
+    "2.4.3-rc.1", "2.4.3+build", "2.04.3", "2.4.03", "v2.4.3", "2.4.3\n", "3.0.0",
+  ]) {
     const result = validateConfigObject(withConfig((config) => {
       opencodeOf(config)["pinnedVersion"] = pinnedVersion;
     }));
     assert.equal(result.ok, false, `pinnedVersion=${pinnedVersion} 应被拒绝`);
+    assert.equal(opencodeProtocol(pinnedVersion), null);
   }
 });
 

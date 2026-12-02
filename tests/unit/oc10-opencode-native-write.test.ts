@@ -9,6 +9,7 @@ import { OpenCodeApi } from "../../src/backend/opencode/client.ts";
 import { OpencodeHttpClient } from "../../src/backend/opencode/http.ts";
 import { buildControlledConfig, permissionRules } from "../../src/backend/opencode/profile.ts";
 import { parseMessageList, parsePermissionList } from "../../src/backend/opencode/protocol.ts";
+import { OpenCodeV2Api } from "../../src/backend/opencode/v2-client.ts";
 import { buildWorkerEnv } from "../../src/backend/opencode/worker.ts";
 import type { BackendApprovalRequest, BackendEventSink } from "../../src/contracts/backend.ts";
 import { newId } from "../../src/contracts/ids.ts";
@@ -274,4 +275,80 @@ test("strict coordinator leaves non-write tools out of the operator queue and do
   const staleBaseline = await new ApprovalCoordinator().process([request(permission(file))], context, api, sink, Date.now);
   assert.equal(staleBaseline.kind, "channel_lost");
   assert.deepEqual(replies, ['{"reply":"reject"}', '{"reply":"once"}', '{"reply":"once"}']);
+});
+
+test("OpenCode 2.x once is bound to the exact file diff, call and current baseline", async (t) => {
+  const { root, file } = fixture(t);
+  const path = "approved.txt";
+  const input = { path, oldString: "draft", newString: "ready", replaceAll: true };
+  const before = "status=draft\nnote=keep\nstatus=draft\n";
+  const after = before.replaceAll("draft", "ready");
+  writeFileSync(file, before);
+  const headers = `Index: ${path}\n${"=".repeat(67)}\n--- ${path}\n+++ ${path}\n`;
+  const patch = headers + "@@ -1,3 +1,3 @@\n-status=draft\n+status=ready\n note=keep\n-status=draft\n+status=ready\n";
+  const preview = { file: path, patch, status: "modified" };
+  const permission = {
+    id: PERMISSION, sessionID: SESSION, action: "edit", resources: [path],
+    source: { type: "tool", messageID: ASSISTANT, id: CALL }, metadata: { files: [preview] },
+  };
+  let current = permission;
+  const replies: { path: string; body: unknown }[] = [];
+  const api = new OpenCodeV2Api(new OpencodeHttpClient({
+    baseUrl: "http://fake-opencode.invalid", authorization: "offline-test",
+    fetchImpl: async (url, init) => {
+      const endpoint = new URL(String(url)).pathname;
+      if (endpoint === "/api/permission/request") return Response.json({ data: [current] });
+      if (endpoint.endsWith("/message")) return Response.json({ data: [
+        { id: ASSISTANT, type: "assistant", time: { created: 2 },
+          content: [{ id: CALL, name: "edit", type: "tool", state: { status: "running", input } }] },
+        { id: USER, type: "user", time: { created: 1 }, text: "example" },
+      ] });
+      replies.push({ path: endpoint, body: JSON.parse(String(init?.body)) });
+      return new Response(null, { status: 204 });
+    },
+  }), "2.4.3", true);
+  const transcript = await api.messages(SESSION);
+  const listed = await api.permissions();
+  assert.ok(transcript.ok && listed.ok);
+  const item = listed.value.requests[0]!;
+  const strict = {
+    protocol: "v2" as const, allowNativeWrite: true, workspaceRoot: root,
+    assistants: transcript.value.messages, userMessageId: USER, isStopping: () => false,
+  };
+  const context: ApprovalContext = {
+    runId: newId("run", "00000000-0000-4000-8000-0000000000a1"),
+    attemptId: "att_test", serverEpoch: 1, sessionId: SESSION,
+    deadlineMs: Date.now() + 30_000, approvalTimeoutMs: 5_000,
+    ownsMessage: (id) => id === ASSISTANT, strictNativeWrite: strict,
+  };
+  const ready = prepareNativeWriteApproval(item, strict.assistants, root, strict);
+  assert.ok(ready.kind === "ready");
+  assert.deepEqual(JSON.parse(ready.argumentsText), {
+    tool: "edit", filePath: file, oldString: input.oldString, newString: input.newString, replaceAll: true, matchCount: 2,
+  });
+  assert.equal(prepareNativeWriteApproval(item, strict.assistants, root, { ...strict, allowNativeWrite: false }).kind, "denied");
+  for (const mismatch of [
+    { patterns: [path, "other.txt"] },
+    { filePreview: undefined },
+    { filePreview: { ...item.filePreview!, file: "other.txt" } },
+    { filePreview: { ...item.filePreview!, patch: patch.replace("+status=ready", "+status=other") } },
+    { filePreview: { ...item.filePreview!, patch: patch + patch } },
+  ]) {
+    assert.equal(prepareNativeWriteApproval({ ...item, ...mismatch }, strict.assistants, root, strict).kind, "denied");
+  }
+  let beforeDecision = () => {};
+  const sink: BackendEventSink = {
+    emit() {}, requestInput: async () => "unsupported",
+    requestApproval: async () => { beforeDecision(); return { decision: "allow_once", actor: "operator" }; },
+  };
+  const process = () => new ApprovalCoordinator().process([item], context, api, sink, Date.now);
+  assert.equal((await process()).kind, "allowed");
+  assert.deepEqual(replies, [{ path: `/api/session/${SESSION}/permission/${PERMISSION}/reply`, body: { decision: "once" } }]);
+
+  beforeDecision = () => { writeFileSync(file, after); };
+  assert.equal((await process()).kind, "channel_lost");
+  writeFileSync(file, before);
+  beforeDecision = () => { current = { ...permission, metadata: { files: [{ ...preview, patch: patch + patch }] } }; };
+  assert.equal((await process()).kind, "channel_lost");
+  assert.equal(replies.length, 1);
 });

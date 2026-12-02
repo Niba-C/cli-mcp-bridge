@@ -43,7 +43,7 @@ export interface HttpClientOptions {
 }
 
 export interface RequestOptions {
-  readonly method?: "GET" | "POST";
+  readonly method?: "GET" | "POST" | "DELETE";
   readonly body?: unknown;
   readonly timeoutMs?: number;
   /** 写请求：非 2xx 一律按 rejected/unknown 处理，由调用方决定是否 unknown。 */

@@ -57,7 +57,7 @@ function streamQuery(prompt, options) {
   return {
     async interrupt() { return []; },
     async *[Symbol.asyncIterator]() {
-      yield { type: "system", subtype: "init", session_id, tools: ["Read", "Write"] };
+      yield { type: "system", subtype: "init", session_id, tools: options.tools };
       let previous = null;
       for await (const input of prompt) {
         if (options.abortController.signal.aborted) return;
@@ -186,7 +186,7 @@ function query(params) {
           qodercli_version: "1.1.78-fake",
           protocol_version: "1",
           model: captured.model ?? "fake-qoder-model",
-          tools: ["Read", "Write"],
+          tools: options.tools ?? ["Read", "Write"],
         };
         if (prompt.includes("SCENARIO:iterate-throw")) {
           throw new Error("fake 迭代异常");
@@ -221,17 +221,44 @@ function query(params) {
           const matchers = options.hooks?.[name];
           const toolUseId = toolUseIdOverride ?? input.tool_use_id;
           captured.hookInputs.push({ name, tool: input.tool_name ?? null, toolUseId: toolUseId ?? null });
+          let output;
           if (!Array.isArray(matchers)) {
             persist();
             return;
           }
           for (const matcher of matchers) {
             for (const hook of matcher.hooks ?? []) {
-              await hook(input, toolUseId, { signal: abortSignal ?? new AbortController().signal });
+              output = await hook(input, toolUseId, { signal: abortSignal ?? new AbortController().signal });
             }
           }
           persist();
+          return output;
         };
+        if (prompt.includes("SCENARIO:native-edit")) {
+          if (!options.tools.includes("Edit") || options.disallowedTools.includes("Edit")) throw new Error("Edit 工具未启用");
+          const id = "tu_qd_edit_1";
+          const session_id = "qd-fake-session";
+          const tool_input = { file_path: "status.txt", old_string: "status=draft", new_string: "status=ready" };
+          const tool = { session_id, tool_name: "Edit", tool_input, tool_use_id: id };
+          const preflight = await fireHook("PreToolUse", { ...tool, hook_event_name: "PreToolUse" });
+          if (preflight?.hookSpecificOutput?.permissionDecision !== "ask") throw new Error("Edit 必须逐次询问");
+          const callbackInput = prompt.includes("SCENARIO:native-edit-mismatched")
+            ? { ...tool_input, new_string: "status=unapproved" }
+            : tool_input;
+          const decision = await options.canUseTool("Edit", callbackInput, { toolUseID: id, signal: abortSignal });
+          captured.canUseToolCalls.push({ tool: "Edit", decision });
+          if (decision.behavior === "allow") {
+            const approved = decision.updatedInput;
+            const before = fs.readFileSync(approved.file_path, "utf8");
+            const replacement = prompt.includes("SCENARIO:native-edit-wrong-bytes") ? "status=unexpected" : approved.new_string;
+            fs.writeFileSync(approved.file_path, before.replace(approved.old_string, () => replacement));
+            await fireHook("PostToolUse", {
+              ...tool, hook_event_name: "PostToolUse", tool_input: approved,
+              tool_response: { success: true, file_path: approved.file_path },
+            });
+          }
+          persist();
+        }
         if (prompt.includes("SCENARIO:policy-auto")) {
           // 平台 auto：不调 canUseTool，只触发 hooks，工具执行成功（01B 实测形态）。
           await fireHook("PreToolUse", {

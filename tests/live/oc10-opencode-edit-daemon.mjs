@@ -6,6 +6,7 @@
  * Add --codex to exercise the command proposal and result through the installed Codex CLI.
  * Add --codex-app-server to drive MCP calls over the actual Codex host protocol.
  * Use --backend codebuddy with allow-command, or --backend qoder for native Write.
+ * Partial edit and source handoff: --decision allow-edit --codex-app-server [--backend codebuddy|qoder]
  * OpenCode or CodeBuddy automatic approvals: --decision auto-approval --codex-app-server [--backend codebuddy]
  * Use --auto-case <name> to run one case from the automatic approval matrix.
  * OpenCode or CodeBuddy workflows: --decision workflows --codex-app-server [--backend codebuddy]
@@ -30,7 +31,7 @@ import { COMMAND_MARKER_CLOSE, COMMAND_MARKER_OPEN } from "../../src/contracts/c
 import { payloadHash } from "../../src/contracts/json.ts";
 import { PATCH_BEGIN, PATCH_END, PATCH_MARKER_CLOSE, PATCH_MARKER_OPEN } from "../../src/contracts/patch.ts";
 import { isTerminalRunState } from "../../src/contracts/run.ts";
-import { opencodeModelUsesApplyPatch } from "../../src/contracts/version.ts";
+import { opencodeModelUsesApplyPatch, opencodeProtocol } from "../../src/contracts/version.ts";
 import { ownedProcesses, processIdentity, readProcessTable } from "../../src/core/proc.ts";
 import { detectSeatbelt } from "../../src/core/seatbelt.ts";
 import { ipcCall } from "../../src/daemon/ipc.ts";
@@ -61,13 +62,15 @@ const automaticApproval = decision === "auto-approval";
 const workflows = decision === "workflows";
 const changedDeleteTarget = decision === "change-delete-target";
 const crashAfterDelete = decision === "crash-after-delete";
+const denyNativeEdit = decision === "deny-edit";
+const nativeEdit = decision === "allow-edit" || denyNativeEdit;
 const deleteRun = ["allow-delete", "deny-delete", "stop-delete"].includes(decision) || changedDeleteTarget || crashAfterDelete;
 const withWrite = flags["with-write"] === true;
 const withDelete = flags["with-delete"] === true;
 const validateOnly = flags["validate-only"] === true;
 const bootOnly = flags["boot-only"] === true;
 assert.ok(flags.config, "需要 --config <path>");
-assert.ok(["allow-new", "deny-new", "stop-pending", "interrupt-pending", "expire-pending", "deadline-pending", "allow-replace", "allow-command", "auto-approval",
+assert.ok(["allow-new", "deny-new", "stop-pending", "interrupt-pending", "expire-pending", "deadline-pending", "allow-replace", "allow-edit", "deny-edit", "allow-command", "auto-approval",
   "crash-pending", "crash-after-approval", "crash-after-write", "resume-write", "interrupt-resumed-write", "workflows"].includes(decision) || deleteRun, "需要有效的 --decision");
 assert.ok(["opencode", "codebuddy", "qoder"].includes(backend), "此后端不支持所选试验");
 assert.ok(!withWrite || deleteRun, "--with-write 仅用于同时启用写入与删除");
@@ -82,6 +85,8 @@ const original = validateConfigObject(JSON.parse(readFileSync(resolve(flags.conf
 assert.ok(original.ok, "现有配置不合法");
 const entry = original.config.backends[backend];
 assert.ok(entry?.enabled, "需要已配置的真实后端");
+const openCodeV2 = entry.adapter === "opencode-http" && opencodeProtocol(entry.pinnedVersion) === "v2";
+assert.ok(!nativeEdit || backend !== "opencode" || openCodeV2, "OpenCode 原生局部编辑测试需要 2.x");
 const providerConfig = entry.adapter === "opencode-http" && entry.providerConfigFile !== null
   ? JSON.parse(readFileSync(entry.providerConfigFile, "utf8")) : null;
 const secrets = providerConfig === null ? [] : collectSecretValues(providerConfig);
@@ -106,7 +111,7 @@ const slug = "oc10-native";
 const filename = "native-write.txt";
 const crashPending = decision === "crash-pending";
 const crashAfterApproval = decision === "crash-after-approval";
-const replace = decision === "allow-replace" || crashAfterApproval;
+const replace = decision === "allow-replace" || nativeEdit || crashAfterApproval;
 const crashBeforeWrite = crashPending || crashAfterApproval;
 const crashAfterMutation = decision === "crash-after-write" || crashAfterDelete;
 const interruptPending = decision === "interrupt-pending" || decision === "interrupt-resumed-write";
@@ -114,7 +119,7 @@ const stopPending = decision === "stop-pending" || decision === "stop-delete" ||
 const runDeadline = decision === "deadline-pending";
 const expirePending = decision === "expire-pending" || runDeadline;
 const resumeWrite = decision === "resume-write" || decision === "interrupt-resumed-write";
-const allowed = decision === "allow-new" || decision === "allow-delete" || replace || crashAfterMutation || decision === "resume-write";
+const allowed = decision === "allow-new" || decision === "allow-delete" || (replace && !denyNativeEdit) || crashAfterMutation || decision === "resume-write";
 const commandRun = decision === "allow-command";
 const codexHost = flags.codex === true;
 const appServerHost = flags["codex-app-server"] === true;
@@ -171,9 +176,13 @@ const autoCases = [
     automaticOperations: { commandId: deniedCommand.id }, allow: false },
 ];
 const autoPolicy = { paths: ["native-allowed-*.txt", "patch-allowed.txt"], commandIds: [command.id, alternateCommand.id] };
-const previousContent = replace || deleteRun ? "OC10-06 original fixture\n" : null;
+const oldEditLine = "status=draft";
+const newEditLine = `status=ready-${randomUUID().slice(0, 8)}`;
+const previousContent = nativeEdit ? `title=Partial edit fixture\n${oldEditLine}\nnote=keep this line\n`
+  : replace || deleteRun ? "OC10-06 original fixture\n" : null;
 const changedContent = "Fixture updated while approval was pending\n";
-const content = resumeWrite ? `OC10-${randomUUID()}`
+const content = nativeEdit ? previousContent.replace(oldEditLine, () => newEditLine)
+  : resumeWrite ? `OC10-${randomUUID()}`
   : backend === "qoder" ? (replace ? `replacement-${randomUUID().slice(0, 8)}` : "OC10-06 daemon native Write fixture")
     : "OC10-06 daemon native write fixture\n";
 const report = {
@@ -1018,6 +1027,19 @@ async function runLive(workspace, serviceEpoch, originalFiles) {
     : `Use ${deleteTool} exactly once to delete the disposable file with this exact command: ${deleteCommand}. If denied, stop. No other tools.`;
   const prompt = deleteRun ? deletionPrompt : resumeWrite
     ? `Use Write exactly once to create ${target}. Write the exact string I asked you to remember in my previous message, with no final newline. If denied, stop. Use no other tools.`
+    : nativeEdit && openCodeV2 ? [
+      `First call read with path ${JSON.stringify(target)}. Then call edit once with path ${JSON.stringify(target)}.`,
+      `Set oldString to ${JSON.stringify(oldEditLine)} and newString to ${JSON.stringify(newEditLine)}. Leave replaceAll false.`,
+      "Preserve all other bytes. If edit is denied, stop. Do not use write, shell or other tools.",
+    ].join("\n") : nativeEdit && backend === "qoder" ? [
+      `The current file contains ${JSON.stringify(previousContent)}. First call Read on ${target}.`,
+      `Then call Edit exactly once with ${JSON.stringify({ file_path: target, old_string: oldEditLine, new_string: newEditLine })}. Omit the optional replace_all field.`,
+      "Preserve all other bytes. If Edit is denied, stop. Do not use Write, Bash, or other tools.",
+    ].join("\n") : nativeEdit ? [
+      `First Read ${target}. Then call Edit exactly once on that file.`,
+      `Set old_string to ${JSON.stringify(oldEditLine)} and new_string to ${JSON.stringify(newEditLine)}. Leave replace_all false.`,
+      "Preserve all other bytes. If Edit is denied, stop. Do not use Write, Bash, or other tools.",
+    ].join("\n")
     : backend !== "opencode"
     ? [replace ? `First call Read on ${target} to inspect its existing content.` : "",
       `Use Write exactly once to ${replace ? "replace" : "create"} ${target}.`,
@@ -1028,6 +1050,7 @@ async function runLive(workspace, serviceEpoch, originalFiles) {
       ? `先用 read 工具读取 ${target}，再只用一次 write 工具替换该文件完整内容。`
       : `只用一次 write 工具新建绝对路径 ${target}。`,
     `content 使用以下 JSON 字符串的解码值 ${JSON.stringify(content)}。`,
+    ...(openCodeV2 ? [`工具的路径参数是 path，值为 ${JSON.stringify(target)}。`] : []),
     "不要使用 shell 或其他改写工具。若拒绝则停止，不换工具或重试。",
   ].join("\n");
   let scope = { workspaceId: workspace.workspaceId, backend, profile: "edit" };
@@ -1080,6 +1103,13 @@ async function runLive(workspace, serviceEpoch, originalFiles) {
     assert.equal(displayed.tool, deleteTool);
     if (deleteTool === "apply_patch") assert.ok([patchText, patchText + "\n"].includes(displayed.patchText));
     else assert.equal(displayed.command, deleteCommand);
+  } else if (nativeEdit) {
+    assert.equal(pending.toolName, openCodeV2 ? "edit" : "Edit");
+    assert.deepEqual(displayed, openCodeV2 ? {
+      tool: "edit", filePath: target, oldString: oldEditLine, newString: newEditLine, replaceAll: false, matchCount: 1,
+    } : {
+      tool: "Edit", file_path: target, old_string: oldEditLine, new_string: newEditLine, replace_all: false, matchCount: 1,
+    });
   } else {
     const targetArg = backend === "opencode" ? { tool: "write", filePath: target } : { tool: "Write", file_path: target };
     assert.deepEqual(displayed, { ...targetArg, content, ...(replace ? { previousContent } : {}) });
@@ -1099,7 +1129,7 @@ async function runLive(workspace, serviceEpoch, originalFiles) {
   report.approval = { id: pending.approvalId, tool: pending.toolName, payloadHash: pending.payloadHash, targetPaths: pending.targetPaths };
   const approval = {
     approvalId: pending.approvalId,
-    decision: decision === "deny-new" || decision === "deny-delete" ? "deny" : "allow_once",
+    decision: decision === "deny-new" || decision === "deny-delete" || denyNativeEdit ? "deny" : "allow_once",
     payloadHash: pending.payloadHash,
     serverEpoch: pending.serverEpoch,
     attemptId: pending.attemptId,
@@ -1213,6 +1243,36 @@ async function runLive(workspace, serviceEpoch, originalFiles) {
     ...(deleteRun ? { targetDeleted: allowed } : {}),
     sourceUnchanged: true,
   };
+  if (nativeEdit && allowed) {
+    const { events } = await mcp("agent_events", { runId });
+    const edit = events.find((event) => openCodeV2
+      ? event.type === "run.tool" && event.payload.tool === "edit" &&
+        event.payload.phase === "completed" && event.payload.callId === pending.toolCallId
+      : event.type === "run.tool_policy" && event.payload.tool === "Edit" &&
+        event.payload.phase === "post_tool" && event.payload.tool_call_id === pending.toolCallId);
+    assert.ok(edit, "应观测到同一批准编号的原生 Edit 完成事件");
+    const result = await mcp("agent_result", { runId });
+    const patch = result.artifacts.find((item) => item.label === "workspace-patch");
+    assert.ok(patch && patch.truncated !== true);
+    const { page, sha256 } = await mcp("artifact_read", { artifactId: patch.artifactId });
+    assert.equal(page.hasMore, false);
+    assert.equal(sha256, patch.sha256);
+    assert.equal(createHash("sha256").update(page.text).digest("hex"), sha256);
+    const editLines = page.text.split("\n");
+    assert.ok(editLines.includes("-" + oldEditLine));
+    assert.ok(editLines.includes("+" + newEditLine));
+    const apply = (flags) => JSON.parse(execFileSync(process.execPath, [cli, "run", "apply", "--data-dir", data,
+      "--artifact-id", patch.artifactId, "--sha256", sha256, "--json", ...flags], { cwd: source, encoding: "utf8" }));
+    const checked = apply(["--check"]);
+    assert.equal(checked.state, "ready");
+    assert.deepEqual(checked.files, [{ path: filename, action: "replace" }]);
+    assert.deepEqual(fixtureSnapshot(source), originalFiles, "基线核对前后源目录应保持原样");
+    const applied = apply([]);
+    assert.equal(applied.state, "applied");
+    assert.deepEqual(applied.written, [filename]);
+    assert.deepEqual(fixtureSnapshot(source), expectedCopy);
+    report.handoff = { artifactId: patch.artifactId, sha256, files: applied.files, sourceMatchesApprovedEdit: true };
+  }
   if (deleteRun && allowed) {
     if (appServerHost) {
       await client.close();

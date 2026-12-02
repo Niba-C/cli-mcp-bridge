@@ -6,7 +6,7 @@
 |---|---|---|---|
 | CodeBuddy | 2.173.0 | `@tencent-ai/agent-sdk` 0.3.291 | CLI 已登录 |
 | Qoder | 1.1.78 | `@qoder-ai/qoder-agent-sdk` 1.0.56 | CLI 已登录 / 本人 PAT 文件 |
-| OpenCode | 1.18.32 | HTTP/SSE 适配层，无 OpenCode SDK 依赖 | 用户私有 provider 配置 |
+| OpenCode | 1.18.32、稳定版 2.x.y | HTTP/SSE 适配层，无 OpenCode SDK 依赖 | 用户私有 provider 配置 |
 
 宿主运行时验证基线：macOS、Node.js 24.18.0。依赖版本由 `package-lock.json` 固定。Windows 的进程管理及 IPC 不适用，Linux 尚未验收，因此当前不声明跨平台支持。
 
@@ -16,11 +16,13 @@ Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置
 
 ## OpenCode
 
-适配目标是 OpenCode 1.18.32 的 HTTP/SSE 接口，基于该版本 `/doc` 返回的 OpenAPI 1.0.0 形状实现。同轮追加通过 `noReply` 消息交给原生循环，事实回答走 `/question/{requestID}/reply`。 [锁定版本 SDK 类型](https://github.com/anomalyco/opencode/blob/v1.18.32/packages/sdk/js/src/v2/gen/types.gen.ts)
+通过 `backends configure opencode --executable /absolute/path/to/opencode` 记录已安装的准确版本。1.18.32 使用其 HTTP/SSE 路由，2.x 使用相应的 `/api` 路由。会话须在同一代协议下续接。已通过 1.18.32、2.0.0、2.1.0 和 2.4.3 的本机 MCP 读取与重启续接验证。 [OpenCode 2.x 迁移说明](https://opencode.ai/docs/migrate-v1/#server-api-and-clients)
 
 ## 审批与协作
 
 单文件变更和测试命令在 macOS Seatbelt 工作副本中执行。OpenCode 使用本地 operator 或工作区规则。CodeBuddy 单文件变更使用 SDK 的执行前回调，本地工作区规则可自动决定。Qoder 的可选 `platform_auto` 用于 `review`，其允许与拒绝来自平台。Qoder 的隔离写入仍使用本地人工审批。
+
+开启原生写入预览后，OpenCode 2.x、CodeBuddy 和 Qoder 可以在审批中展示 UTF-8 文本的精确局部替换。OpenCode 2.x 的删除可通过受控补丁交付。OpenCode 2.4.3 和 Qoder 1.1.78 已用真实模型验证放行、拒绝及补丁交付。CodeBuddy 2.173.0 通过了局部编辑和补丁交付回归。
 
 ## 历史实测与本轮验证
 

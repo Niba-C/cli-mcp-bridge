@@ -94,6 +94,15 @@ test("run start 拒绝自动补丁标志的值和非法登记命令 ID", () => {
   assert.match(invalidCommand.stderr, /--auto-command 需要合法的登记命令 ID/);
 });
 
+test("run start 拒绝非法的编辑模式", () => {
+  const result = cli([
+    "run", "start", "--data-dir", workDir, "--workspace", "main", "--prompt", "edit",
+    "--client-request-id", "req-edit-profile", "--profile", "write-all",
+  ]);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /--profile 只接受 review\|edit/);
+});
+
 test("未知场景是用法错误（exit 2），不是内部错误", () => {
   const { status, stderr } = cli(["fake", "run", "--scenario", "nope"]);
   assert.equal(status, 2);

@@ -11,8 +11,9 @@
  */
 import type { BackendPolicyProfile, ModelSelection } from "../../contracts/backend.ts";
 import { ZBridgeError } from "../../contracts/errors.ts";
-import { OPENCODE_PINNED_VERSION } from "../../contracts/version.ts";
+import { OPENCODE_PINNED_VERSION, opencodeProtocol } from "../../contracts/version.ts";
 import { LEGACY_MODEL_ID, LEGACY_MODEL_REF, LEGACY_PROVIDER_ID } from "../../contracts/run.ts";
+import { opencodeV2HasForms } from "./protocol.ts";
 
 /** 迁移前固定实现的模型标识（定义在 contracts/run.ts，存储层解释历史行时共用）；只用于解释历史，不是当前产品限制。 */
 export { LEGACY_MODEL_ID, LEGACY_MODEL_REF, LEGACY_PROVIDER_ID };
@@ -112,13 +113,28 @@ export function permissionConfig(profile: BackendPolicyProfile, strictNativeWrit
   };
 }
 
-/** 版本必须与兼容性基线完全一致，范围或更新版本都不放行。 */
-export function assertPinnedVersion(version: string | null): string {
-  if (version !== OPENCODE_PINNED_VERSION) {
+/** 在独立 edit 副本中请求一次性文件许可，保持其他工具的默认拒绝。 */
+export function opencodeV2PermissionRules(version: string, allowNativeWrite = false): readonly {
+  readonly action: string;
+  readonly resource: "*";
+  readonly effect: "allow" | "deny" | "ask";
+}[] {
+  const readActions = ["read", "glob", "grep"];
+  if (opencodeV2HasForms(version)) readActions.push("question");
+  return [
+    { action: "*", resource: "*", effect: "deny" },
+    ...readActions.map((action) => ({ action, resource: "*" as const, effect: "allow" as const })),
+    ...(allowNativeWrite ? [{ action: "edit", resource: "*" as const, effect: "ask" as const }] : []),
+  ];
+}
+
+/** 启动时观察到的版本必须与配置中的精确版本一致。 */
+export function assertPinnedVersion(version: string | null, expected = OPENCODE_PINNED_VERSION): string {
+  if (version !== expected || opencodeProtocol(expected) === null) {
     throw new ZBridgeError(
       "BACKEND_PROTOCOL_MISMATCH",
-      `OpenCode 版本必须是 ${OPENCODE_PINNED_VERSION}；收到 ${version ?? "未知"}`,
-      { details: { expected: OPENCODE_PINNED_VERSION, actual: version } },
+      `OpenCode 版本必须匹配已支持的配置版本 ${expected}；收到 ${version ?? "未知"}`,
+      { details: { expected, actual: version } },
     );
   }
   return version;
@@ -144,6 +160,7 @@ export function assertResponseIdentity(
 
 /** 配置里允许出现的键；出现结构性键说明调用方塞进了别的供应商或插件。 */
 const FORBIDDEN_PROVIDER_KEYS = ["id", "provider", "providers", "enabled_providers", "mcp", "plugin", "model", "small_model"] as const;
+const NATIVE_V2_PROVIDER_KEYS = ["package", "settings", "canonical", "compatibility", "headers", "body"] as const;
 
 function assertProviderConfig(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -211,7 +228,9 @@ export interface ControlledConfigInput {
   readonly defaultModelRef: string;
   readonly policyProfile: BackendPolicyProfile;
   readonly strictNativeWriteApprovals?: boolean;
+  readonly allowNativeWrite?: boolean;
   readonly deleteShellPath?: string;
+  readonly version?: string;
 }
 
 /**
@@ -231,10 +250,19 @@ export function buildControlledConfig(input: ControlledConfigInput): Record<stri
       details: { providerID: defaultModel.providerID, providers: ids },
     });
   }
+  const version = input.version ?? OPENCODE_PINNED_VERSION;
+  const v2 = opencodeProtocol(version) === "v2";
   const provider: Record<string, unknown> = {};
-  for (const id of ids) provider[id] = input.providers[id];
+  const providers: Record<string, unknown> = {};
+  for (const id of ids) {
+    const config = input.providers[id];
+    // OpenCode normalizes legacy entries under `provider` and loads native entries from `providers`.
+    const native = v2 && config !== null && typeof config === "object" && NATIVE_V2_PROVIDER_KEYS.some((key) => Object.hasOwn(config, key));
+    (native ? providers : provider)[id] = config;
+  }
   return {
     provider,
+    ...(Object.keys(providers).length === 0 ? {} : { providers }),
     enabled_providers: ids,
     model: input.defaultModelRef,
     small_model: input.defaultModelRef,
@@ -242,10 +270,17 @@ export function buildControlledConfig(input: ControlledConfigInput): Record<stri
     mcp: {},
     autoupdate: false,
     snapshot: false,
-    permission: permissionConfig(input.policyProfile, input.strictNativeWriteApprovals, input.deleteShellPath !== undefined),
-    ...(input.deleteShellPath === undefined ? {} : { shell: input.deleteShellPath }),
+    ...(v2
+      ? {
+          permissions: opencodeV2PermissionRules(version, input.policyProfile === "edit" &&
+            input.strictNativeWriteApprovals === true && input.allowNativeWrite === true),
+        }
+      : {
+          permission: permissionConfig(input.policyProfile, input.strictNativeWriteApprovals, input.deleteShellPath !== undefined),
+          ...(input.deleteShellPath === undefined ? {} : { shell: input.deleteShellPath }),
+        }),
     // A native file write must not implicitly launch project formatter or language-server commands.
-    ...(input.strictNativeWriteApprovals === true ? { formatter: false, lsp: false } : {}),
+    ...(input.strictNativeWriteApprovals === true || v2 ? { formatter: false, lsp: false } : {}),
   };
 }
 

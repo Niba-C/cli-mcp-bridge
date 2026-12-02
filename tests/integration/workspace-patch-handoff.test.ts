@@ -86,6 +86,17 @@ test("CodeBuddy 自动应用补丁后可在 MCP 审核并从登记源根核对�
   assert.match(reviewed, /^\+changed$/m);
   assert.equal(createHash("sha256").update(reviewed, "utf8").digest("hex"), sha256);
   assert.doesNotMatch(reviewed, /keep\.txt/);
+  const localCli = (args: string[]) => spawnSync(process.execPath, [
+    CLI_MAIN, "run", ...args, "--data-dir", harness.dataRoot, "--json",
+  ], { cwd: harness.workspaceDir, encoding: "utf8", timeout: 8_000 });
+  const visible = localCli(["workspaces"]);
+  assert.equal(visible.status, 0, visible.stderr);
+  assert.deepEqual(JSON.parse(visible.stdout).workspaces, workspaces);
+  const excerpt = localCli(["artifact", "--artifact-id", artifactId, "--offset", "1", "--limit-chars", "19"]);
+  assert.equal(excerpt.status, 0, excerpt.stderr);
+  const cliArtifact = JSON.parse(excerpt.stdout) as { sha256: string; page: TextPage };
+  assert.equal(cliArtifact.sha256, sha256);
+  assert.equal(cliArtifact.page.text, [...reviewed].slice(1, 20).join(""));
   const source = join(harness.workspaceDir, "seed.txt");
   assert.equal(readFileSync(source, "utf8"), "baseline\n");
   await assert.rejects(harness.client("artifact.handoffTarget", {

@@ -792,7 +792,7 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     : daemonPaths(flags);
   if (sub === "start") {
     assertKnownFlags(flags, [
-      "data-dir", "session-id", "workspace", "prompt", "client-request-id", "wait-ms", "model", "backend",
+      "data-dir", "session-id", "workspace", "prompt", "client-request-id", "wait-ms", "model", "backend", "profile",
       "auto-patch", "auto-command",
     ]);
     const sessionId = optionalString(flags, "session-id");
@@ -803,8 +803,12 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     const waitMs = optionalInt(flags, "wait-ms");
     const model = optionalString(flags, "model");
     const backend = optionalString(flags, "backend");
+    const profile = optionalString(flags, "profile");
     if (backend !== undefined && !["opencode", "codebuddy", "qoder"].includes(backend)) {
       throw new UsageError("--backend 只接受 opencode|codebuddy|qoder");
+    }
+    if (profile !== undefined && profile !== "review" && profile !== "edit") {
+      throw new UsageError("--profile 只接受 review|edit");
     }
     if (model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(model)) {
       // 省略 backend 时可能是会话继承的 SDK 后端：原生单段 ID 与 OpenCode 双段均放行，
@@ -833,6 +837,7 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
       ...(waitMs !== undefined ? { waitMs } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(backend !== undefined ? { backend } : {}),
+      ...(profile !== undefined ? { profile } : {}),
       ...(automaticOperations !== undefined ? { automaticOperations } : {}),
     };
     const result = await ipcCall(paths.clientSocket, "run.start", payload, {
@@ -866,6 +871,22 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
   if (sub === "result") {
     assertKnownFlags(flags, ["data-dir", "run-id"]);
     const result = await ipcCall(paths.clientSocket, "run.result", { runId: requireString(flags, "run-id") }, { timeoutMs: 5_000 });
+    return emitJson(flags, result, JSON.stringify(result, null, 2));
+  }
+  if (sub === "workspaces") {
+    assertKnownFlags(flags, ["data-dir"]);
+    const result = await ipcCall(paths.clientSocket, "workspace.list", {}, { timeoutMs: 5_000 });
+    return emitJson(flags, result, JSON.stringify(result, null, 2));
+  }
+  if (sub === "artifact") {
+    assertKnownFlags(flags, ["data-dir", "artifact-id", "offset", "limit-chars"]);
+    const offset = optionalInt(flags, "offset");
+    const limitChars = optionalInt(flags, "limit-chars");
+    const result = await ipcCall(paths.clientSocket, "artifact.read", {
+      artifactId: requireString(flags, "artifact-id"),
+      ...(offset === undefined ? {} : { offset }),
+      ...(limitChars === undefined ? {} : { limitChars }),
+    }, { timeoutMs: 5_000 });
     return emitJson(flags, result, JSON.stringify(result, null, 2));
   }
   if (sub === "apply") {
@@ -937,7 +958,7 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     const result = await ipcCall(paths.clientSocket, "run.stop", payload, { timeoutMs: 30_000 });
     return emitJson(flags, result, JSON.stringify(result, null, 2));
   }
-  throw new UsageError("用法: zbridge run <start|get|events|result|apply|stop> …");
+  throw new UsageError("用法: zbridge run <start|get|events|result|workspaces|artifact|apply|stop> …");
 }
 
 export async function runCommand(positional: readonly string[], flags: ParsedArgs["flags"]): Promise<CommandResult> {

@@ -12,7 +12,7 @@ export type {
   TurnObservations,
   TurnStopCause,
 } from "./adapter.ts";
-export { OpenCodeWorker, pinnedServeCommand, assertLoopbackUrl, buildWorkerEnv, ownedProcesses, listProcessTable } from "./worker.ts";
+export { OpenCodeWorker, pinnedServeCommand, serveCommandForVersion, assertLoopbackUrl, buildWorkerEnv, ownedProcesses, listProcessTable } from "./worker.ts";
 export type { WorkerCommand, WorkerOptions, WorkerStartResult, WorkerStopReport, BuiltEnv, ProcessInfo } from "./worker.ts";
 export { OpenCodeApi } from "./client.ts";
 export type { PromptInput, ProviderSummary, SessionCreateInput } from "./client.ts";
@@ -32,6 +32,7 @@ export {
   buildControlledConfig,
   buildModelGate,
   modelRef,
+  opencodeV2PermissionRules,
   parseModelRef,
   parseProviderConfigFile,
   permissionRules,

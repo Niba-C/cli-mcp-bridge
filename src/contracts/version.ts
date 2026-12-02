@@ -70,11 +70,17 @@ export const ADAPTER_BY_BACKEND: Readonly<Record<BackendId, string>> = {
   qoder: QODER_ADAPTER_ID,
 };
 
-/**
- * 与兼容性基线一致的 OpenCode 版本。升级须重跑兼容探针后同时改这里与样例配置。
- * v3 配置里 opencode.pinnedVersion 仍锁定该值。
- */
+/** OpenCode V1 兼容基线，也是旧配置和新模板的默认版本。 */
 export const OPENCODE_PINNED_VERSION = "1.18.32";
+
+export function opencodeProtocol(version: string): "v1" | "v2" | null {
+  if (version === OPENCODE_PINNED_VERSION) return "v1";
+  return /^2\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(version) ? "v2" : null;
+}
+
+export function isSupportedOpencodeVersion(version: string): boolean {
+  return opencodeProtocol(version) !== null;
+}
 
 /** Tool selection in the pinned OpenCode registry. */
 export function opencodeModelUsesApplyPatch(modelId: string): boolean {
@@ -86,7 +92,7 @@ export function opencodeModelUsesApplyPatch(modelId: string): boolean {
  * - @tencent-ai/agent-sdk 0.3.291 + 本机 codebuddy 2.173.0（homebrew 原生二进制，
  *   经受控 .exe 绑定触发 SDK directExecute；SDK 包内自带 CLI 是 2.176.0，不可用）；
  * - @qoder-ai/qoder-agent-sdk 1.0.56（qoderCliVersion=1.1.78）+ 本机 qodercli 1.1.78。
- * 兼容性记录见 docs/COMPATIBILITY.md。
+ * 证据：evidence/oc09/2026-10-25/baseline/报告.md。
  */
 export const CODEBUDDY_PINNED_CLI_VERSION = "2.173.0";
 export const QODER_PINNED_CLI_VERSION = "1.1.78";

@@ -21,7 +21,7 @@ const A1 = "msg_1677d9c8a001Qblz1HL5fmCkno";
 const A2 = "msg_1677da9fb001cZVwww3ZB0QD58";
 
 /**
- * 形状来自本机 OpenCode 1.18.32 采集样本：
+ * 形状照抄本机 1.18.32 采集样本（evidence/opencode/2026-10-23/live.../approval-once.json）：
  * 两段 assistant 都以用户消息为 parentID；第一段 finish=tool-calls，第二段 finish=stop。
  */
 function rawMessages(): unknown {

@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { OpenCodeHttpAdapter } from "../backend/opencode/adapter.ts";
 import type { WorkerCommand } from "../backend/opencode/worker.ts";
 import type { ProcessTableRead } from "../core/proc.ts";
-import { pinnedServeCommand } from "../backend/opencode/worker.ts";
+import { serveCommandForVersion } from "../backend/opencode/worker.ts";
 import { ensureBackendRuntime, hasBackendRuntime, registerBackendRuntime } from "../backend/registry.ts";
 import { CodebuddyAdapter } from "../backend/codebuddy/adapter.ts";
 import { QoderAdapter } from "../backend/qoder/adapter.ts";
@@ -42,7 +42,7 @@ import {
   type BackendExecutionCapability,
   type ExecutionCapabilitySummary,
 } from "../contracts/operation.ts";
-import { CONTRACT_VERSION, OPENCODE_ADAPTER_ID, OPENCODE_PINNED_VERSION, type BackendId } from "../contracts/version.ts";
+import { CONTRACT_VERSION, OPENCODE_ADAPTER_ID, OPENCODE_PINNED_VERSION, opencodeProtocol, type BackendId } from "../contracts/version.ts";
 import {
   buildWorkerIsolationPolicy,
   controlChannelIsolationStatus,
@@ -629,7 +629,31 @@ export class Daemon {
    * 的前提（OC-03 已验证）；审批与派发仍按 serverEpoch 隔离，不会跨代复用在途状态。
    */
   private runDirFor(workspaceId: WorkspaceId, editSessionId?: SessionId): string {
-    return join(this.paths.dataRoot, "backend", editSessionId === undefined ? `ws-${workspaceId}` : `edit-${editSessionId}`);
+    const runtimeName = editSessionId === undefined ? `ws-${workspaceId}` : `edit-${editSessionId}`;
+    return this.usesOpencodeV2
+      ? join(this.paths.dataRoot, "backend", "opencode-v2", runtimeName)
+      : join(this.paths.dataRoot, "backend", runtimeName);
+  }
+
+  private get usesOpencodeV2(): boolean {
+    return this.opencodeConfig !== null && opencodeProtocol(this.opencodeConfig.pinnedVersion) === "v2";
+  }
+
+  private previousBackendVersion(session: SessionRecord): string | null {
+    const version = session.serverEpoch === null ? null : this.requireStore().getServerInstance(session.serverEpoch)?.backendVersion ?? null;
+    // Older OpenCode servers were always 1.18.32 and did not persist the version.
+    return session.backendId === "opencode" && session.backendSessionId !== null ? version ?? OPENCODE_PINNED_VERSION : version;
+  }
+
+  private assertOpencodeSessionProtocol(session: SessionRecord): void {
+    const configured = this.opencodeConfig?.pinnedVersion;
+    if (session.backendId !== "opencode" || session.backendSessionId === null || configured === undefined) return;
+    const previous = this.previousBackendVersion(session) ?? OPENCODE_PINNED_VERSION;
+    if (opencodeProtocol(previous) !== opencodeProtocol(configured)) {
+      throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "此 OpenCode 会话属于另一代服务协议，请切回原版本续接或新建会话", {
+        details: { sessionVersion: previous, configuredVersion: configured },
+      });
+    }
   }
 
   private opencodeRuntimes(): OpencodeRuntime[] {
@@ -665,7 +689,7 @@ export class Daemon {
     if (executable === undefined || !executable.startsWith("/")) {
       throw new ZBridgeError("INVALID_ARGUMENT", "缺少 OpenCode 可执行文件绝对路径（--opencode 或 backends.opencode.executable）");
     }
-    return pinnedServeCommand(executable);
+    return serveCommandForVersion(executable, this.opencodeConfig?.pinnedVersion ?? OPENCODE_PINNED_VERSION);
   }
 
   /**
@@ -996,6 +1020,15 @@ export class Daemon {
     if (profile === "review") return;
     const workspace = this.requireStore().workspaces.require(workspaceId);
     const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
+    if (backendId === "opencode" && this.usesOpencodeV2) {
+      if (!workspace.profiles.includes("edit") || workspace.copyRoot === null || !this.isolation.enforced) {
+        throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode V2 补丁编辑需要 edit 工作副本和可用的 Seatbelt", {
+          details: { profile, backendId, workspaceId },
+        });
+      }
+      this.assertBackendSelectable(backendId);
+      return;
+    }
     const preview = backendId === "opencode" ? config?.nativeWritePreview === true || config?.opencodeNativeDeletePreview === true
       : backendId === "codebuddy" ? config?.codebuddyWritePreview === true || config?.codebuddyNativeDeletePreview === true
         : config?.qoderWritePreview === true || config?.qoderNativeDeletePreview === true;
@@ -1012,6 +1045,7 @@ export class Daemon {
     const session = this.requireStore().sessions.require(sessionId);
     this.assertProfileAllowed(backendId, workspaceId, session.profile);
     if (backendId === "opencode") {
+      this.assertOpencodeSessionProtocol(session);
       if (this.opencodeConfig === null || this.modelGate === null) {
         throw new ZBridgeError("BACKEND_UNAVAILABLE", "OpenCode 未在配置中登记", { details: { backendId } });
       }
@@ -1110,7 +1144,9 @@ export class Daemon {
       await this.closeOpencodeRuntime(runtime, "openCode runtime replaced");
     }
     runtime.generation = workspaceGeneration;
-    const server = store.beginServerInstance({ serviceEpoch: this.serviceEpoch, backendId: "opencode", runDir: null });
+    const server = store.beginServerInstance({
+      serviceEpoch: this.serviceEpoch, backendId: "opencode", runDir: null, backendVersion: opencodeConfig.pinnedVersion,
+    });
     const serverEpoch = server.serverEpoch;
     const runDir = this.runDirFor(workspaceId, editSessionId);
     const command = this.backendCommand(this.isolation.enforced ? join(runDir, "backend-requests.jsonl") : this.paths.backendLog);
@@ -1122,6 +1158,7 @@ export class Daemon {
       denyLoopbackOutbound: true,
       ...(editSessionId === undefined ? {} : { extraDenyWrite: [join(runDir, "opencode.json")] }),
     });
+    const allowNativeWrite = editSessionId !== undefined && workspaceConfig?.nativeWritePreview === true;
     const adapter = new OpenCodeHttpAdapter({
       executable,
       workspaceRoot: workspace.copyRoot,
@@ -1130,11 +1167,11 @@ export class Daemon {
       providerConfigs: this.registeredProviderConfigs(),
       modelProfiles: opencodeConfig.modelProfiles,
       policyProfile: editSessionId === undefined ? "review" : "edit",
-      strictNativeWriteApprovals: editSessionId !== undefined,
-      allowNativeWrite: editSessionId !== undefined && workspaceConfig?.nativeWritePreview === true,
-      allowNativeDelete: editSessionId !== undefined && workspaceConfig?.opencodeNativeDeletePreview === true,
+      strictNativeWriteApprovals: editSessionId !== undefined && (!this.usesOpencodeV2 || allowNativeWrite),
+      allowNativeWrite,
+      allowNativeDelete: !this.usesOpencodeV2 && editSessionId !== undefined && workspaceConfig?.opencodeNativeDeletePreview === true,
       serverEpoch,
-      pinnedVersion: OPENCODE_PINNED_VERSION,
+      pinnedVersion: opencodeConfig.pinnedVersion,
       approvalTimeoutMs: this.options.config.limits.approvalTimeoutMs,
       startupTimeoutMs: 20_000,
       testCommand: this.options.testBackendCommand === undefined ? undefined : command,
@@ -1232,7 +1269,7 @@ export class Daemon {
         ref = await handle.adapter.loadSession({
           backendSessionId: session.backendSessionId,
           serverEpoch: handle.serverEpoch,
-          backendVersion: null,
+          backendVersion: handle.backendId === "opencode" ? this.previousBackendVersion(session) : null,
         });
       } catch (error) {
         // 明确失败并保持原绑定：不静默换空会话假装续接。
@@ -1511,6 +1548,7 @@ export class Daemon {
             });
           }
         }
+        if (!hasReceipt && sessionId !== undefined) this.assertOpencodeSessionProtocol(store.sessions.require(sessionId));
         const model = hasReceipt ? explicitModel : this.resolveModelForNewRequest(explicitModel, sessionId, backend);
         const contextArtifactIds = payload["contextArtifactIds"] as readonly ArtifactId[] | undefined;
         let contextPrompt: string | undefined;

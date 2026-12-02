@@ -14,7 +14,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "oxlint --deny-warnings src tests bin",
+    "lint": "oxlint --deny-warnings src tests bin scripts",
     "test": "npm run typecheck && npm run lint && npm run test:unit && npm run test:integration && npm run test:fault && npm run test:security",
     "test:unit": "node --test tests/unit/*.test.ts",
     "test:integration": "node --test --test-concurrency=4 tests/integration/*.test.ts",
@@ -26,7 +26,9 @@
     "test:soak": "node --expose-gc --test tests/soak/*.test.ts",
     "cli": "node src/cli/main.ts",
     "check:release": "node scripts/check-release.mjs",
-    "test:oc10-live": "node tests/live/oc10-patch-live.mjs"
+    "test:oc10-live": "node tests/live/oc10-patch-live.mjs",
+    "panel": "node bin/ocbridge-panel.mjs",
+    "install:local": "node scripts/install-local.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
@@ -50,7 +52,10 @@
     "THIRD_PARTY_SERVICES.md",
     "THIRD-PARTY-NOTICES.md",
     "SECURITY.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "panel/",
+    "scripts/local-package.mjs",
+    "scripts/install-local.mjs"
   ],
   "keywords": [
     "mcp",

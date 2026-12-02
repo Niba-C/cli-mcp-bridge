@@ -27,6 +27,7 @@ import {
   CODEBUDDY_PINNED_CLI_VERSION,
   QODER_PINNED_CLI_VERSION,
   isBackendId,
+  isSupportedOpencodeVersion,
 } from "./version.ts";
 import { NATIVE_APPROVAL_MODES, checkNativeApprovalMode } from "./execution-policy.ts";
 import { commandParametersSchema, COMMAND_PREVIEW_ID, COMMAND_PREVIEW_MAX_TIMEOUT_MS } from "./controlled-command.ts";
@@ -227,7 +228,9 @@ const authConfigSchema = z.discriminatedUnion("mode", [
 const opencodeBackendSchema = z.strictObject({
   adapter: z.literal(OPENCODE_ADAPTER_ID),
   enabled: z.boolean(),
-  pinnedVersion: z.literal(OPENCODE_PINNED_VERSION),
+  pinnedVersion: z.string().refine(isSupportedOpencodeVersion, {
+    message: `需要锁定 OpenCode ${OPENCODE_PINNED_VERSION} 或一个确切的 2.x.y 稳定版`,
+  }),
   executable: absolutePathSchema.nullable().default(null),
   providerConfigFile: absolutePathSchema.nullable().default(null),
   modelProfiles: modelProfilesSchema,
