@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { connect } from "node:net";
+import type { RunEvent } from "../../src/contracts/events.ts";
 import { cleanupHarness, sleep, startDaemon, type DaemonHarness } from "../helpers/oc04-harness.ts";
 import { readRequests } from "../helpers/oc03-harness.ts";
 
@@ -172,10 +173,11 @@ test("全局活动上限 1：跨 session 排队且稳定 runId 全程可查；�
       clientRequestId: "req-queue-1",
     })) as RunStart;
     await queued.waitFor(
-      "占位 run 启动",
+      "占位 run 已派发并进入工具阶段",
       async () => {
-        const snap = (await queued.client("run.get", { runId: first.runId })) as { state: string };
-        return ["starting", "running"].includes(snap.state) ? snap : null;
+        const page = await queued.client<{ events: readonly RunEvent[] }>("run.events", { runId: first.runId });
+        return page.events.find((event) => event.type === "run.tool" &&
+          event.payload["tool"] === "bash" && event.payload["phase"] === "started") ?? null;
       },
       10_000,
     );
@@ -199,7 +201,8 @@ test("全局活动上限 1：跨 session 排队且稳定 runId 全程可查；�
     assert.equal(cancelledSnap.state, "cancelled");
 
     // 取消占位 run，槽位释放。
-    await queued.client("run.stop", { runId: first.runId, intent: "cancel" });
+    const stopped = await queued.client<{ confirmed: boolean }>("run.stop", { runId: first.runId, intent: "cancel" });
+    assert.equal(stopped.confirmed, true);
     await queued.waitFor(
       "占位 run 取消完成",
       async () => {
