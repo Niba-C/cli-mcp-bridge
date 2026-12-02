@@ -73,7 +73,7 @@ cli-mcp-bridge stop --data-dir /absolute/private/data
 
 ## 审批与隔离编辑
 
-本机终端负责列出并处理待批项。
+在管理面板的「审批」或本机终端查看并处理待批项。
 
 ```sh
 cli-mcp-bridge operator approvals --data-dir /absolute/private/data --json
@@ -94,7 +94,28 @@ cli-mcp-bridge operator decide --data-dir /absolute/private/data \
 
 CodeBuddy 和 Qoder 预览要求 `auth.mode="cli-login"` 及 `approvals.mode="operator"`。OpenCode 的写入预览使用模型提供的 `write` 工具，删除按模型使用 `apply_patch` 或受控的单文件 `bash` 删除。Qoder 默认按轮新建会话，`qoderLiveSessionPreview` 可在同一运行的 daemon 中保留写入会话。
 
-### 工作区自动审批与临时命令
+### 分层自动审批
+
+在 macOS 配置根对象设置 `"isolation":{"mode":"auto"}`，重启后台，然后打开 **审批 → 自动审批规则**。选择全局或指定工作区。**启用常用规则** 会允许 CodeBuddy 在隔离工作副本内读取、查找文件和搜索。现有及新登记的工作区默认继承通用规则。
+
+符合执行条件的请求依次匹配工作区规则、通用规则和已有自动审批配置。每条规则绑定后端、执行模式、工具和相对路径。同一范围内精确路径优先，其他重叠规则按拒绝、询问、允许的顺序判定。未命中的请求进入待处理列表。采用旧版 JSON 规则的工作区默认拒绝未命中的请求，可以在工作区策略中改为询问。
+
+待批请求可选 **仅本次允许**、**此工作区始终允许**或**拒绝**。始终允许会放行本次调用并保存精确规则。之后可修改或撤销，在「最近规则命中」查看依据。全局启用 CodeBuddy 只读审批后，关闭规则继承的工作区对未命中自身规则的读取或搜索仍会逐项询问。
+
+```sh
+cli-mcp-bridge operator common-rules
+cli-mcp-bridge operator rules --json
+cli-mcp-bridge operator rule-set --backend codebuddy --profile edit --tool edit \
+  --selector exact --path docs/README.md --effect ask \
+  --workspace-id WORKSPACE_ID --generation GENERATION
+cli-mcp-bridge operator rule-remove --rule-id RULE_ID
+```
+
+终端审批可用 `--decision allow_always` 保存精确规则。OpenCode 和 CodeBuddy 的已登记命令可在面板保存规则并执行，或使用 `operator approve --remember`。后续任务仍需通过 `automaticOperations.commandId` 或 `--auto-command` 选中此命令。可执行文件、参数或超时等定义变化后会重新待批。
+
+规则和继承设置保存在本机数据库中，修改后立即生效。工作区重新登记并更新代际时，需为新代际重新设置工作区规则。文件变更受各后端的原生预览开关限制。Qoder 使用本机审批规则时选择 `operator`。
+
+### 既有 JSON 规则与临时命令
 
 下面字段合入已启用隔离的工作区对象。把可执行文件换成本机 Node 的绝对路径。
 
@@ -121,7 +142,7 @@ CodeBuddy 和 Qoder 预览要求 `auth.mode="cli-login"` 及 `approvals.mode="op
 
 CodeBuddy 对应字段为 `codebuddyAutoApproval` 和 `codebuddyCommandTools`，登记命令的 `backend` 设为 `codebuddy`。规则中的路径相对于副本，命令 ID 必须在当前工作区为所选后端登记。
 
-- 原生文件变更按路径规则批准或拒绝。关闭工作区自动规则后使用本地 operator 逐次批准。
+- 既有路径规则可批准或拒绝原生文件变更。可为该工作区把未命中行为设为询问。
 - `review` 任务可提出受控补丁。用 `automaticOperations: {"patch":true}` 选中该轮补丁，全部目标符合规则时应用到副本。登记命令使用 `automaticOperations: {"commandId":"smoke"}`。
 - 临时命令无需预登记完整参数。用 `automaticOperations: {"temporaryCommand":{"tool":"node","parameters":["--test","--test-isolation=none","smoke.test.mjs"],"timeoutMs":12000}}` 授权匹配的提议。执行器逐项传入参数，在副本内执行一个隔离进程，最长 20 秒。结果保存为 `command-result`。
 - 模型提出的其他操作保留为待批项。用 `cli-mcp-bridge operator operations --run-id RUN_ID` 查询，用 `operator operation` 读完整内容，`operator approve` 或 `operator deny` 处理。自动决定的来源为 `static_preauthorization`。

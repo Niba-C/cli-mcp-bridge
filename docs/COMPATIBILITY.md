@@ -20,7 +20,7 @@ Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置
 
 ## 审批与协作
 
-单文件变更和测试命令在 macOS Seatbelt 工作副本中执行。OpenCode 使用本地 operator 或工作区规则。CodeBuddy 单文件变更使用 SDK 的执行前回调，本地工作区规则可自动决定。Qoder 的可选 `platform_auto` 用于 `review`，其允许与拒绝来自平台。Qoder 的隔离写入仍使用本地人工审批。
+单文件变更和测试命令在 macOS Seatbelt 工作副本中执行。OpenCode、CodeBuddy 和 `operator` 模式的 Qoder 可使用通用和工作区规则处理原生文件变更。CodeBuddy 也可在审查模式对读取和搜索使用本地规则。Qoder 的 `platform_auto` 审查模式由平台决定。 [分层自动审批](USAGE.md#分层自动审批)
 
 开启原生写入预览后，OpenCode 2.x、CodeBuddy 和 Qoder 可以在审批中展示 UTF-8 文本的精确局部替换。OpenCode 2.x 的删除可通过受控补丁交付。OpenCode 2.4.3 和 Qoder 1.1.78 已用真实模型验证放行、拒绝及补丁交付。CodeBuddy 2.173.0 通过了局部编辑和补丁交付回归。
 

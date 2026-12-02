@@ -43,6 +43,7 @@ export type WorkerCommand =
       readonly sessionId: string | null;
       /** 缺省按 operator + worker 内置 review 名单处理（旧调用方兼容）。 */
       readonly policy?: CbPolicyWire;
+      readonly manageReviewReads?: boolean;
     }
   | { readonly kind: "interrupt"; readonly runId: string }
   | { readonly kind: "cancel"; readonly runId: string }

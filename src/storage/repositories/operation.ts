@@ -89,6 +89,7 @@ function parseBaseline(raw: string): Readonly<Record<string, string>> {
 
 function mapOperation(row: SqlRow): OperationRecord {
   return {
+    ...(typeof row["approval_rule_id"] === "string" ? { approvalRuleId: row["approval_rule_id"] } : {}),
     operationId: str(row, "operation_id") as OperationId,
     ownerId: str(row, "owner_id") as PrincipalId,
     runId: str(row, "run_id") as RunId,
@@ -242,6 +243,7 @@ export class OperationRepository {
     patch: {
       actor?: DecisionActor;
       approvalId?: ApprovalId;
+      approvalRuleId?: string;
       resultText?: string;
     } = {},
   ): OperationRecord {
@@ -275,6 +277,10 @@ export class OperationRepository {
       sets.push("approval_id = ?");
       params.push(patch.approvalId);
     }
+    if (patch.approvalRuleId !== undefined) {
+      sets.push("approval_rule_id = ?");
+      params.push(patch.approvalRuleId);
+    }
     const guard = sources.length === 1 ? "state = ?" : `state IN (${sources.map(() => "?").join(", ")})`;
     const result = this.db.raw
       .prepare(`UPDATE operations SET ${sets.join(", ")} WHERE operation_id = ? AND ${guard}`)
@@ -296,11 +302,11 @@ export class OperationRepository {
     operationId: OperationId,
     actor: DecisionActor,
     at: IsoTimestamp,
-    approvalId?: ApprovalId,
+    authorization: { approvalId?: ApprovalId; approvalRuleId?: string } = {},
   ): OperationRecord {
     return this.transition(operationId, "proposed", "approved", at, {
       actor,
-      ...(approvalId === undefined ? {} : { approvalId }),
+      ...authorization,
     });
   }
 

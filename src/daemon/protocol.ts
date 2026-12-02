@@ -7,6 +7,7 @@
  * env、路径、后端 URL 或凭据字段——strict schema 会把这类注入当未知字段拒绝。
  */
 import { z } from "zod";
+import { approvalRuleInput } from "../contracts/approval-rule.ts";
 import { ZBridgeError, type ErrorCode } from "../contracts/errors.ts";
 import { agentAnswerInput, agentSteerInput, automaticOperationsInput, contextArtifactIdsInput } from "../contracts/tools.ts";
 import { WORKSPACE_PROFILES } from "../contracts/workspace.ts";
@@ -19,6 +20,10 @@ export const RUN_ID_RE = /^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 export const APPROVAL_ID_RE = /^apr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const OPERATION_ID_RE = /^opr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
+const workspaceIdInput = z.string().regex(/^ws_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+const approvalScopeFields = { workspaceId: workspaceIdInput.optional(), generation: z.number().int().min(1).optional() };
+const completeScope = (scope: { workspaceId?: string | undefined; generation?: number | undefined }) =>
+  (scope.workspaceId === undefined) === (scope.generation === undefined);
 
 /** strictObject：多一个字段（哪怕是 principalId/env/path）都是 INVALID_ARGUMENT。 */
 const runStartPayload = z
@@ -116,6 +121,12 @@ export const OPERATOR_KINDS = [
   "run.get",
   "approval.list",
   "approval.decide",
+  "approval.rules.list",
+  "approval.rule.put",
+  "approval.rule.remove",
+  "approval.policy.set",
+  "approval.rules.common",
+  "approval.review.set",
   "operation.list",
   "operation.get",
   "operation.approve",
@@ -183,11 +194,20 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
     // payloadHash 证明参数未变，serverEpoch/attemptId 证明没换代、没换执行。
     "approval.decide": z.strictObject({
       approvalId: z.string().regex(APPROVAL_ID_RE),
-      decision: z.enum(["allow_once", "deny"]),
+      decision: z.enum(["allow_once", "allow_always", "deny"]),
       payloadHash: z.string().min(8).max(80),
       serverEpoch: z.number().int().min(1),
       attemptId: z.string().min(1).max(80),
     }),
+    "approval.rules.list": z.strictObject({ workspaceId: workspaceIdInput.optional() }),
+    "approval.rule.put": z.strictObject({ ...approvalScopeFields, rule: approvalRuleInput }).refine(completeScope),
+    "approval.rule.remove": z.strictObject({ ruleId: z.uuid() }),
+    "approval.policy.set": z.strictObject({
+      workspaceId: workspaceIdInput, generation: z.number().int().min(1),
+      inheritGlobal: z.boolean(), legacyMiss: z.enum(["deny", "ask"]),
+    }),
+    "approval.rules.common": z.strictObject({}),
+    "approval.review.set": z.strictObject({ ...approvalScopeFields, enabled: z.boolean() }).refine(completeScope),
     "session.release": z.strictObject({
       sessionId: z.string().regex(SESSION_ID_RE),
       note: z.string().min(1).max(256).optional(),
@@ -206,6 +226,7 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
       expectedRevision: z.number().int().min(1),
       /** 批准后是否立即应用；省略即只批准，等待单独的 apply 请求。 */
       apply: z.boolean().optional(),
+      remember: z.boolean().optional(),
     }),
     "operation.deny": z.strictObject({
       operationId: z.string().regex(OPERATION_ID_RE),

@@ -8,6 +8,8 @@ struct ApprovalManagementView: View {
     @StateObject private var lookup = ManagementRequest()
     @StateObject private var decision = ManagementRequest()
     @StateObject private var cancellation = ManagementRequest()
+    @State private var showingRules = false
+    @State private var rulesRefresh = 0
     @State private var target = [String]()
     @State private var approvals: [PermissionApproval]?
     @State private var operations: OperationPage?
@@ -37,7 +39,16 @@ struct ApprovalManagementView: View {
     var body: some View {
         VStack(spacing: 0) {
             ManagementPageHeader(title: "审批") {
-                Button("刷新", systemImage: "arrow.clockwise") { reload() }
+                Picker("审批视图", selection: $showingRules) {
+                    Text("待处理").tag(false)
+                    Text("自动审批规则").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Button("刷新", systemImage: "arrow.clockwise") {
+                    if showingRules { rulesRefresh += 1 } else { reload() }
+                }
                     .buttonStyle(.bordered)
                     .disabled(!ready || busy)
             }
@@ -51,16 +62,20 @@ struct ApprovalManagementView: View {
                         if !ready {
                             Label("启动服务后可查询审批和操作。", systemImage: "circle.dotted")
                                 .foregroundStyle(.secondary)
+                        } else if showingRules {
+                            ApprovalRulesView(client: client, dataFlag: dataFlag, refreshToken: rulesRefresh)
+                                .id(context)
+                        } else {
+                            if let inspection {
+                                detail(inspection).id("operator-detail")
+                            }
+                            if !result.isEmpty {
+                                ManagementSection(title: "执行结果") { ManagementText(text: result) }
+                            }
+                            approvalQueue
+                            operationQueue
+                            releaseControls
                         }
-                        if let inspection {
-                            detail(inspection).id("operator-detail")
-                        }
-                        if !result.isEmpty {
-                            ManagementSection(title: "执行结果") { ManagementText(text: result) }
-                        }
-                        approvalQueue
-                        operationQueue
-                        releaseControls
                     }
                     .padding(22)
                 }
@@ -202,7 +217,7 @@ struct ApprovalManagementView: View {
             metadata(
                 session: approval.sessionId,
                 run: approval.runId,
-                workspace: approval.workspaceId,
+                workspace: approval.remember?.workspaceName ?? approval.workspaceId,
                 targets: approval.targetPaths,
                 hash: approval.payloadHash,
                 expires: approval.expiresAt
@@ -219,10 +234,14 @@ struct ApprovalManagementView: View {
                 Text("请求正在收尾或等待进入审批。").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button("单次允许") { preparePermission(approval, allow: true) }
+                Button("仅本次允许") { preparePermission(approval, choice: .allowOnce) }
                     .buttonStyle(.borderedProminent)
                     .disabled(!approval.canDecide || approval.truncated)
-                Button("拒绝", role: .destructive) { preparePermission(approval, allow: false) }
+                if approval.remember != nil {
+                    Button("此工作区始终允许…") { preparePermission(approval, choice: .allowAlways) }
+                        .disabled(!approval.canDecide || approval.truncated)
+                }
+                Button("拒绝", role: .destructive) { preparePermission(approval, choice: .deny) }
                     .disabled(!approval.canDecide)
                 Spacer()
                 Button("填入会话 ID") { releaseSessionID = approval.sessionId }
@@ -245,6 +264,9 @@ struct ApprovalManagementView: View {
                 .font(.caption)
             if let resultText = operation.resultText, !resultText.isEmpty {
                 Text(resultText).font(.callout).textSelection(.enabled)
+            }
+            if let ruleId = operation.approvalRuleId {
+                LabeledContent("命中规则", value: ruleId).font(.caption).textSelection(.enabled)
             }
             if let content = operation.contentText {
                 ManagementText(text: content)
@@ -270,6 +292,10 @@ struct ApprovalManagementView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!operation.complete)
+                    if operation.rememberCommand != nil {
+                        Button("此工作区始终允许…") { prepareOperation(operation, action: .rememberCommand) }
+                            .disabled(!operation.complete)
+                    }
                     Button("拒绝", role: .destructive) { prepareOperation(operation, action: .deny) }
                 case "approved":
                     Button(operation.isCommand ? "执行" : "应用") { prepareOperation(operation, action: .apply) }
@@ -349,17 +375,27 @@ struct ApprovalManagementView: View {
         })
     }
 
-    private func preparePermission(_ approval: PermissionApproval, allow: Bool) {
-        guard approval.canDecide, !allow || !approval.truncated else { return }
+    private func preparePermission(_ approval: PermissionApproval, choice: PermissionChoice) {
+        guard approval.canDecide, choice == .deny || !approval.truncated else { return }
+        var subject = [approval.toolName, approval.approvalId] + approval.targetPaths
+        if choice == .allowAlways {
+            guard let preview = approval.remember else { return }
+            subject = [
+                preview.workspaceName,
+                "\(preview.rule.backendId) · \(preview.rule.profile) · \(preview.rule.tool)",
+                preview.rule.path,
+                "以后对此路径的同类请求将自动允许。可在自动审批规则中撤销。"
+            ]
+        }
         confirmation = OperatorDecision(
-            title: allow ? "单次允许" : "拒绝请求",
-            subject: [approval.toolName, approval.approvalId] + approval.targetPaths,
+            title: choice.title,
+            subject: subject,
             arguments: operatorCommand([
-                "decide", "--approval-id=\(approval.approvalId)", "--decision=\(allow ? "allow_once" : "deny")",
+                "decide", "--approval-id=\(approval.approvalId)", "--decision=\(choice.rawValue)",
                 "--payload-hash=\(approval.payloadHash)", "--server-epoch=\(approval.serverEpoch)",
                 "--attempt-id=\(approval.attemptId)"
             ]),
-            destructive: !allow
+            destructive: choice == .deny
         )
     }
 
@@ -367,20 +403,26 @@ struct ApprovalManagementView: View {
         let submitArguments = [action.command, "--operation-id=\(operation.operationId)"]
         var flags = [String]()
         switch action {
-        case .approve, .approveApply:
+        case .approve, .approveApply, .rememberCommand:
             flags += ["--payload-hash=\(operation.payloadHash)", "--expected-revision=\(operation.revision)"]
             if action == .approve { flags.append("--no-apply") }
+            if action == .rememberCommand { flags.append("--remember") }
         case .deny:
             flags.append("--expected-revision=\(operation.revision)")
         default:
             break
         }
+        let subject = action == .rememberCommand ? [
+            operation.rememberCommand ?? operation.operationId,
+            "执行本次命令。以后在同一工作区发起任务时选中这个命令，相同定义可自动执行。"
+        ] : [operation.kindLabel, operation.operationId] + operation.targets.map(\.path)
         let pending = OperatorDecision(
             title: action.title(isCommand: operation.isCommand),
-            subject: [operation.kindLabel, operation.operationId] + operation.targets.map(\.path),
+            subject: subject,
             arguments: operatorCommand(submitArguments + flags),
             destructive: action == .deny || action == .cancel,
-            startsCommand: operation.isCommand && (action == .apply || action == .approveApply) ? operation.operationId : nil,
+            startsCommand: operation.isCommand && (action == .apply || action == .approveApply || action == .rememberCommand)
+                ? operation.operationId : nil,
             cancelsOperation: action == .cancel
         )
         if action == .verify { submit(pending) } else { confirmation = pending }
@@ -412,6 +454,7 @@ struct ApprovalManagementView: View {
             guard target == scope else { return }
             result = output
             inspection = nil
+            rulesRefresh += 1
             reload()
         })
     }
@@ -467,10 +510,37 @@ private struct PermissionApproval: Decodable, Identifiable {
     let expiresAt: String
     let state: String
     let waitlisted: Bool
+    let remember: RememberedPermission?
 
     var id: String { approvalId }
     var truncated: Bool { argumentsText.hasSuffix("…[truncated]") }
     var canDecide: Bool { state == "pending" && waitlisted }
+}
+
+private enum PermissionChoice: String {
+    case allowOnce = "allow_once"
+    case allowAlways = "allow_always"
+    case deny
+
+    var title: String {
+        switch self {
+        case .allowOnce: "仅本次允许"
+        case .allowAlways: "此工作区始终允许"
+        case .deny: "拒绝请求"
+        }
+    }
+}
+
+private struct RememberedPermission: Decodable {
+    struct Rule: Decodable {
+        let backendId: String
+        let profile: String
+        let tool: String
+        let path: String
+    }
+
+    let rule: Rule
+    let workspaceName: String
 }
 
 private struct ApprovalPage: Decodable {
@@ -493,6 +563,8 @@ private struct ControlledOperation: Decodable, Identifiable {
     let revision: Int
     let contentBytes: Int
     let contentText: String?
+    let approvalRuleId: String?
+    let rememberCommand: String?
 
     var id: String { operationId }
     var isCommand: Bool { kind == "shell_exec" }
@@ -538,14 +610,15 @@ private enum Inspection: Identifiable {
 }
 
 private enum OperationAction: String {
-    case approve, approveApply, deny, apply, verify, cancel
+    case approve, approveApply, rememberCommand, deny, apply, verify, cancel
 
-    var command: String { self == .approveApply ? "approve" : rawValue }
+    var command: String { self == .approveApply || self == .rememberCommand ? "approve" : rawValue }
 
     func title(isCommand: Bool) -> String {
         switch self {
         case .approve: "仅批准"
         case .approveApply: isCommand ? "批准并执行" : "批准并应用"
+        case .rememberCommand: "保存规则并执行"
         case .deny: "拒绝操作"
         case .apply: isCommand ? "执行命令" : "应用补丁"
         case .verify: "核对结果"

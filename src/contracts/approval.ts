@@ -8,6 +8,7 @@
  */
 import type { ApprovalId, PrincipalId, RunId, SessionId, WorkspaceId } from "./ids.ts";
 import type { IsoTimestamp } from "./common.ts";
+import type { ApprovalRule } from "./approval-rule.ts";
 
 /** 同一 session/request_permission 可能承载授权、计划批准和问题选择，必须按实测 payload 分类。 */
 export const APPROVAL_REQUEST_KINDS = [
@@ -55,6 +56,11 @@ export const SYSTEM_DECISION_ACTORS = ["product_expiry", "channel_lost"] as cons
 export type ApprovalDecision = "allow_once" | "deny";
 export type LocalApprovalActor = "operator" | "static_preauthorization";
 
+export interface ApprovalRuleMatch {
+  readonly rule: ApprovalRule;
+  readonly target: string;
+}
+
 /** 本地决策界面所需的最小信息集（技术规格 §7）。缺项即拒绝，不用截断摘要诱导批准。 */
 export interface ApprovalSummary {
   readonly approvalId: ApprovalId;
@@ -85,4 +91,5 @@ export interface Approval {
   readonly decidedAt: IsoTimestamp | null;
   readonly createdAt: IsoTimestamp;
   readonly revision: number;
+  readonly ruleMatch?: ApprovalRuleMatch;
 }

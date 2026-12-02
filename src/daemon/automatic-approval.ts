@@ -13,7 +13,7 @@ import type { WorkspaceProfile } from "../contracts/workspace.ts";
 
 type AutoApproval = NonNullable<WorkspaceConfig["codebuddyAutoApproval"]>;
 
-function parseObject(text: string): Record<string, unknown> | null {
+export function parseApprovalObject(text: string): Record<string, unknown> | null {
   try {
     const value: unknown = JSON.parse(text);
     if (value !== null && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -53,7 +53,7 @@ export function decideCodebuddyToolApproval(
   request: Pick<ApprovalSummary, "requestKind" | "toolName" | "argumentsText" | "targetPaths">,
 ): ApprovalDecision {
   const policy = workspace.codebuddyAutoApproval;
-  const args = parseObject(request.argumentsText);
+  const args = parseApprovalObject(request.argumentsText);
   if (policy === undefined || args === null || request.requestKind !== "tool_permission") return "deny";
   const name = request.toolName;
   if (name === "Read") return nativeReadAllowed(args, workspaceRoot) ? "allow_once" : "deny";
@@ -97,11 +97,11 @@ export function decideOperationApproval(
   if (operation.kind === "shell_exec") {
     if (operation.policyVersion === TEMPORARY_COMMAND_POLICY_VERSION) {
       if (requested.temporaryCommand === undefined) return null;
-      const actual = temporaryCommandSchema.safeParse(parseObject(operation.contentText)?.["temporaryCommand"]);
+      const actual = temporaryCommandSchema.safeParse(parseApprovalObject(operation.contentText)?.["temporaryCommand"]);
       return actual.success && canonicalJson(actual.data) === canonicalJson(requested.temporaryCommand) ? "allow_once" : "deny";
     }
     if (requested.commandId === undefined) return null;
-    const id = parseObject(operation.contentText)?.["id"];
+    const id = parseApprovalObject(operation.contentText)?.["id"];
     return id === requested.commandId && policy?.commandIds.includes(requested.commandId) ? "allow_once" : "deny";
   }
   return null;

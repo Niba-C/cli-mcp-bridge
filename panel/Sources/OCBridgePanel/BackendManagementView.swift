@@ -222,7 +222,7 @@ struct BackendManagementView: View {
                         LabeledContent("凭据文件") { Text(authFile).textSelection(.enabled) }
                     }
                     if let approvals = detail.approvals {
-                        LabeledContent("审批模式", value: approvals.mode == "platform_auto" ? "平台自动审批" : "本机逐次审批")
+                        LabeledContent("审批模式", value: approvals.mode == "platform_auto" ? "平台自动审批" : "本机审批（规则或逐项）")
                     }
                     if let probe = detail.probe, let version = probe.observedVersion {
                         LabeledContent("最近版本探测") {

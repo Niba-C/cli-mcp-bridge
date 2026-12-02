@@ -348,7 +348,7 @@ function query(params) {
           type: "result",
           subtype: "success",
           is_error: false,
-          result: proposedOperations ?? "FAKE 结果",
+          result: proposedOperations ?? (prompt.includes("SCENARIO:long-result") ? "结果🙂".repeat(7_000) : "FAKE 结果"),
           session_id: "cb-fake-session",
           usage: { input_tokens: 3, output_tokens: 5 },
           num_turns: 1,

@@ -21,10 +21,9 @@ test("migrations 只在首次应用，重复执行不重复写版本", () => {
     assert.equal(store.migrate(), CURRENT_SCHEMA_VERSION);
     assert.equal(store.migrate(), CURRENT_SCHEMA_VERSION);
     const applied = store.appliedMigrations();
-    // OC-10 迁移 v6（操作记录 + 决策来源扩展）之后共六版。
     assert.deepEqual(
       applied.map((item) => item.version),
-      [1, 2, 3, 4, 5, 6],
+      [1, 2, 3, 4, 5, 6, 7],
     );
     assert.equal(applied[0]?.name, "initial-persistence");
     assert.equal(applied[1]?.name, "oc04-daemon-ownership");
@@ -32,6 +31,7 @@ test("migrations 只在首次应用，重复执行不重复写版本", () => {
     assert.equal(applied[3]?.name, "oc08-model-selection");
     assert.equal(applied[4]?.name, "oc09-backend-identity");
     assert.equal(applied[5]?.name, "oc10-operation-contract");
+    assert.equal(applied[6]?.name, "layered-approval-rules");
   } finally {
     store.close();
   }
@@ -54,10 +54,10 @@ test("OC-09 v5：默认行确定标记 opencode，新代际可登记其它后端
       const server = store.beginServerInstance({ serviceEpoch: service.serviceEpoch, backendId: "codebuddy", at: T1 });
       assert.equal(server.backendId, "codebuddy");
 
-      // 迁移列表完整：v1–v6。
+      // 迁移列表完整：v1–v7。
       assert.deepEqual(
         store.appliedMigrations().map((r) => r.version),
-        [1, 2, 3, 4, 5, 6],
+        [1, 2, 3, 4, 5, 6, 7],
       );
     } finally {
       store.close();
@@ -120,6 +120,11 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
   const downgrade = (dbPath: string, target: 3 | 4): void => {
     const db = new DatabaseSync(dbPath);
     db.exec("BEGIN");
+    db.exec("DROP TABLE approval_review_scopes");
+    db.exec("DROP TABLE registered_command_approval_rules");
+    db.exec("DROP TABLE workspace_approval_policies");
+    db.exec("DROP TABLE approval_rules");
+    db.prepare("DELETE FROM schema_migrations WHERE version = 7").run();
     // 先撤 v6：operations 引用 approvals，必须先去引用再换表。
     db.exec("DROP INDEX IF EXISTS ix_operations_run");
     db.exec("DROP INDEX IF EXISTS ix_operations_pending");
@@ -157,8 +162,8 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
     try {
       assert.deepEqual(
         store.appliedMigrations().map((row) => row.version),
-        [1, 2, 3, 4, 5, 6],
-        `v${target} 起点应补齐到 v6`,
+        [1, 2, 3, 4, 5, 6, 7],
+        `v${target} 起点应补齐到 v7`,
       );
       assert.equal(store.sessions.require(fixture.session.sessionId).backendId, "opencode");
       assert.equal(store.runs.require(runId).backendId, "opencode");
@@ -196,7 +201,7 @@ test("文件数据库重开后数据仍在：实体、回执、事件、绑定",
 
     store = BridgeStore.open(temp.path);
     // OC-10 后共六版 migration。
-    assert.equal(store.appliedMigrations().length, 6);
+    assert.equal(store.appliedMigrations().length, CURRENT_SCHEMA_VERSION);
     assert.equal(store.workspaces.get(fixture.workspaceId)?.name, "oc02-fixture");
 
     const session = store.sessions.require(fixture.session.sessionId);

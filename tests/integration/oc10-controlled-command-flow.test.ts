@@ -20,6 +20,7 @@ interface OperationView {
   readonly kind: string;
   readonly resultText: string | null;
   readonly decisionSource: string | null;
+  readonly approvalRuleId?: string;
 }
 
 const example = [
@@ -144,6 +145,64 @@ test("登记命令由 operator 核对完整参数后单次执行，记录真实�
   assert.ok(artifact);
   const read = await harness.client<{ page: { text: string } }>("artifact.read", { artifactId: artifact.artifactId });
   assert.match(read.page.text, /registered fixture/);
+});
+
+test("始终允许绑定登记命令的完整定义，重启后按本轮选择使用，改参和撤销都恢复待批", isolated, async (t) => {
+  const harness = await configured(t, { exitCode: 0 });
+  const { workspaces } = await harness.operator<{ workspaces: { name: string; workspaceId: string }[] }>("workspace.list");
+  const workspaceId = workspaces.find(({ name }) => name === "main")?.workspaceId;
+  assert.ok(workspaceId);
+  const { proposals: [first] } = await request(harness);
+  assert.ok(first);
+  await assert.rejects(harness.client("approval.rules.list"), { code: "UNAUTHORIZED" });
+  await assert.rejects(harness.operator("operation.approve", {
+    operationId: first.operationId, payloadHash: first.payloadHash, expectedRevision: first.revision + 1, remember: true,
+  }), { code: "REVISION_CONFLICT" });
+  const list = () => harness.operator<{ commandRules: { ruleId: string; commandId: string }[] }>("approval.rules.list", { workspaceId });
+  assert.deepEqual((await list()).commandRules, []);
+  const { applied } = await harness.operator<{ applied: OperationView }>("operation.approve", {
+    operationId: first.operationId, payloadHash: first.payloadHash, expectedRevision: first.revision, remember: true, apply: true,
+  });
+  assert.equal(applied.state, "applied");
+  const { commandRules: [rule] } = await list();
+  assert.equal(rule?.commandId, "smoke");
+  const target = join(harness.paths.workspacesDir, "main-g1", "built.txt");
+  assert.equal(readFileSync(target, "utf8"), "once\n");
+
+  let sessionId: string | undefined;
+  const start = async (tag: string, selected = true): Promise<OperationView> => {
+    const { runId, state } = await harness.client<{ runId: string; state: string }>("run.start", {
+      workspaceSlug: "main", prompt: "提议执行已登记的检查", clientRequestId: tag, waitMs: 10_000,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(selected ? { automaticOperations: { commandId: "smoke" } } : {}),
+    });
+    assert.equal(state, "completed");
+    sessionId = (await harness.client<{ sessionId: string }>("run.get", { runId })).sessionId;
+    await harness.waitFor("模型和命令执行结束", async () => (await harness.status())["activeRunId"] === null ? true : null);
+    const { operations: [operation] } = await harness.operator<{ operations: OperationView[] }>("operation.list", { runId });
+    assert.ok(operation);
+    return operation;
+  };
+  await harness.shutdown();
+  await harness.respawn();
+  assert.equal((await start("rule-unselected", false)).state, "proposed");
+  const automatic = await start("rule-selected");
+  assert.equal(automatic.state, "applied");
+  assert.equal(automatic.approvalRuleId, rule?.ruleId);
+  assert.equal(readFileSync(target, "utf8"), "once\nonce\n");
+
+  await harness.shutdown();
+  const config = JSON.parse(readFileSync(harness.configPath, "utf8"));
+  config.workspaces[0].commandPreview[0].timeoutMs -= 1;
+  writeFileSync(harness.configPath, JSON.stringify(config));
+  await harness.respawn();
+  sessionId = undefined;
+  assert.equal((await start("rule-changed")).state, "proposed");
+  await harness.operator("approval.rule.remove", { ruleId: rule?.ruleId });
+  assert.deepEqual((await list()).commandRules, []);
+  assert.equal((await start("rule-revoked")).state, "proposed");
+  assert.equal(readFileSync(target, "utf8"), "once\nonce\n");
+  assert.equal(existsSync(join(harness.workspaceDir, "built.txt")), false);
 });
 
 for (const backend of ["opencode", "codebuddy"] as const) {

@@ -45,7 +45,8 @@ import {
 import { listProcessTable } from "../../core/proc.ts";
 import { POLICY_REASON_MAX_CHARS, type PolicyAuditPhase } from "../../contracts/execution-policy.ts";
 import { CODEBUDDY_PINNED_CLI_VERSION } from "../../contracts/version.ts";
-import { nativeReadAllowed } from "../native-write.ts";
+import { MAX_VISIBLE_NATIVE_ARGUMENTS, nativeReadAllowed } from "../native-write.ts";
+import { codebuddyReviewPath } from "./review-read.ts";
 import { prepareNativeDeleteCommand } from "../native-delete.ts";
 import { isAnswerRepresentable, type InputAnswer, type QuestionSchema } from "../../contracts/input.ts";
 import { codebuddyQuestions } from "./questions.ts";
@@ -400,6 +401,8 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
     policyVersion: "oc10-native-v1:codebuddy:operator",
   };
   const autoMode = policy.mode === "platform_auto";
+  const manageReviewReads = command.manageReviewReads === true && !strictNativeWrite && !autoMode;
+  const reviewTools = ["Read", "Grep", "Glob"];
   const callbackToolUseIds = new Set<string>();
   const nativeWrites = new Map<string, { request: NonNullable<ReturnType<typeof prepareNativeChange>>; expiresAt?: number }>();
   const nativeStopped = (): boolean => abort.signal.aborted || Date.now() >= Date.parse(command.deadlineAt);
@@ -559,6 +562,12 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
       checked.expiresAt = expiry;
       return { behavior: "allow", updatedInput: prepared.input };
     }
+    const managedRead = manageReviewReads && reviewTools.includes(toolName);
+    const reviewPath = managedRead ? codebuddyReviewPath(toolName, input, cwd!) : null;
+    if (managedRead && (reviewPath === null || options.toolUseID === undefined ||
+        callbackToolUseIds.has(options.toolUseID) || interaction.stop.signal.aborted || options.signal?.aborted === true)) {
+      return { behavior: "deny", message: "读取和搜索只允许核对工作副本中的目标" };
+    }
     if (options.toolUseID !== undefined) callbackToolUseIds.add(options.toolUseID);
     if (autoMode && !fallbackWarningSent) {
       // 配了 platform_auto 却仍进回调：平台没按 auto 运行。不静默放行，转人工并写审计。
@@ -581,12 +590,17 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
     } catch {
       argumentsText = String(input);
     }
-    const targetPaths: string[] = [];
-    for (const key of ["file_path", "path", "notebook_path", "filePath"]) {
-      const value = input[key];
-      if (typeof value === "string") targetPaths.push(value);
+    if (managedRead && argumentsText.length > MAX_VISIBLE_NATIVE_ARGUMENTS) {
+      return { behavior: "deny", message: "读取和搜索参数超过审批显示上限" };
     }
-    const { decision } = await requestOperatorDecision({
+    const targetPaths: string[] = reviewPath === null ? [] : [reviewPath];
+    if (!managedRead) {
+      for (const key of ["file_path", "path", "notebook_path", "filePath"]) {
+        const value = input[key];
+        if (typeof value === "string") targetPaths.push(value);
+      }
+    }
+    const { decision, expiresAt } = await requestOperatorDecision({
       kind: "approval_requested",
       runId: command.runId,
       approvalId,
@@ -597,6 +611,11 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
       targetPaths: targetPaths.slice(0, 16),
       requestKind: "tool_permission",
     });
+    if (managedRead && decision === "allow_once" &&
+        (interaction.stop.signal.aborted || options.signal?.aborted === true || !(Date.now() < Date.parse(expiresAt ?? "")) ||
+         codebuddyReviewPath(toolName, input, cwd!) !== reviewPath)) {
+      return { behavior: "deny", message: "读取或搜索的目标已变化，或许可已失效" };
+    }
     if (decision === "allow_once") return { behavior: "allow" };
     return { behavior: "deny", message: `approval ${decision}` };
   };
@@ -607,7 +626,9 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
   const extraArgs = {
     ...(cliPort === null ? {} : { port: String(cliPort) }),
     // 锁定 SDK 0.3.291 不会下发 options.settings；CLI 的 --settings 由 extraArgs 透传。
-    ...(strictNativeWrite ? { settings: JSON.stringify({ permissions: { ask: nativeTools.tools.filter((tool) => tool !== "Read") } }) } : {}),
+    ...(strictNativeWrite || manageReviewReads ? { settings: JSON.stringify({ permissions: {
+      ask: strictNativeWrite ? nativeTools.tools.filter((tool) => tool !== "Read") : reviewTools,
+    } }) } : {}),
   };
   const beforeTool = async (input: Record<string, unknown>, fallbackId?: string): Promise<Record<string, unknown>> => {
     await auditHook("pre_tool")(input, fallbackId);
@@ -615,6 +636,14 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
       (!strictNativeWrite || nativePolicyConfirmed) && !interaction.stop.signal.aborted) {
       return { hookSpecificOutput: {
         hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "需要用户回答问题",
+      } };
+    }
+    const reviewTool = input["tool_name"];
+    if (manageReviewReads && typeof reviewTool === "string" && reviewTools.includes(reviewTool)) {
+      const allowedPath = !abort.signal.aborted && codebuddyReviewPath(reviewTool, input["tool_input"], cwd!) !== null;
+      return { hookSpecificOutput: {
+        hookEventName: "PreToolUse", permissionDecision: allowedPath ? "ask" : "deny",
+        permissionDecisionReason: allowedPath ? "由本机规则检查读取和搜索请求" : "读取和搜索目标必须位于工作副本内",
       } };
     }
     if (!strictNativeWrite) return {};

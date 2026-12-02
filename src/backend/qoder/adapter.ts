@@ -64,6 +64,7 @@ export interface QoderAdapterOptions {
   /** cli-login 经 SDK daemon 复用浏览器登录；会话配置仍独立。 */
   readonly authMode?: "cli-login" | "credential-file";
   readonly nativeWritePreview?: boolean;
+  readonly allowStaticPreauthorization?: boolean;
   readonly nativeDeletePreview?: boolean;
   readonly ephemeralReview?: boolean;
   readonly liveSessionPreview?: { readonly idleMs: number };
@@ -563,7 +564,9 @@ export class QoderAdapter implements ManagedAdapter {
       ),
     };
     const answer: ApprovalAnswer = await pending.sink.requestApproval(request);
-    const decision = this.nativeEditPreview && answer.decision === "allow_once" && answer.actor !== "operator"
+    const trusted = answer.actor === "operator" ||
+      (answer.actor === "static_preauthorization" && this.options.allowStaticPreauthorization === true);
+    const decision = this.nativeEditPreview && answer.decision === "allow_once" && !trusted
       ? "channel_lost" : answer.decision;
     this.send({
       kind: "approval_decision", approvalId: report.approvalId, decision,

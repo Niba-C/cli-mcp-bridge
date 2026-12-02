@@ -7,6 +7,7 @@
 import type { IsoTimestamp } from "../contracts/common.ts";
 import type { SqliteConnection } from "./db.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
+import { APPROVAL_RULE_STATEMENTS } from "./repositories/approval-rule.ts";
 
 export interface Migration {
   readonly version: number;
@@ -436,6 +437,16 @@ export const MIGRATIONS: readonly Migration[] = [
   MIGRATION_4,
   MIGRATION_5,
   MIGRATION_6,
+  {
+    version: 7,
+    name: "layered-approval-rules",
+    statements: [
+      ...APPROVAL_RULE_STATEMENTS,
+      "ALTER TABLE approvals ADD COLUMN rule_match TEXT",
+      "CREATE INDEX ix_approvals_rule_match ON approvals(decided_at) WHERE rule_match IS NOT NULL",
+      "ALTER TABLE operations ADD COLUMN approval_rule_id TEXT",
+    ],
+  },
 ];
 export const CURRENT_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
 

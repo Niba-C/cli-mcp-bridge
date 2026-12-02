@@ -35,6 +35,7 @@ import { resolveDaemonPaths } from "../daemon/layout.ts";
 import { InstanceLock, processIdentity } from "../daemon/lock.ts";
 import { IMPLEMENTED_TOOLS } from "../transport/handlers.ts";
 import { runConfigCommand, runManagementCommand } from "./manage.ts";
+import { runApprovalRulesCommand } from "./approval-rules.ts";
 import {
   UsageError,
   assertKnownFlags,
@@ -562,6 +563,8 @@ async function commandDaemon(positional: readonly string[], flags: ParsedArgs["f
 async function commandOperator(positional: readonly string[], flags: ParsedArgs["flags"]): Promise<CommandResult> {
   const sub = positional[1];
   const paths = daemonPaths(flags);
+  const rules = await runApprovalRulesCommand(sub, flags, paths.operatorSocket);
+  if (rules !== null) return rules;
   if (sub === "approvals") {
     assertKnownFlags(flags, ["data-dir"]);
     const result = (await ipcCall(paths.operatorSocket, "approval.list", {}, { timeoutMs: 5_000 })) as {
@@ -587,8 +590,8 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
   if (sub === "decide") {
     assertKnownFlags(flags, ["data-dir", "approval-id", "decision", "payload-hash", "server-epoch", "attempt-id"]);
     const decision = requireString(flags, "decision");
-    if (decision !== "allow_once" && decision !== "deny") {
-      throw new UsageError("--decision 只支持 allow_once|deny");
+    if (decision !== "allow_once" && decision !== "allow_always" && decision !== "deny") {
+      throw new UsageError("--decision 只支持 allow_once|allow_always|deny");
     }
     const payload = {
       approvalId: requireString(flags, "approval-id"),
@@ -640,7 +643,7 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
     return emitJson(flags, result, formatOperationDetail(result.operation));
   }
   if (sub === "approve") {
-    assertKnownFlags(flags, ["data-dir", "operation-id", "payload-hash", "expected-revision", "no-apply"]);
+    assertKnownFlags(flags, ["data-dir", "operation-id", "payload-hash", "expected-revision", "no-apply", "remember"]);
     const operationId = requireString(flags, "operation-id");
     const payloadHash = requireString(flags, "payload-hash");
     const expectedRevision = optionalInt(flags, "expected-revision");
@@ -651,7 +654,7 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
     const result = (await ipcCall(
       paths.operatorSocket,
       "operation.approve",
-      { operationId, payloadHash, expectedRevision, ...(apply ? { apply: true } : {}) },
+      { operationId, payloadHash, expectedRevision, ...(apply ? { apply: true } : {}), ...(flags["remember"] === true ? { remember: true } : {}) },
       { timeoutMs: 30_000 },
     )) as { operation: Record<string, unknown>; applied: Record<string, unknown> | null };
     return emitJson(flags, result, formatApprovalResult(result.operation, result.applied));
@@ -704,7 +707,7 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
     return emitJson(flags, result, `state=${String(result.operation["state"])}  ${String(result.operation["resultText"] ?? "")}`);
   }
   throw new UsageError(
-    "用法: zbridge operator <approvals|decide|release|status|operations|operation|approve|deny|apply|verify|cancel> …",
+    "用法: zbridge operator <approvals|decide|rules|rule-set|rule-remove|policy-set|common-rules|review-approvals|release|status|operations|operation|approve|deny|apply|verify|cancel> …",
   );
 }
 

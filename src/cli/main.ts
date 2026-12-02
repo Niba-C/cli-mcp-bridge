@@ -45,15 +45,25 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
   daemon stop --data-dir <d>                通过 operator 通道关停 daemon
   daemon status --data-dir <d> [--json]     查询 daemon 状态
   operator approvals --data-dir <d> [--json]      列出待批审批（operator 通道）
-  operator decide --data-dir <d> --approval-id <id> --decision allow_once|deny
+  operator decide --data-dir <d> --approval-id <id> --decision allow_once|allow_always|deny
            --payload-hash <h> --server-epoch <n> --attempt-id <a> [--json]
+  operator rules --data-dir <d> [--workspace-id <id>] [--json]
+  operator rule-set --data-dir <d> --backend <id> --profile review|edit --tool <name>
+           --selector exact|glob --path <path> --effect allow|ask|deny
+           [--workspace-id <id> --generation <n>] [--json]
+  operator rule-remove --data-dir <d> --rule-id <id> [--json]
+  operator common-rules --data-dir <d> [--json]     启用 CodeBuddy 只读与搜索通用规则
+  operator policy-set --data-dir <d> --workspace-id <id> --generation <n>
+           --inherit-global true|false --legacy-miss deny|ask [--json]
+  operator review-approvals --data-dir <d> --enabled true|false
+           [--workspace-id <id> --generation <n>] [--json]
   operator release --data-dir <d> --session-id <id> [--note <s>] [--json]
   operator operations --data-dir <d> [--run-id <id>] [--state <s>] [--json]
                                             列出受控补丁操作（operator 通道）
   operator operation --data-dir <d> --operation-id <id> [--json]
                                             查看单条操作的完整补丁正文
   operator approve --data-dir <d> --operation-id <id> --payload-hash <h>
-           --expected-revision <n> [--no-apply] [--json]
+           --expected-revision <n> [--no-apply] [--remember] [--json]
                                             批准补丁；默认批准后立即应用
   operator deny --data-dir <d> --operation-id <id> --expected-revision <n> [--json]
   operator apply --data-dir <d> --operation-id <id> [--json]

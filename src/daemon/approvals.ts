@@ -7,6 +7,8 @@
  * 换代/重启后旧审批一律不可复用；已终结 run 的迟到决定不能复活任何执行。
  */
 import type { ApprovalAnswer, BackendApprovalRequest } from "../contracts/backend.ts";
+import type { ApprovalRuleMatch } from "../contracts/approval.ts";
+import type { ApprovalRule, ApprovalRuleInput } from "../contracts/approval-rule.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
 import type { Approval, ApprovalDecision, LocalApprovalActor, Run } from "../contracts/index.ts";
 import { isTerminalRunState } from "../contracts/run.ts";
@@ -34,7 +36,16 @@ export interface ApprovalListItem {
   readonly expiresAt: string;
   readonly state: string;
   readonly waitlisted: boolean;
+  readonly remember?: ApprovalRulePreview;
 }
+
+export interface ApprovalRulePreview {
+  readonly rule: ApprovalRuleInput;
+  readonly workspaceName: string;
+}
+
+export type AutomaticToolDecision = ApprovalDecision | { readonly decision: ApprovalDecision; readonly match: ApprovalRuleMatch };
+type LocalApprovalResult = Approval & { readonly rememberedRule?: ApprovalRule };
 
 const ARGUMENTS_DISPLAY_LIMIT = 2_000;
 
@@ -45,7 +56,7 @@ function backendRequestKey(request: BackendApprovalRequest): string | undefined 
 
 interface ApprovalDecisionInput {
   readonly approvalId: string;
-  readonly decision: ApprovalDecision;
+  readonly decision: ApprovalDecision | "allow_always";
   readonly payloadHash: string;
   readonly serverEpoch: number;
   readonly attemptId: string;
@@ -56,11 +67,17 @@ export class DaemonApprovalQueue {
   private readonly waiters = new Map<ApprovalId, Waiter>();
   private readonly byBackendRequest = new Map<string, ApprovalId>();
   private readonly backendRequestByApproval = new Map<ApprovalId, string>();
-  private readonly automaticDecision: ((approval: Approval) => ApprovalDecision | null) | undefined;
+  private readonly automaticDecision: ((approval: Approval) => AutomaticToolDecision | null) | undefined;
+  private readonly previewRule: ((approval: Approval) => ApprovalRulePreview | null) | undefined;
 
-  constructor(store: BridgeStore, automaticDecision?: (approval: Approval) => ApprovalDecision | null) {
+  constructor(
+    store: BridgeStore,
+    automaticDecision?: (approval: Approval) => AutomaticToolDecision | null,
+    previewRule?: (approval: Approval) => ApprovalRulePreview | null,
+  ) {
     this.store = store;
     this.automaticDecision = automaticDecision;
+    this.previewRule = previewRule;
   }
 
   /** coordinator 的 onApprovalRecorded 回调入口：先于决策请求被调用。 */
@@ -85,7 +102,9 @@ export class DaemonApprovalQueue {
       const decision = this.automaticDecision(approval);
       if (decision !== null) {
         const { payloadHash, serverEpoch, attemptId } = approval.summary;
-        this.decideBound({ approvalId, decision, payloadHash, serverEpoch, attemptId }, "static_preauthorization");
+        const choice = typeof decision === "string" ? decision : decision.decision;
+        this.decideBound({ approvalId, decision: choice, payloadHash, serverEpoch, attemptId },
+          "static_preauthorization", typeof decision === "string" ? undefined : decision.match);
       }
     } catch {
       this.expireQuietly(approvalId);
@@ -136,14 +155,13 @@ export class DaemonApprovalQueue {
   /**
    * operator 决定一条待批。必须携带操作者在 approval.list 看到的上下文
    * （payloadHash／serverEpoch／attemptId），证明「参数没变、没换代、没换执行」。
-   * 任何校验失败都会先把审批落为不可复用状态再抛错；绝不留下可用的 pending，
-   * 落库失败时绝不返回 allow_once（决策由本方法单点落库）。
+   * 绑定失效时先作废请求。若当前请求无法保存为规则，操作者仍可逐项决定。
    */
-  decide(input: ApprovalDecisionInput): Approval {
+  decide(input: ApprovalDecisionInput): LocalApprovalResult {
     return this.decideBound(input, "operator");
   }
 
-  private decideBound(input: ApprovalDecisionInput, actor: LocalApprovalActor): Approval {
+  private decideBound(input: ApprovalDecisionInput, actor: LocalApprovalActor, match?: ApprovalRuleMatch): LocalApprovalResult {
     if (!isId("approval", input.approvalId)) {
       throw new ZBridgeError("INVALID_ARGUMENT", "approvalId 形状非法");
     }
@@ -219,15 +237,22 @@ export class DaemonApprovalQueue {
 
     // 单点落库：本方法是唯一把 pending → 决定写库的地方。
     // 落库失败（含已过期）时**绝不**把 allow_once 交给等待者。
-    let updated: Approval;
+    let remember: ApprovalRuleInput | undefined;
+    if (input.decision === "allow_always") {
+      remember = this.previewRule?.(approval)?.rule;
+      if (remember === undefined) throw new ZBridgeError("POLICY_REVOKED", "该请求不能保存为工作区规则，仍可逐项决定");
+    }
+    const decision = input.decision === "allow_always" ? "allow_once" : input.decision;
+    const ruleAction = remember !== undefined ? { remember } : match === undefined ? undefined : { match };
+    let updated: LocalApprovalResult;
     try {
-      updated = this.store.recordLocalApprovalDecision(input.approvalId, input.decision, undefined, actor);
+      updated = this.store.recordLocalApprovalDecision(input.approvalId, decision, undefined, actor, ruleAction);
     } catch (error) {
       this.resolveWaiter(input.approvalId, { decision: "channel_lost", actor: "channel_lost" });
       if (error instanceof ZBridgeError) throw error;
       throw new ZBridgeError("APPROVAL_EXPIRED", "审批落库失败，许可不会被应用");
     }
-    this.resolveWaiter(input.approvalId, { decision: input.decision, actor });
+    this.resolveWaiter(input.approvalId, { decision, actor });
     return updated;
   }
 
@@ -264,27 +289,31 @@ export class DaemonApprovalQueue {
   }
 
   list(): readonly ApprovalListItem[] {
-    const pending = new Set(this.waiters.keys());
-    return this.store.listPendingApprovals().map((approval) => ({
-      approvalId: approval.approvalId,
-      runId: approval.summary.runId,
-      sessionId: approval.summary.sessionId,
-      workspaceId: approval.summary.workspaceId,
-      attemptId: approval.summary.attemptId,
-      serverEpoch: approval.summary.serverEpoch,
-      requestKind: approval.summary.requestKind,
-      toolName: approval.summary.toolName,
-      toolCallId: approval.summary.toolCallId,
-      argumentsText:
-        approval.summary.argumentsText.length > ARGUMENTS_DISPLAY_LIMIT
-          ? `${approval.summary.argumentsText.slice(0, ARGUMENTS_DISPLAY_LIMIT)}…[truncated]`
-          : approval.summary.argumentsText,
-      targetPaths: approval.summary.targetPaths,
-      payloadHash: approval.summary.payloadHash,
-      expiresAt: approval.summary.expiresAt,
-      state: approval.state,
-      waitlisted: pending.has(approval.approvalId),
-    }));
+    return this.store.listPendingApprovals().map((approval) => {
+      const waitlisted = this.waiters.has(approval.approvalId);
+      const remember = waitlisted ? this.previewRule?.(approval) : null;
+      return {
+        approvalId: approval.approvalId,
+        runId: approval.summary.runId,
+        sessionId: approval.summary.sessionId,
+        workspaceId: approval.summary.workspaceId,
+        attemptId: approval.summary.attemptId,
+        serverEpoch: approval.summary.serverEpoch,
+        requestKind: approval.summary.requestKind,
+        toolName: approval.summary.toolName,
+        toolCallId: approval.summary.toolCallId,
+        argumentsText:
+          approval.summary.argumentsText.length > ARGUMENTS_DISPLAY_LIMIT
+            ? `${approval.summary.argumentsText.slice(0, ARGUMENTS_DISPLAY_LIMIT)}…[truncated]`
+            : approval.summary.argumentsText,
+        targetPaths: approval.summary.targetPaths,
+        payloadHash: approval.summary.payloadHash,
+        expiresAt: approval.summary.expiresAt,
+        state: approval.state,
+        waitlisted,
+        ...(remember == null ? {} : { remember }),
+      };
+    });
   }
 
   pendingCount(): number {

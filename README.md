@@ -17,7 +17,7 @@ Bridge local AI coding CLIs to MCP clients using your own accounts.
 - SQLite 保存任务、回执和会话，支持断连后找回、重启后续接。
 - 默认同时执行 1 个任务，可配置为 1 至 4 个。不同工作副本可以并行，同一副本独占执行。
 - 三后端提供受控补丁和登记命令。单文件编辑由管理员按工作区在 macOS Seatbelt 下开启。
-- OpenCode 和 CodeBuddy 支持运行中追加指令、事实问答、附加文本工件、工作区自动审批和临时测试命令。 [调用示例](docs/MCP.md#同轮交互与工件)
+- OpenCode 和 CodeBuddy 支持运行中追加指令、事实问答、附加文本工件和临时测试命令。 [调用示例](docs/MCP.md#同轮交互与工件)
 
 当前验证平台为 **macOS、Node.js 24.18.0**。Windows 尚不支持；Linux 未做实际验收。后端 CLI 锁定版本及认证方式见 [兼容性](docs/COMPATIBILITY.md)。
 
@@ -108,7 +108,7 @@ node bin/cli-mcp-bridge.mjs status \
 
 工作区会复制到后台管理的副本中；模型输入、读取的代码及输出会按后端功能发送给服务商。任务结果、事件、会话和备份保存在本机数据目录中，备份可能包含凭据。只选择你有权交给服务商处理的代码。
 
-本机 `operator` 命令处理单次审批。OpenCode 和 CodeBuddy 可为特定工作区配置按路径和登记命令的自动审批。写入与命令预览要求 macOS Seatbelt，diff 审核通过后可用 `run apply` 交付到源目录。服务使用同一操作系统用户和本机账号。 [配置与审批](docs/USAGE.md#审批与隔离编辑)
+通过管理面板或本机 `operator` 管理通用规则、工作区规则和待批项。对符合条件的请求，可以单次允许或保存工作区规则。写入与命令预览使用 macOS Seatbelt 工作副本，审核 diff 后可用 `run apply` 交付到源目录。 [配置与审批](docs/USAGE.md#分层自动审批)
 
 从 0.1.0 升级时请重启 daemon 并重载 MCP 客户端。旧命令和默认路径仍可使用。具体位置见 [使用说明](docs/USAGE.md#默认路径与兼容)。
 

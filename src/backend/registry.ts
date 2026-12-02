@@ -15,6 +15,7 @@ import type { IsoTimestamp } from "../contracts/common.ts";
 import { isTerminalRunState, type RunState } from "../contracts/run.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
 import { payloadHash } from "../contracts/json.ts";
+import { AGENT_REPORT_MAX_CHARS } from "../contracts/paging.ts";
 
 /**
  * scheduler／daemon 需要的 worker 生命周期面。
@@ -210,13 +211,17 @@ export class SdkRunCoordinator implements RunCoordinator {
       // OC-10-03：补丁提议必须在 run 进入终态之前落库，否则会被
       // proposeOperation 以「终态 run」拒绝。此时 run 仍是 running。
       this.notifyBeforeTerminal(runId, outcome.agentReported ?? "");
+      const text = outcome.agentReported?.trim() ?? "";
+      const suffix = "\n…[模型回复超出结果保存上限]";
+      const report = text.length <= AGENT_REPORT_MAX_CHARS ? text :
+        text.slice(0, AGENT_REPORT_MAX_CHARS - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix;
       // completed 必须有 draining 证据链；直接从 running 写结果会被存储层拒绝。
       this.driveTo(runId, "draining");
       try {
         this.store.completeRunWithResult(
           runId,
           {
-            ...(outcome.agentReported !== null ? { agentReported: [{ text: outcome.agentReported }] } : {}),
+            ...(report === "" ? {} : { agentReported: [{ text: report }] }),
             observed: [
               { text: `stopReason=${outcome.stopReason ?? "none"}` },
               { text: `usageSource=${outcome.usage.source}` },

@@ -8,7 +8,7 @@ import {
 } from "../contracts/controlled-command.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
 import type { OperationId, RunId, WorkspaceId } from "../contracts/ids.ts";
-import { canonicalJson } from "../contracts/json.ts";
+import { canonicalJson, payloadHash } from "../contracts/json.ts";
 import { OPERATION_LIMITS, recomputeOperationPayloadHash, type OperationRecord } from "../contracts/operation.ts";
 import type { BackendId } from "../contracts/version.ts";
 import {
@@ -132,6 +132,27 @@ export class ControlledCommandService {
     const plan = this.plan(declaration, copyRoot, record.runId, temporary);
     if (canonicalJson(plan) !== record.contentText) throw new Error("command_changed");
     return plan;
+  }
+
+  registeredApproval(record: OperationRecord): { commandId: string; definitionHash: string } | null {
+    if (record.kind !== "shell_exec" || record.policyVersion !== POLICY_VERSION || record.backendId === "qoder") return null;
+    const workspace = this.options.store.workspaces.require(record.workspaceId);
+    if (workspace.copyRoot === null || workspace.generation !== record.workspaceGeneration) return null;
+    try {
+      const plan = this.approvedPlan(record, workspace.copyRoot);
+      const declared = this.options.configFor(record.backendId, record.workspaceId).find(({ id }) => id === plan.id);
+      if (declared === undefined) return null;
+      return {
+        commandId: plan.id,
+        // HOME and TMPDIR are private to each run. Use their stable relative names in the rule.
+        definitionHash: payloadHash({
+          policyVersion: POLICY_VERSION, declared, executable: plan.executable,
+          executableIdentity: plan.executableIdentity, cwd: plan.cwd, env: controlledCommandEnvironment("."),
+        }),
+      };
+    } catch {
+      return null;
+    }
   }
 
   private profilePath(operationId: OperationId): string {

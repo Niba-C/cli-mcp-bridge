@@ -174,6 +174,39 @@ test("OC-09-05：能力表与三后端查询经 gateway 返回稳定归属，run
   assert.equal((JSON.parse(runResult.stdout) as Record<string, unknown>)["backendId"], "codebuddy");
 });
 
+test("CodeBuddy 长回复完成并按 Unicode 码点分页，拼接后保持完整", async (t) => {
+  const harness = await startDaemon({
+    scenario: "text-happy", defaultBackend: "codebuddy",
+    sdkBackends: { codebuddy: { executable: NODE, model: "glm-5.3", fakeModule: CB_FAKE } },
+  });
+  const gateway = await connectGateway(harness.dataRoot, "codebuddy-long-result");
+  t.after(async () => {
+    await gateway.close();
+    await harness.shutdown();
+    cleanupHarness(harness);
+  });
+  const { structuredContent: caps } = await gateway.call("agent_capabilities", {});
+  const { structuredContent: list } = await gateway.call("workspace_list", {});
+  const { workspaceId } = (list as { workspaces: { workspaceId: string; name: string }[] }).workspaces.find(({ name }) => name === "main")!;
+  const { structuredContent: started } = await gateway.call("agent_start", {
+    workspaceId, serviceEpoch: caps?.["serviceEpoch"], prompt: "SCENARIO:long-result", clientRequestId: "long-result-1",
+  });
+  const runId = started?.["runId"];
+  await gateway.call("agent_wait", { runs: [{ runId }], returnWhen: "all_terminal", timeoutMs: 25_000 });
+  const { structuredContent: snapshot } = await gateway.call("agent_get", { runId });
+  assert.equal(snapshot?.["state"], "completed");
+  const read = async (offset: number) => {
+    const result = await gateway.call("agent_result", { runId, section: "agentReported", offset });
+    assert.notEqual(result.isError, true, JSON.stringify(result.structuredContent));
+    return result.structuredContent?.["page"] as { text: string; hasMore: boolean; nextOffset: number };
+  };
+  const first = await read(0);
+  assert.equal(first.hasMore, true);
+  const second = await read(first.nextOffset);
+  assert.equal(second.hasMore, false);
+  assert.equal(first.text + second.text, "结果🙂".repeat(7_000));
+});
+
 test("OC-09-07 / B12：gateway 断连不取消 CodeBuddy run，重连凭原 runId 取回且不二次派发", async (t) => {
   const harness = await startDaemon({
     scenario: "text-happy",

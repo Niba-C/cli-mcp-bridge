@@ -451,7 +451,9 @@ const SCENARIOS: Record<string, Scenario> = {
     },
   },
   "oc10-command-happy": {
+    restartTimelineOnPrompt: true,
     steps: [
+      { delay: 0, run: () => { messages.length = 0; } },
       userMessage(10), assistantStart(40, M1, parentUser),
       textStep(60, M1, "prt_command", "<<<ZBRIDGE_COMMAND\nsmoke\nZBRIDGE_COMMAND>>>"),
       finishStep(90, M1, "stop"), idleStep(100),

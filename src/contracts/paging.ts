@@ -21,6 +21,9 @@ export interface TextPage {
 }
 
 export const RESULT_PAGE_MAX_CHARS = 16_000;
+// The model reply is paged for clients. Leave room for JSON escaping and metadata
+// when the manifest crosses the daemon's 1 MiB IPC frame.
+export const AGENT_REPORT_MAX_CHARS = 96_000;
 
 export function countCodePoints(text: string): number {
   let count = 0;

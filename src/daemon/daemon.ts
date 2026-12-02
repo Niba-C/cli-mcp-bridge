@@ -33,9 +33,11 @@ import type {
   BackendSessionRef,
   ControlChannelIsolationStatus,
 } from "../contracts/backend.ts";
-import type { ApprovalDecision, ApprovalSummary } from "../contracts/approval.ts";
+import type { ApprovalDecision } from "../contracts/approval.ts";
+import type { ApprovalRule, ApprovalRuleInput, WorkspaceApprovalPolicy } from "../contracts/approval-rule.ts";
 import type { InputAnswer } from "../contracts/input.ts";
 import type { AutomaticOperations } from "../contracts/tools.ts";
+import { TEMPORARY_COMMAND_POLICY_VERSION } from "../contracts/controlled-command.ts";
 import {
   PATCH_EXECUTION,
   nativeApprovalCapability,
@@ -64,7 +66,8 @@ import { ArtifactManager, type WorkspacePatchHandoffTarget } from "./artifacts.t
 import { WORKSPACE_PATCH_LABEL } from "../core/workspace-patch.ts";
 import { BridgeStore } from "../storage/store.ts";
 import { DaemonApprovalQueue, type ApprovalListItem } from "./approvals.ts";
-import { decideCodebuddyToolApproval, decideOpencodeToolApproval, decideOperationApproval } from "./automatic-approval.ts";
+import { ApprovalRules } from "./approval-rules.ts";
+import { decideOperationApproval } from "./automatic-approval.ts";
 import { ControlledCommandService } from "./controlled-commands.ts";
 import { IpcServer } from "./ipc.ts";
 import { resolveDaemonPaths, type DaemonPaths } from "./layout.ts";
@@ -362,7 +365,8 @@ export class Daemon {
           copyRoot: registration.workspace.copyRoot ?? null,
         });
       }
-      this.approvals = new DaemonApprovalQueue(this.store, ({ summary }) => this.automaticToolDecision(summary));
+      const rules = this.approvalRules();
+      this.approvals = new DaemonApprovalQueue(this.store, ({ summary }) => rules.decide(summary), ({ summary }) => rules.preview(summary));
       ensureDaemonDir(this.paths.artifactsDir);
       this.artifacts = new ArtifactManager(this.store, this.paths.artifactsDir, this.options.config.limits);
       this.controlledCommands = new ControlledCommandService({
@@ -455,7 +459,19 @@ export class Daemon {
         const session = store.sessions.require(run.sessionId);
         const workspace = store.workspaces.require(session.workspaceId);
         const policy = this.options.config.workspaces.find((entry) => entry.id === workspace.name)?.[`${run.backendId}AutoApproval`];
-        await this.requireOperationService().applyAutomatic(runId, (record) => decideOperationApproval(policy, record, requested), context);
+        const rule = requested.commandId === undefined ? undefined : store.approvalRules.listCommands(workspace.workspaceId, workspace.generation)
+          .find((item) => item.backendId === run.backendId && item.profile === run.profile && item.commandId === requested.commandId);
+        const { legacyMiss } = store.approvalRules.getPolicy(workspace.workspaceId, workspace.generation);
+        await this.requireOperationService().applyAutomatic(runId, (record) => {
+          if (record.kind === "shell_exec" && record.policyVersion !== TEMPORARY_COMMAND_POLICY_VERSION && rule !== undefined) {
+            const current = this.controlledCommands?.registeredApproval(record);
+            return current?.commandId === rule.commandId && current.definitionHash === rule.definitionHash
+              ? { approvalRuleId: rule.ruleId } : null;
+          }
+          if (record.kind === "shell_exec" && record.policyVersion !== TEMPORARY_COMMAND_POLICY_VERSION && policy === undefined) return null;
+          const decision = decideOperationApproval(policy, record, requested);
+          return decision === "deny" && legacyMiss === "ask" && record.policyVersion !== TEMPORARY_COMMAND_POLICY_VERSION ? null : decision;
+        }, context);
       },
     });
   }
@@ -468,7 +484,7 @@ export class Daemon {
     if (backendId === "qoder" || !this.isolation.enforced || config === undefined) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "本轮自动应用需要 OpenCode 或 CodeBuddy 的隔离工作区");
     }
-    if ((requested.patch === true || requested.commandId !== undefined) && config[`${backendId}AutoApproval`] === undefined) {
+    if (requested.patch === true && config[`${backendId}AutoApproval`] === undefined) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "本轮自动应用需要为所选后端配置工作区自动审批规则");
     }
     if (requested.patch === true && profile !== "review") {
@@ -484,16 +500,8 @@ export class Daemon {
     }
   }
 
-  private automaticToolDecision(approval: ApprovalSummary): ApprovalDecision | null {
-    if (!this.isolation.enforced) return null;
-    const store = this.requireStore();
-    const run = store.runs.require(approval.runId);
-    if (run.backendId === "qoder") return null;
-    const workspace = store.workspaces.require(approval.workspaceId);
-    const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
-    if (config?.[`${run.backendId}AutoApproval`] === undefined || workspace.copyRoot === null) return null;
-    return run.backendId === "opencode" ? decideOpencodeToolApproval(config, run.profile, approval)
-      : decideCodebuddyToolApproval(config, workspace.copyRoot, run.profile, approval);
+  private approvalRules(): ApprovalRules {
+    return new ApprovalRules(this.requireStore(), this.options.config, this.isolation.enforced);
   }
 
   /** OC-10-03：补丁提议的摄入钩子，供两个 coordinator 在 run 收敛前调用。 */
@@ -765,7 +773,9 @@ export class Daemon {
             strictNativeWriteApprovals,
             allowNativeWrite: strictNativeWriteApprovals && workspaceConfig?.codebuddyWritePreview === true,
             allowNativeDelete: strictNativeWriteApprovals && workspaceConfig?.codebuddyNativeDeletePreview === true,
-            allowStaticPreauthorization: this.isolation.enforced && workspaceConfig?.codebuddyAutoApproval !== undefined,
+            allowStaticPreauthorization: sandboxProfile !== null,
+            manageReviewReads: () => session.profile === "review" && sandboxProfile !== null &&
+              this.approvalRules().manageReviewReads(store.workspaces.require(session.workspaceId)),
             approvalTimeoutMs: this.options.config.limits.approvalTimeoutMs,
             ...(testSdkModuleId === undefined ? {} : { sdkModuleId: testSdkModuleId }),
             ...(this.options.testSdkDeadlineGraceMs === undefined ? {} : { deadlineGraceMs: this.options.testSdkDeadlineGraceMs }),
@@ -847,6 +857,7 @@ export class Daemon {
             authMode: qoderEntry?.auth.mode ?? "credential-file",
             nativeWritePreview,
             nativeDeletePreview,
+            allowStaticPreauthorization: sandboxProfile !== null && qoderEntry?.approvals.mode === "operator",
             ephemeralReview,
             ...((nativeWritePreview || nativeDeletePreview) && workspaceConfig?.qoderLiveSessionPreview === true
               ? { liveSessionPreview: { idleMs: this.options.config.limits.idleWorkerMs } } : {}),
@@ -2192,11 +2203,27 @@ export class Daemon {
       }
       case "approval.list":
         return { approvals: this.requireApprovals().list() };
+      case "approval.rules.list":
+        return this.approvalRules().list(payload["workspaceId"] as WorkspaceId | undefined);
+      case "approval.rule.put":
+        return this.approvalRules().put(payload["rule"] as ApprovalRuleInput,
+          payload["workspaceId"] as WorkspaceId | undefined, payload["generation"] as number | undefined);
+      case "approval.rule.remove":
+        return this.approvalRules().remove(payload["ruleId"] as string);
+      case "approval.rules.common":
+        return this.approvalRules().enableCommonRules();
+      case "approval.policy.set":
+        return this.approvalRules().setPolicy(payload["workspaceId"] as WorkspaceId, payload["generation"] as number, {
+          inheritGlobal: payload["inheritGlobal"] as boolean, legacyMiss: payload["legacyMiss"] as WorkspaceApprovalPolicy["legacyMiss"],
+        });
+      case "approval.review.set":
+        return this.approvalRules().setReview(payload["enabled"] as boolean,
+          payload["workspaceId"] as WorkspaceId | undefined, payload["generation"] as number | undefined);
       case "approval.decide":
         return projectApproval(
           this.requireApprovals().decide({
             approvalId: payload["approvalId"] as string,
-            decision: payload["decision"] === "allow_once" ? "allow_once" : "deny",
+            decision: payload["decision"] as ApprovalDecision | "allow_always",
             payloadHash: payload["payloadHash"] as string,
             serverEpoch: payload["serverEpoch"] as number,
             attemptId: payload["attemptId"] as string,
@@ -2230,8 +2257,9 @@ export class Daemon {
       }
       case "operation.get": {
         const record = this.requireOperationService().get(payload["operationId"] as string);
+        const rememberCommand = record.state === "proposed" ? this.controlledCommands?.registeredApproval(record) : null;
         // 只有 operator 通道能看到完整补丁正文；客户端摘要不含正文。
-        return { operation: { ...projectOperation(record), contentText: record.contentText } };
+        return { operation: { ...projectOperation(record), contentText: record.contentText, rememberCommand: rememberCommand?.commandId ?? null } };
       }
       case "operation.approve": {
         const service = this.requireOperationService();
@@ -2241,6 +2269,7 @@ export class Daemon {
           operationId,
           payloadHash: payload["payloadHash"] as string,
           expectedRevision: payload["expectedRevision"] as number,
+          ...(payload["remember"] === true ? { remember: true } : {}),
           ...(payload["apply"] === true && !command ? { apply: true } : {}),
         });
         const applied = command && payload["apply"] === true ? await service.applyCommand(operationId) : decision.applied;
@@ -2302,6 +2331,9 @@ export class Daemon {
         handles.length === 0 ? "not_started" : handles.some((handle) => handle.adapter.isWorkerAlive) ? "running" : "stopped";
       const observedVersion =
         handles.map((handle) => handle.adapter.observedCliVersion ?? null).find((value): value is string => value !== null) ?? null;
+      const staticApproval = entry.enabled && this.isolation.enforced &&
+        ((id !== "qoder" && this.options.config.workspaces.some((workspace) => workspace[`${id}AutoApproval`] !== undefined)) ||
+          this.approvalRules().hasAllow(id));
       if (entry.adapter === OPENCODE_ADAPTER_ID) {
         summaries.push({
           id,
@@ -2313,9 +2345,7 @@ export class Daemon {
           allowedModels: this.modelGate?.allowed ?? [],
           configuredVersion: entry.pinnedVersion,
           observedVersion,
-          execution: nativeApprovalCapability(id, "operator",
-            entry.enabled && this.isolation.enforced &&
-              this.options.config.workspaces.some((workspace) => workspace.opencodeAutoApproval !== undefined)),
+          execution: nativeApprovalCapability(id, "operator", staticApproval),
         });
       } else {
         summaries.push({
@@ -2329,9 +2359,7 @@ export class Daemon {
           configuredVersion: entry.pinnedVersion,
           observedVersion,
           // OC-10-04：审批来源按配置模式声明；platformNative 只在该后端实测通过时为 true。
-          execution: nativeApprovalCapability(id, entry.approvals.mode,
-            id === "codebuddy" && entry.enabled && this.isolation.enforced &&
-              this.options.config.workspaces.some((workspace) => workspace.codebuddyAutoApproval !== undefined)),
+          execution: nativeApprovalCapability(id, entry.approvals.mode, entry.approvals.mode === "operator" && staticApproval),
         });
       }
     }
@@ -2583,6 +2611,7 @@ function projectApproval(approval: {
   decisionActor: string | null;
   decidedAt: string | null;
   summary: { expiresAt: string };
+  rememberedRule?: ApprovalRule;
 }): Record<string, unknown> {
   return {
     approvalId: approval.approvalId,
@@ -2590,6 +2619,7 @@ function projectApproval(approval: {
     decisionActor: approval.decisionActor,
     decidedAt: approval.decidedAt,
     expiresAt: approval.summary.expiresAt,
+    ...(approval.rememberedRule === undefined ? {} : { rememberedRule: approval.rememberedRule }),
   };
 }
 

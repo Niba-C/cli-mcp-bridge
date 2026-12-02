@@ -230,6 +230,7 @@ export interface OperationTarget {
  * 写入后不再变化；任何变化都必须是一条**新**操作。
  */
 export interface OperationRecord {
+  readonly approvalRuleId?: string;
   readonly operationId: OperationId;
   readonly ownerId: PrincipalId;
   readonly runId: RunId;

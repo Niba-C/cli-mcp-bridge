@@ -73,6 +73,7 @@ export interface CodebuddyAdapterOptions {
   readonly allowNativeWrite?: boolean;
   readonly allowNativeDelete?: boolean;
   readonly allowStaticPreauthorization?: boolean;
+  readonly manageReviewReads?: () => boolean;
   readonly serverEpoch: number;
   /** 测试注入：worker 的 --sdk-module（默认真实 SDK 包名）。 */
   readonly sdkModuleId?: string;
@@ -250,6 +251,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
       resume,
       sessionId: resume === null ? this.pendingSessionId(spec) : null,
       policy: this.policy,
+      ...(this.options.manageReviewReads?.() === true ? { manageReviewReads: true } : {}),
     });
 
     try {
@@ -617,7 +619,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
       ? "channel_lost" : answer.decision;
     this.send({
       kind: "approval_decision", approvalId: report.approvalId, decision,
-      ...(this.options.strictNativeWriteApprovals === true ? { expiresAt: request.expiresAt } : {}),
+      expiresAt: request.expiresAt,
     });
   }
 

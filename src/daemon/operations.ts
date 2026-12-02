@@ -94,6 +94,7 @@ export function projectOperation(record: OperationRecord): Record<string, unknow
     payloadHash: record.payloadHash,
     policyVersion: record.policyVersion,
     decisionSource: record.decisionSource,
+    ...(record.approvalRuleId === undefined ? {} : { approvalRuleId: record.approvalRuleId }),
     approvalId: record.approvalId,
     expiresAt: record.expiresAt,
     approvedAt: record.approvedAt,
@@ -258,9 +259,15 @@ export class OperationService {
    * 人工批准。`payloadHash` 与 `expectedRevision` 是 operator 在列表里看到的那一份，
    * 允许省略？不：必须显式给出，防止「看到的和批准的不是一条」。
    */
-  approve(input: BoundOperationDecision & { readonly apply?: boolean }): OperationDecision {
+  approve(input: BoundOperationDecision & { readonly apply?: boolean; readonly remember?: boolean }): OperationDecision {
     const record = this.requireDecisionSnapshot(input);
-    const approved = this.store.approveOperation(record.operationId, "operator", { at: this.now() });
+    const rememberCommand = input.remember === true ? this.commands?.registeredApproval(record) ?? null : null;
+    if (input.remember === true && rememberCommand === null) {
+      throw new ZBridgeError("POLICY_REVOKED", "此操作无法保存为已登记命令的审批规则");
+    }
+    const approved = this.store.approveOperation(record.operationId, "operator", {
+      at: this.now(), ...(rememberCommand === null ? {} : { rememberCommand }),
+    });
     if (input.apply !== true) return { operation: approved, applied: null };
     return { operation: approved, applied: this.applyOperation(record.operationId) };
   }
@@ -293,7 +300,7 @@ export class OperationService {
   /** 自动决定只处理本轮正常收尾后仍在待批的提议。执行与人工路径共用检查和回执。 */
   async applyAutomatic(
     runId: RunId,
-    decide: (record: OperationRecord) => ApprovalDecision | null,
+    decide: (record: OperationRecord) => ApprovalDecision | { readonly approvalRuleId: string } | null,
     context: CompletedRunContext,
   ): Promise<void> {
     if (this.store.runs.get(runId)?.state !== "completed") return;
@@ -302,7 +309,7 @@ export class OperationService {
       if (proposal.state !== "proposed") continue;
       try {
         const decision = decide(proposal);
-        if (decision !== "allow_once" && decision !== "deny") continue;
+        if (decision === null) continue;
         if (!context.canContinue()) return;
         const record = this.requireDecisionSnapshot({
           operationId: proposal.operationId, payloadHash: proposal.payloadHash, expectedRevision: proposal.revision,
@@ -321,7 +328,9 @@ export class OperationService {
           this.store.denyOperation(record.operationId, "static_preauthorization", at);
           continue;
         }
-        this.store.approveOperation(record.operationId, "static_preauthorization", { at });
+        this.store.approveOperation(record.operationId, "static_preauthorization", {
+          at, ...(typeof decision === "string" ? {} : { approvalRuleId: decision.approvalRuleId }),
+        });
         const applied = record.kind === "shell_exec"
           ? await this.applyCommand(record.operationId, context.reserveCommandSlot)
           : this.applyOperation(record.operationId, runId);

@@ -12,6 +12,7 @@ import { assertIsoTimestamp, assertOwned, assertWorkspaceAllowed } from "../cont
 import { ZBridgeError } from "../contracts/errors.ts";
 import type { ApprovalId, ArtifactId, OperationId, PrincipalId, RunId, SessionId, WorkspaceId } from "../contracts/ids.ts";
 import { payloadHash, sha256Hex } from "../contracts/json.ts";
+import { AGENT_REPORT_MAX_CHARS, RESULT_PAGE_MAX_CHARS } from "../contracts/paging.ts";
 import type { AutomaticOperations } from "../contracts/tools.ts";
 import { CONTRACT_VERSION } from "../contracts/version.ts";
 import {
@@ -40,10 +41,13 @@ import {
   type WorkspaceProfile,
 } from "../contracts/index.ts";
 import { reduceRunState } from "../core/run-machine.ts";
+import type { ApprovalRuleMatch } from "../contracts/approval.ts";
+import type { ApprovalRule, ApprovalRuleInput, RegisteredCommandApprovalRule } from "../contracts/approval-rule.ts";
 import { SqliteConnection, openSqlite } from "./db.ts";
 import { defaultIdFactory, type IdFactory } from "./ids.ts";
 import { migrate } from "./migrations.ts";
 import { ApprovalRepository, type InsertApprovalInput } from "./repositories/approval.ts";
+import { ApprovalRuleRepository } from "./repositories/approval-rule.ts";
 import { ArtifactRepository, toArtifactMeta } from "./repositories/artifact.ts";
 import { DispatchRepository } from "./repositories/dispatch.ts";
 import { EventRepository } from "./repositories/event.ts";
@@ -219,6 +223,7 @@ export class BridgeStore {
   readonly receipts: ReceiptRepository;
   readonly dispatches: DispatchRepository;
   readonly approvals: ApprovalRepository;
+  readonly approvalRules: ApprovalRuleRepository;
   readonly operations: OperationRepository;
   readonly artifacts: ArtifactRepository;
   readonly results: ResultRepository;
@@ -237,6 +242,7 @@ export class BridgeStore {
     this.receipts = new ReceiptRepository(connection);
     this.dispatches = new DispatchRepository(connection);
     this.approvals = new ApprovalRepository(connection);
+    this.approvalRules = new ApprovalRuleRepository(connection);
     this.operations = new OperationRepository(connection);
     this.artifacts = new ArtifactRepository(connection, this.ids);
     this.results = new ResultRepository(connection);
@@ -1077,10 +1083,11 @@ export class BridgeStore {
   private normalizeClaims(runId: RunId, input: ResultInput): readonly InsertClaimInput[] {
     const claims: InsertClaimInput[] = [];
     const push = (channel: ResultChannel, items: readonly { text: string; evidenceRef?: string | null }[] | undefined): void => {
+      const limit = channel === "agentReported" && items?.length === 1 ? AGENT_REPORT_MAX_CHARS : RESULT_PAGE_MAX_CHARS;
       for (const item of items ?? []) {
         const text = item.text.trim();
-        if (text.length === 0 || text.length > 16_000) {
-          throw new ZBridgeError("INVALID_ARGUMENT", "结果条目文本必须为 1–16000 字符");
+        if (text.length === 0 || text.length > limit) {
+          throw new ZBridgeError("INVALID_ARGUMENT", `结果条目文本必须为 1–${limit} 字符`);
         }
         const evidenceRef = item.evidenceRef?.trim() ?? null;
         if (channel === "agentReported" && evidenceRef !== null) {
@@ -1174,18 +1181,35 @@ export class BridgeStore {
     decision: ApprovalDecision,
     atInput?: IsoTimestamp,
     actor: LocalApprovalActor = "operator",
-  ): Approval {
+    ruleAction?: { readonly match: ApprovalRuleMatch } | { readonly remember: ApprovalRuleInput },
+  ): Approval & { readonly rememberedRule?: ApprovalRule } {
     const at = this.at(atInput);
     const approval = this.approvals.require(approvalId);
     if (approval.state !== "pending") {
       const code = approval.state === "expired" || approval.state === "cancelled" ? "APPROVAL_EXPIRED" : "APPROVAL_DENIED";
       throw new ZBridgeError(code, "审批已不在 pending 状态", { details: { state: approval.state } });
     }
-    if (Date.parse(at) > Date.parse(approval.summary.expiresAt)) {
+    if (Date.parse(at) >= Date.parse(approval.summary.expiresAt)) {
       this.transaction(() => this.approvals.expire(approvalId, at, "expired", "product_expiry"));
       throw new ZBridgeError("APPROVAL_EXPIRED", "审批已超过期限，许可不可复用");
     }
-    return this.transaction(() => this.approvals.decide(approvalId, decision, actor, at));
+    return this.transaction(() => {
+      const updated = this.approvals.decide(approvalId, decision, actor, at, ruleAction && "match" in ruleAction ? ruleAction.match : undefined);
+      if (ruleAction === undefined || !("remember" in ruleAction)) return updated;
+      const workspace = this.workspaces.require(approval.summary.workspaceId);
+      const session = this.sessions.require(approval.summary.sessionId);
+      if (session.workspaceGeneration !== workspace.generation) {
+        throw new ZBridgeError("POLICY_REVOKED", "工作区登记已变化，请重新检查审批请求");
+      }
+      const rule = ruleAction.remember;
+      if (decision !== "allow_once" || actor !== "operator" || rule.selector !== "exact" || rule.effect !== "allow" ||
+          rule.backendId !== session.backendId || rule.profile !== session.profile) {
+        throw new ZBridgeError("INVALID_ARGUMENT", "只能为本次获准的后端、模式和精确目标保存允许规则");
+      }
+      const rememberedRule = this.approvalRules.put(rule, workspace.workspaceId, workspace.generation, at);
+      if (rememberedRule.profile === "review") this.approvalRules.setReviewEnabled(workspace.workspaceId, workspace.generation, true);
+      return { ...updated, rememberedRule };
+    });
   }
 
   expireApproval(
@@ -1343,7 +1367,12 @@ export class BridgeStore {
   approveOperation(
     operationId: OperationId,
     actor: DecisionActor,
-    options: { approvalId?: ApprovalId; at?: IsoTimestamp } = {},
+    options: {
+      approvalId?: ApprovalId;
+      approvalRuleId?: string;
+      rememberCommand?: Pick<RegisteredCommandApprovalRule, "commandId" | "definitionHash">;
+      at?: IsoTimestamp;
+    } = {},
   ): OperationRecord {
     const at = this.at(options.at);
     const snapshot = this.operations.require(operationId);
@@ -1373,7 +1402,17 @@ export class BridgeStore {
         });
       }
       this.services.requireActiveServer(operation.serverEpoch);
-      return this.operations.approve(operationId, actor, at, options.approvalId);
+      if (options.rememberCommand !== undefined) {
+        this.approvalRules.putCommand({
+          ...options.rememberCommand,
+          workspaceId: workspace.workspaceId, workspaceGeneration: workspace.generation,
+          backendId: operation.backendId, profile: this.runs.require(operation.runId).profile,
+        }, at);
+      }
+      return this.operations.approve(operationId, actor, at, {
+        ...(options.approvalId === undefined ? {} : { approvalId: options.approvalId }),
+        ...(options.approvalRuleId === undefined ? {} : { approvalRuleId: options.approvalRuleId }),
+      });
     });
   }
 
