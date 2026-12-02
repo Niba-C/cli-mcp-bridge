@@ -5,6 +5,7 @@
  * 避免通过工具结果泄露本机目录结构（技术规格 §6 workspace_list）。
  */
 import type { WorkspaceId } from "./ids.ts";
+import type { BackendId } from "./version.ts";
 
 export const WORKSPACE_PROFILES = ["review", "edit"] as const;
 export type WorkspaceProfile = (typeof WORKSPACE_PROFILES)[number];
@@ -33,4 +34,5 @@ export interface WorkspaceSummary {
   readonly opencodeCommandTools?: readonly string[];
   readonly codebuddyCommandTools?: readonly string[];
   readonly qoderCommandTools?: readonly string[];
+  readonly modelApprovalBackends?: readonly BackendId[];
 }

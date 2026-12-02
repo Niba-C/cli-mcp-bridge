@@ -115,6 +115,7 @@ export interface StopReport {
 
 export interface CompletedRunContext {
   readonly canContinue: () => boolean;
+  readonly signal: AbortSignal;
   readonly reserveCommandSlot: (runId: RunId) => (confirmedStopped: boolean) => void;
 }
 
@@ -158,6 +159,7 @@ interface ActiveExecution {
   readonly prompt: string;
   readonly contextPrompt?: string;
   readonly automaticOperations?: AutomaticOperations;
+  readonly finalizationAbort: AbortController;
   execution: Promise<void>;
   /** 后端 outcome 可以先到；工作区占位仍等待这个 run 的所有停止请求收尾。 */
   stopExecution: Promise<void> | null;
@@ -567,6 +569,7 @@ export class Scheduler {
       handle: null,
       dispatched: false,
       cancelRequested: false,
+      finalizationAbort: new AbortController(),
     };
     this.active.set(item.runId, active);
     active.execution = (async () => {
@@ -787,6 +790,7 @@ export class Scheduler {
       this.stopUnconfirmedRunId === null && this.store.runs.get(active.runId)?.state === "completed";
     return {
       canContinue,
+      signal: active.finalizationAbort.signal,
       reserveCommandSlot: (runId) => {
         if (runId !== active.runId || this.isWorkspaceBusy(active.workspaceId, runId) || !canContinue()) {
           throw new ZBridgeError("SESSION_BUSY", "自动命令需要当前已完成任务的执行槽");
@@ -906,6 +910,7 @@ export class Scheduler {
     if (active !== undefined) {
       // 先置取消意图：派发路径在每个 await 后检查，阻止晚派发。
       active.cancelRequested = true;
+      active.finalizationAbort.abort();
       if (active.handle !== null && active.dispatched) {
         const stopping = active.handle.coordinator.stop({ runId, intent: input.intent, graceMs: this.limits.stopGraceMs });
         const tracked = stopping.then(
@@ -948,7 +953,10 @@ export class Scheduler {
     }
     this.approvals.sweepAll();
     const activeRuns = [...this.active.values()];
-    for (const active of activeRuns) active.cancelRequested = true;
+    for (const active of activeRuns) {
+      active.cancelRequested = true;
+      active.finalizationAbort.abort();
+    }
     await Promise.all(activeRuns.map(async (active) => {
       try {
         await this.stop({ runId: active.runId, intent: "cancel" });

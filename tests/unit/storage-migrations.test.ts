@@ -23,7 +23,7 @@ test("migrations 只在首次应用，重复执行不重复写版本", () => {
     const applied = store.appliedMigrations();
     assert.deepEqual(
       applied.map((item) => item.version),
-      [1, 2, 3, 4, 5, 6, 7],
+      [1, 2, 3, 4, 5, 6, 7, 8],
     );
     assert.equal(applied[0]?.name, "initial-persistence");
     assert.equal(applied[1]?.name, "oc04-daemon-ownership");
@@ -57,7 +57,7 @@ test("OC-09 v5：默认行确定标记 opencode，新代际可登记其它后端
       // 迁移列表完整：v1–v7。
       assert.deepEqual(
         store.appliedMigrations().map((r) => r.version),
-        [1, 2, 3, 4, 5, 6, 7],
+        [1, 2, 3, 4, 5, 6, 7, 8],
       );
     } finally {
       store.close();
@@ -124,6 +124,7 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
     db.exec("DROP TABLE registered_command_approval_rules");
     db.exec("DROP TABLE workspace_approval_policies");
     db.exec("DROP TABLE approval_rules");
+    db.prepare("DELETE FROM schema_migrations WHERE version = 8").run();
     db.prepare("DELETE FROM schema_migrations WHERE version = 7").run();
     // 先撤 v6：operations 引用 approvals，必须先去引用再换表。
     db.exec("DROP INDEX IF EXISTS ix_operations_run");
@@ -162,8 +163,8 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
     try {
       assert.deepEqual(
         store.appliedMigrations().map((row) => row.version),
-        [1, 2, 3, 4, 5, 6, 7],
-        `v${target} 起点应补齐到 v7`,
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        `v${target} 起点应补齐到 v8`,
       );
       assert.equal(store.sessions.require(fixture.session.sessionId).backendId, "opencode");
       assert.equal(store.runs.require(runId).backendId, "opencode");

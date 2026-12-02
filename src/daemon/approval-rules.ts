@@ -10,8 +10,9 @@ import type { BackendId } from "../contracts/version.ts";
 import type { Workspace, WorkspaceProfile } from "../contracts/workspace.ts";
 import type { BridgeStore } from "../storage/store.ts";
 import { matchApprovalRule, type ApprovalRuleTarget } from "./approval-rule-match.ts";
-import type { ApprovalRulePreview, AutomaticToolDecision } from "./approvals.ts";
+import type { ApprovalRulePreview, ToolApprovalPolicy } from "./approvals.ts";
 import { decideCodebuddyToolApproval, decideOpencodeToolApproval, parseApprovalObject } from "./automatic-approval.ts";
+import { fileReview } from "./file-approval-review.ts";
 
 const COMMON_RULES: readonly ApprovalRuleInput[] = (["read", "glob", "grep"] as const).map((tool) => ({
   backendId: "codebuddy", profile: "review", tool, selector: "glob", path: "**", effect: "allow",
@@ -204,7 +205,7 @@ export class ApprovalRules {
     return { rule: parsed.data, workspaceName: context.workspace.name };
   }
 
-  decide(approval: ApprovalSummary): AutomaticToolDecision | null {
+  decide(approval: ApprovalSummary): ToolApprovalPolicy {
     const context = this.context(approval);
     if (context === null) return null;
     const { workspace, config, backendId, root, profile } = context;
@@ -218,13 +219,16 @@ export class ApprovalRules {
         rule = matchApprovalRule(target, rules.list(null, null));
       }
       if (rule !== null) {
-        if (rule.effect === "ask") return null;
+        if (rule.effect === "ask") return { kind: "ask" };
         return { decision: rule.effect === "allow" ? "allow_once" : "deny", match: { rule, target: target.path } };
       }
     }
-    if (backendId === "qoder" || config[`${backendId}AutoApproval`] === undefined) return null;
-    const legacy = backendId === "opencode" ? decideOpencodeToolApproval(config, profile, approval)
-      : decideCodebuddyToolApproval(config, root, profile, approval);
-    return legacy === "deny" && target !== null && policy.legacyMiss === "ask" ? null : legacy;
+    if (backendId !== "qoder" && config[`${backendId}AutoApproval`] !== undefined) {
+      const legacy = backendId === "opencode" ? decideOpencodeToolApproval(config, profile, approval)
+        : decideCodebuddyToolApproval(config, root, profile, approval);
+      return legacy === "deny" && target !== null && policy.legacyMiss === "ask" ? { kind: "ask" } : legacy;
+    }
+    if (target === null || !config.modelApprovalBackends?.some((backend) => backend === backendId)) return null;
+    return fileReview(approval, target, root);
   }
 }

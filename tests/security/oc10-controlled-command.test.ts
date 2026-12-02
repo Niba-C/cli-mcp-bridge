@@ -114,6 +114,31 @@ test("支持不派生进程的 Node 测试命令", testOptions, async (t) => {
   assert.match(outcome.stdout, /pass 1/);
 });
 
+test("独立审批的测试模式允许读取普通夹具，拒绝副本写入及嵌套控制文件读取", testOptions, async (t) => {
+  const { options } = fixture(t);
+  const nested = join(options.workspaceRoot, "nested");
+  mkdirSync(nested);
+  writeFileSync(join(nested, "public.txt"), "fixture\n");
+  writeFileSync(join(nested, ".ENV.local"), "disposable sentinel\n");
+  writeFileSync(join(options.workspaceRoot, "readonly.test.mjs"), `
+    import assert from 'node:assert/strict';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import { test } from 'node:test';
+    const denied = (error) => error?.code === 'EPERM' || error?.code === 'EACCES';
+    test('read-only copy', () => {
+      assert.equal(readFileSync('nested/public.txt', 'utf8'), 'fixture\\n');
+      assert.throws(() => readFileSync('nested/.ENV.local'), denied);
+      assert.throws(() => writeFileSync('nested/public.txt', 'changed'), denied);
+      assert.throws(() => writeFileSync('new.txt', 'changed'), denied);
+    });
+  `);
+  const outcome = await runControlledCommand({ ...options, readOnlyWorkspace: true,
+    args: ["--test", "--test-isolation=none", "readonly.test.mjs"] });
+  assert.equal(outcome.confirmedStopped, true);
+  assert.equal(outcome.exitCode, 0, JSON.stringify(outcome));
+  assert.equal(readFileSync(join(nested, "public.txt"), "utf8"), "fixture\n");
+});
+
 test("取消时等待已运行命令和 supervisor 退出", testOptions, async (t) => {
   const { options } = fixture(t);
   const signal = new AbortController();

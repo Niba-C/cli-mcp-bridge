@@ -69,6 +69,8 @@ import { DaemonApprovalQueue, type ApprovalListItem } from "./approvals.ts";
 import { ApprovalRules } from "./approval-rules.ts";
 import { decideOperationApproval } from "./automatic-approval.ts";
 import { ControlledCommandService } from "./controlled-commands.ts";
+import { CodebuddyApprovalReviewer, type ApprovalReviewer } from "./model-reviewer.ts";
+import { MODEL_REVIEW_POLICY } from "../contracts/model-review.ts";
 import { IpcServer } from "./ipc.ts";
 import { resolveDaemonPaths, type DaemonPaths } from "./layout.ts";
 import { ensureDaemonDir, InstanceLock, processIdentity } from "./lock.ts";
@@ -268,6 +270,7 @@ export class Daemon {
   private readonly clientServer: IpcServer;
   private readonly operatorServer: IpcServer;
   private approvals: DaemonApprovalQueue | null = null;
+  private approvalReviewer: ApprovalReviewer | undefined;
   private scheduler: Scheduler | null = null;
   private artifacts: ArtifactManager | null = null;
   private runInputs: RunInputs | null = null;
@@ -366,7 +369,22 @@ export class Daemon {
         });
       }
       const rules = this.approvalRules();
-      this.approvals = new DaemonApprovalQueue(this.store, ({ summary }) => rules.decide(summary), ({ summary }) => rules.preview(summary));
+      const reviewerConfig = this.options.config.approvalReviewer;
+      const codebuddy = this.options.config.backends.codebuddy;
+      const testSdkModule = this.options.testSdkModuleIds?.codebuddy;
+      if (this.isolation.enforced && reviewerConfig !== undefined && codebuddy?.adapter === "codebuddy-sdk" && codebuddy.enabled &&
+          codebuddy.auth.mode === "cli-login" && codebuddy.models.allowed.includes(reviewerConfig.model)) {
+        this.approvalReviewer = new CodebuddyApprovalReviewer({
+          executable: codebuddy.executable, ...reviewerConfig, dataRoot: this.paths.dataRoot,
+          protectedRoots: [this.paths.workspacesDir, this.paths.artifactsDir, join(this.paths.dataRoot, "backends"), ...this.controlPlaneFiles(),
+            ...this.options.config.workspaces.map(({ root }) => root),
+            ...Object.values(this.options.config.backends).flatMap((backend) =>
+              backend.adapter !== OPENCODE_ADAPTER_ID && backend.auth.mode === "credential-file" ? [backend.auth.file] : [])],
+          ...(testSdkModule === undefined ? {} : { testSdkModule }),
+        });
+      }
+      this.approvals = new DaemonApprovalQueue(this.store, ({ summary }) => rules.decide(summary), ({ summary }) => rules.preview(summary),
+        this.approvalReviewer);
       ensureDaemonDir(this.paths.artifactsDir);
       this.artifacts = new ArtifactManager(this.store, this.paths.artifactsDir, this.options.config.limits);
       this.controlledCommands = new ControlledCommandService({
@@ -453,12 +471,26 @@ export class Daemon {
       patchPrompt: patchInstruction(),
       commandPrompt: (backendId, workspaceId, requested) => this.controlledCommands?.instruction(backendId, workspaceId, requested?.temporaryCommand) ?? "",
       onCompleted: async (runId, context, requested) => {
-        if (requested === undefined) return;
         const run = store.runs.require(runId);
         if (!this.isolation.enforced || (run.backendId === "qoder" && run.profile !== "review")) return;
         const session = store.sessions.require(run.sessionId);
         const workspace = store.workspaces.require(session.workspaceId);
-        const policy = this.options.config.workspaces.find((entry) => entry.id === workspace.name)?.[`${run.backendId}AutoApproval`];
+        const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
+        if (requested === undefined) {
+          const reviewer = this.approvalReviewer;
+          if (reviewer === undefined || !config?.modelApprovalBackends?.some((backend) => backend === run.backendId)) return;
+          await this.requireOperationService().applyAutomatic(runId, (record) => {
+            const test = this.controlledCommands?.reviewTest(record);
+            if (test == null) return null;
+            return reviewer.review(test.descriptor, record.expiresAt, context.signal)
+              .catch(() => ({ verdict: "defer" as const, reason: "unavailable" as const }))
+              .then((result) => ({
+                modelReview: { ...result, model: reviewer.model, baseline: test.baseline, policyVersion: MODEL_REVIEW_POLICY },
+              }));
+          }, context);
+          return;
+        }
+        const policy = config?.[`${run.backendId}AutoApproval`];
         const rule = requested.commandId === undefined ? undefined : store.approvalRules.listCommands(workspace.workspaceId, workspace.generation)
           .find((item) => item.backendId === run.backendId && item.profile === run.profile && item.commandId === requested.commandId);
         const { legacyMiss } = store.approvalRules.getPolicy(workspace.workspaceId, workspace.generation);
@@ -776,7 +808,7 @@ export class Daemon {
             strictNativeWriteApprovals,
             allowNativeWrite: strictNativeWriteApprovals && workspaceConfig?.codebuddyWritePreview === true,
             allowNativeDelete: strictNativeWriteApprovals && workspaceConfig?.codebuddyNativeDeletePreview === true,
-            allowStaticPreauthorization: sandboxProfile !== null,
+            allowAutomaticApproval: sandboxProfile !== null,
             manageReviewReads: () => session.profile === "review" && sandboxProfile !== null &&
               this.approvalRules().manageReviewReads(store.workspaces.require(session.workspaceId)),
             approvalTimeoutMs: this.options.config.limits.approvalTimeoutMs,
@@ -861,7 +893,7 @@ export class Daemon {
             authMode: qoderEntry?.auth.mode ?? "credential-file",
             nativeWritePreview,
             nativeDeletePreview,
-            allowStaticPreauthorization: sandboxProfile !== null && qoderEntry?.approvals.mode === "operator",
+            allowAutomaticApproval: sandboxProfile !== null && qoderEntry?.approvals.mode === "operator",
             ephemeralReview,
             ...((nativeWritePreview || nativeDeletePreview) && workspaceConfig?.qoderLiveSessionPreview === true
               ? { liveSessionPreview: { idleMs: this.options.config.limits.idleWorkerMs } } : {}),
@@ -1469,6 +1501,8 @@ export class Daemon {
       const opencodeTools = this.commandTools("opencode", workspace.name);
       const codebuddyTools = this.commandTools("codebuddy", workspace.name);
       const qoderTools = this.commandTools("qoder", workspace.name);
+      const modelApprovalBackends = this.approvalReviewer === undefined ? undefined
+        : this.options.config.workspaces.find(({ id }) => id === workspace.name)?.modelApprovalBackends;
       return {
         workspaceId: workspace.workspaceId,
         name: workspace.name,
@@ -1477,6 +1511,7 @@ export class Daemon {
         ...(opencodeTools.length === 0 ? {} : { opencodeCommandTools: opencodeTools.map(({ id }) => id) }),
         ...(codebuddyTools.length === 0 ? {} : { codebuddyCommandTools: codebuddyTools.map(({ id }) => id) }),
         ...(qoderTools.length === 0 ? {} : { qoderCommandTools: qoderTools.map(({ id }) => id) }),
+        ...(modelApprovalBackends === undefined ? {} : { modelApprovalBackends }),
       };
     });
   }
@@ -1622,8 +1657,9 @@ export class Daemon {
         // OC-10-03：run 的补丁提议摘要随快照返回（不含正文）；批准仍只在 operator 通道。
         return {
           ...snapshot,
+          ...(snapshot.nextAction === "wait_approval" && this.requireApprovals().isReviewingOnly(runId) ? { nextAction: "wait" } : {}),
           deadlineAt: run.deadlineAt,
-          operations: store.listOperations(runId).map(projectOperation),
+          operations: this.requireOperationService().list(runId).map(projectOperation),
           finalizing: isTerminalRunState(run.state) && scheduler.activeRunIds.includes(runId),
           ...(run.state === "waiting_input" ? { pendingInput: this.runInputs?.get(runId) ?? null } : {}),
         };
@@ -2205,7 +2241,8 @@ export class Daemon {
           return { contractVersion: CONTRACT_VERSION, runId: null, state: "not_found", revision: 0, lastEventSeq: 0, earliestSeq: 0, nextAction: "none", resultReady: false, warnings: [] };
         }
         const snapshot = store.getRunSnapshot(runId, principal);
-        return { ...snapshot, deadlineAt: store.getRun(runId).deadlineAt };
+        return { ...snapshot, deadlineAt: store.getRun(runId).deadlineAt,
+          ...(snapshot.nextAction === "wait_approval" && this.requireApprovals().isReviewingOnly(runId) ? { nextAction: "wait" } : {}) };
       }
       case "approval.list":
         return { approvals: this.requireApprovals().list() };

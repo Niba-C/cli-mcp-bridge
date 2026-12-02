@@ -64,7 +64,7 @@ export interface QoderAdapterOptions {
   /** cli-login 经 SDK daemon 复用浏览器登录；会话配置仍独立。 */
   readonly authMode?: "cli-login" | "credential-file";
   readonly nativeWritePreview?: boolean;
-  readonly allowStaticPreauthorization?: boolean;
+  readonly allowAutomaticApproval?: boolean;
   readonly nativeDeletePreview?: boolean;
   readonly ephemeralReview?: boolean;
   readonly liveSessionPreview?: { readonly idleMs: number };
@@ -541,6 +541,7 @@ export class QoderAdapter implements ManagedAdapter {
   }
 
   private async forwardApproval(pending: PendingRun, report: Extract<QoderWorkerReport, { kind: "approval_requested" }>): Promise<void> {
+    const worker = this.worker;
     const workerPid = this.workerPid;
     if (this.options.onObservedDescendants !== undefined && workerPid !== null && this.workerGroupId !== null && this.isWorkerAlive) {
       const table = readProcessTable();
@@ -564,8 +565,9 @@ export class QoderAdapter implements ManagedAdapter {
       ),
     };
     const answer: ApprovalAnswer = await pending.sink.requestApproval(request);
+    if (this.nativeEditPreview && (this.worker !== worker || this.pending.get(pending.spec.runId) !== pending)) return;
     const trusted = answer.actor === "operator" ||
-      (answer.actor === "static_preauthorization" && this.options.allowStaticPreauthorization === true);
+      (this.options.allowAutomaticApproval === true && (answer.actor === "static_preauthorization" || answer.actor === "model_review"));
     const decision = this.nativeEditPreview && answer.decision === "allow_once" && !trusted
       ? "channel_lost" : answer.decision;
     this.send({

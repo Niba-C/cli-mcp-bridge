@@ -16,6 +16,7 @@ export const EVENT_TYPES = [
   "run.tool",
   "run.approval_required",
   "run.approval_decided",
+  "run.approval_review",
   "run.input_required",
   "run.draining",
   "run.stop_requested",

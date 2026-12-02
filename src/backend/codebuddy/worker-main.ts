@@ -15,7 +15,6 @@
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import net from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -43,6 +42,7 @@ import {
   prepareCodebuddyNativeWrite,
 } from "./native-write.ts";
 import { listProcessTable } from "../../core/proc.ts";
+import { reserveLoopbackPort } from "../sdk-env.ts";
 import { POLICY_REASON_MAX_CHARS, type PolicyAuditPhase } from "../../contracts/execution-policy.ts";
 import { CODEBUDDY_PINNED_CLI_VERSION } from "../../contracts/version.ts";
 import { MAX_VISIBLE_NATIVE_ARGUMENTS, nativeReadAllowed } from "../native-write.ts";
@@ -185,30 +185,6 @@ function fail(message: string): never {
   send({ kind: "worker_error", message, fatal: true });
   process.exit(1);
 }
-
-/**
- * 取一个当前空闲的本机端口给 CLI 的 HTTP 服务用。
- *
- * codebuddy CLI 2.173.0 每次启动都会绑一个本地 HTTP 服务，默认端口 59601；
- * 桌面宿主（Electron）已经占着这个端口时，CLI 直接吐
- * `Failed to start server. Is port 59601 in use?` 并以 0 退出——
- * 桥接侧看到的就是「派发成功但永远没有终态」。
- * 因此这里为每一轮取一个空闲端口显式传给 CLI（`--port`），
- * 让桥接不依赖任何固定端口，也不与用户自己的桌面客户端抢。
- */
-async function reserveLoopbackPort(): Promise<number | null> {
-  return await new Promise<number | null>((resolve) => {
-    const server = net.createServer();
-    server.unref();
-    server.on("error", () => resolve(null));
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address !== null ? address.port : 0;
-      server.close(() => resolve(port > 0 ? port : null));
-    });
-  });
-}
-
 
 if (executable === null || bindingDir === null || stateDir === null || cwd === null) {
   fail("缺少 --executable/--exe-binding/--state-dir/--cwd 参数");

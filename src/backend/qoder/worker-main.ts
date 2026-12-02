@@ -495,7 +495,7 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
           nativePreflights.set(id, prepared);
         }
         return { hookSpecificOutput: {
-          hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "文件变更须逐次经 operator 批准",
+          hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "文件变更须逐次经桥接审批",
         } };
       }
     }
@@ -554,8 +554,8 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
         targetPaths: [prepared.targetPath], requestKind: "tool_permission",
       }, abort.signal);
       if (reply.decision === "deny") {
-        nativeFailure ??= { failureCode: "APPROVAL_DENIED", failureMessage: `operator 拒绝 Qoder 原生 ${toolName}` };
-        return { behavior: "deny", message: "operator denied", toolUseID: id };
+        nativeFailure ??= { failureCode: "APPROVAL_DENIED", failureMessage: `Qoder 原生 ${toolName} 的审批已拒绝` };
+        return { behavior: "deny", message: "approval denied", toolUseID: id };
       }
       const expiry = Date.parse(reply.expiresAt ?? "");
       const current = prepareNativeChange(toolName, input);

@@ -338,12 +338,10 @@ const MIGRATION_5: Migration = {
  * 顺序是有意的：先重建 approvals，再建 operations，这样 operations 的外键指向的是新表。
  * 事务由迁移执行器统一包住，失败即整体回滚。
  */
-const MIGRATION_6: Migration = {
-  version: 6,
-  name: "oc10-operation-contract",
-  statements: [
-    // --- 1. 重建 approvals 以扩展 decision_actor 枚举 ---
-    `CREATE TABLE approvals_v6 (
+const V6_DECISION_ACTORS = "'operator','platform_native','static_preauthorization','product_expiry','channel_lost'";
+
+function createApprovals(table: string, actors: string, columns = ""): string {
+  return `CREATE TABLE ${table} (
        approval_id TEXT PRIMARY KEY,
        owner_id TEXT NOT NULL,
        run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -363,15 +361,62 @@ const MIGRATION_6: Migration = {
        repeat_count INTEGER NOT NULL CHECK (repeat_count >= 1),
        state TEXT NOT NULL CHECK (state IN ('pending','approved','denied','expired','cancelled')),
        decision_actor TEXT CHECK (
-         decision_actor IN ('operator','platform_native','static_preauthorization','product_expiry','channel_lost')
+         decision_actor IN (${actors})
        ),
        decided_at TEXT,
        created_at TEXT NOT NULL,
        revision INTEGER NOT NULL CHECK (revision >= 1),
-       UNIQUE (attempt_id, tool_call_id, request_kind),
+       ${columns}UNIQUE (attempt_id, tool_call_id, request_kind),
        CHECK ((state = 'pending') = (decided_at IS NULL)),
        CHECK (state = 'pending' OR decision_actor IS NOT NULL)
-     )`,
+     )`;
+}
+
+function createOperations(table: string, approvalTable: string, actors: string, columns = ""): string {
+  return `CREATE TABLE ${table} (
+       operation_id TEXT PRIMARY KEY,
+       owner_id TEXT NOT NULL,
+       run_id TEXT NOT NULL REFERENCES runs(run_id),
+       session_id TEXT NOT NULL REFERENCES sessions(session_id),
+       workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+       workspace_generation INTEGER NOT NULL CHECK (workspace_generation >= 1),
+       server_epoch INTEGER NOT NULL REFERENCES server_instances(server_epoch),
+       attempt_id TEXT NOT NULL REFERENCES dispatch_intents(attempt_id),
+       backend_id TEXT NOT NULL CHECK (backend_id IN ('opencode','codebuddy','qoder')),
+       kind TEXT NOT NULL CHECK (kind IN ('patch_apply','shell_exec')),
+       decision_source TEXT CHECK (
+         decision_source IN (${actors})
+       ),
+       target_paths TEXT NOT NULL,
+       content_text TEXT NOT NULL,
+       content_hash TEXT NOT NULL,
+       baseline_files TEXT NOT NULL,
+       payload_hash TEXT NOT NULL,
+       policy_version TEXT NOT NULL,
+       expires_at TEXT NOT NULL,
+       state TEXT NOT NULL CHECK (
+         state IN ('proposed','approved','applied','denied','expired','cancelled','failed','unknown')
+       ),
+       approval_id TEXT REFERENCES ${approvalTable}(approval_id),
+       approved_at TEXT,
+       applied_at TEXT,
+       result_text TEXT,
+       created_at TEXT NOT NULL,
+       revision INTEGER NOT NULL CHECK (revision >= 1),
+       ${columns}UNIQUE (attempt_id, payload_hash),
+       CHECK ((state = 'proposed') = (decision_source IS NULL)),
+       CHECK (state IN ('proposed','denied','expired','cancelled') OR approved_at IS NOT NULL),
+       CHECK (state <> 'applied' OR applied_at IS NOT NULL),
+       CHECK (kind <> 'shell_exec' OR length(content_text) > 0)
+     )`;
+}
+
+const MIGRATION_6: Migration = {
+  version: 6,
+  name: "oc10-operation-contract",
+  statements: [
+    // --- 1. 重建 approvals 以扩展 decision_actor 枚举 ---
+    createApprovals("approvals_v6", V6_DECISION_ACTORS),
     `INSERT INTO approvals_v6
        (approval_id, owner_id, run_id, session_id, workspace_id, attempt_id, server_epoch,
         request_kind, tool_name, tool_call_id, arguments_text, target_paths, payload_hash,
@@ -388,42 +433,7 @@ const MIGRATION_6: Migration = {
     `CREATE INDEX ix_approvals_run ON approvals(run_id, state)`,
 
     // --- 2. 操作记录 ---
-    `CREATE TABLE operations (
-       operation_id TEXT PRIMARY KEY,
-       owner_id TEXT NOT NULL,
-       run_id TEXT NOT NULL REFERENCES runs(run_id),
-       session_id TEXT NOT NULL REFERENCES sessions(session_id),
-       workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
-       workspace_generation INTEGER NOT NULL CHECK (workspace_generation >= 1),
-       server_epoch INTEGER NOT NULL REFERENCES server_instances(server_epoch),
-       attempt_id TEXT NOT NULL REFERENCES dispatch_intents(attempt_id),
-       backend_id TEXT NOT NULL CHECK (backend_id IN ('opencode','codebuddy','qoder')),
-       kind TEXT NOT NULL CHECK (kind IN ('patch_apply','shell_exec')),
-       decision_source TEXT CHECK (
-         decision_source IN ('operator','platform_native','static_preauthorization','product_expiry','channel_lost')
-       ),
-       target_paths TEXT NOT NULL,
-       content_text TEXT NOT NULL,
-       content_hash TEXT NOT NULL,
-       baseline_files TEXT NOT NULL,
-       payload_hash TEXT NOT NULL,
-       policy_version TEXT NOT NULL,
-       expires_at TEXT NOT NULL,
-       state TEXT NOT NULL CHECK (
-         state IN ('proposed','approved','applied','denied','expired','cancelled','failed','unknown')
-       ),
-       approval_id TEXT REFERENCES approvals(approval_id),
-       approved_at TEXT,
-       applied_at TEXT,
-       result_text TEXT,
-       created_at TEXT NOT NULL,
-       revision INTEGER NOT NULL CHECK (revision >= 1),
-       UNIQUE (attempt_id, payload_hash),
-       CHECK ((state = 'proposed') = (decision_source IS NULL)),
-       CHECK (state IN ('proposed','denied','expired','cancelled') OR approved_at IS NOT NULL),
-       CHECK (state <> 'applied' OR applied_at IS NOT NULL),
-       CHECK (kind <> 'shell_exec' OR length(content_text) > 0)
-     )`,
+    createOperations("operations", "approvals", V6_DECISION_ACTORS),
     `CREATE INDEX ix_operations_run ON operations(run_id, state)`,
     `CREATE INDEX ix_operations_pending ON operations(state, created_at)`,
     `CREATE INDEX ix_operations_approval ON operations(approval_id)`,
@@ -445,6 +455,27 @@ export const MIGRATIONS: readonly Migration[] = [
       "ALTER TABLE approvals ADD COLUMN rule_match TEXT",
       "CREATE INDEX ix_approvals_rule_match ON approvals(decided_at) WHERE rule_match IS NOT NULL",
       "ALTER TABLE operations ADD COLUMN approval_rule_id TEXT",
+    ],
+  },
+  {
+    version: 8,
+    name: "independent-model-review",
+    statements: [
+      createApprovals("approvals_v8", V6_DECISION_ACTORS + ",'model_review'", "rule_match TEXT, "),
+      createOperations("operations_v8", "approvals_v8", V6_DECISION_ACTORS + ",'model_review'",
+        "approval_rule_id TEXT, model_review TEXT, "),
+      // Operations must move with approvals so foreign keys remain enforced throughout the migration.
+      "INSERT INTO approvals_v8 SELECT * FROM approvals",
+      "INSERT INTO operations_v8 SELECT *, NULL FROM operations",
+      "DROP TABLE operations",
+      "DROP TABLE approvals",
+      "ALTER TABLE approvals_v8 RENAME TO approvals",
+      "ALTER TABLE operations_v8 RENAME TO operations",
+      "CREATE INDEX ix_approvals_run ON approvals(run_id, state)",
+      "CREATE INDEX ix_approvals_rule_match ON approvals(decided_at) WHERE rule_match IS NOT NULL",
+      "CREATE INDEX ix_operations_run ON operations(run_id, state)",
+      "CREATE INDEX ix_operations_pending ON operations(state, created_at)",
+      "CREATE INDEX ix_operations_approval ON operations(approval_id)",
     ],
   },
 ];

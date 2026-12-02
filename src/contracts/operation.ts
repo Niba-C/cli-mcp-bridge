@@ -27,6 +27,7 @@ import type { IsoTimestamp } from "./common.ts";
 import { payloadHash } from "./json.ts";
 import type { ApprovalId, OperationId, PrincipalId, RunId, SessionId, WorkspaceId } from "./ids.ts";
 import type { DecisionActor } from "./approval.ts";
+import type { ModelReviewReceipt } from "./model-review.ts";
 import { NATIVE_APPROVAL_SUPPORT, type NativeApprovalMode } from "./execution-policy.ts";
 import type { BackendId } from "./version.ts";
 
@@ -231,6 +232,7 @@ export interface OperationTarget {
  */
 export interface OperationRecord {
   readonly approvalRuleId?: string;
+  readonly modelReview?: ModelReviewReceipt;
   readonly operationId: OperationId;
   readonly ownerId: PrincipalId;
   readonly runId: RunId;

@@ -157,6 +157,10 @@ const workspaceConfigV3Schema = workspaceConfigSchema.extend({
   codebuddyNativeDeletePreview: z.boolean().optional(),
   codebuddyAutoApproval: autoApprovalSchema.optional(),
   codebuddyCommandTools: commandToolsSchema.optional(),
+  modelApprovalBackends: z.array(z.enum(["codebuddy", "opencode", "qoder"])).min(1).max(3).refine(
+    (backends) => new Set(backends).size === backends.length,
+    { message: "同一工作区的独立审批后端必须唯一" },
+  ).optional(),
   qoderWritePreview: z.boolean().optional(),
   qoderNativeDeletePreview: z.boolean().optional(),
   qoderLiveSessionPreview: z.boolean().optional(),
@@ -305,6 +309,10 @@ export const productConfigSchema = z.strictObject({
   workspaces: z.array(workspaceConfigV3Schema).max(32).default([]),
   limits: limitsSchema,
   isolation: isolationSchema,
+  approvalReviewer: z.strictObject({
+    model: nativeModelIdSchema,
+    timeoutMs: z.number().int().min(250).max(25_000).default(15_000),
+  }).optional(),
   transport: transportSchema,
 });
 
@@ -495,6 +503,12 @@ export function validateConfigObject(
   const issues: string[] = [];
 
   const seenIds = new Set<string>();
+  const reviewer = config.approvalReviewer;
+  const reviewerBackend = config.backends.codebuddy;
+  if (reviewer !== undefined && (config.isolation.mode !== "auto" || reviewerBackend?.adapter !== CODEBUDDY_ADAPTER_ID || !reviewerBackend.enabled ||
+      reviewerBackend.auth.mode !== "cli-login" || !reviewerBackend.models.allowed.includes(reviewer.model))) {
+    issues.push("approvalReviewer: 需要 isolation.mode=auto、启用的 CodeBuddy CLI 登录和允许列表内的模型");
+  }
   for (const workspace of config.workspaces) {
     if (seenIds.has(workspace.id)) issues.push(`workspaces: 重复的 id ${workspace.id}`);
     seenIds.add(workspace.id);
@@ -516,6 +530,9 @@ export function validateConfigObject(
       issues.push(`workspaces.${workspace.id}.opencodeNativeDeletePreview: 需要 edit、isolation.mode=auto 和启用的 OpenCode`);
     }
     const codebuddy = config.backends.codebuddy;
+    if (workspace.modelApprovalBackends !== undefined && reviewer === undefined) {
+      issues.push(`workspaces.${workspace.id}.modelApprovalBackends: 需要配置 approvalReviewer`);
+    }
     const codebuddyPreview = workspace.codebuddyWritePreview === true ? "codebuddyWritePreview"
       : workspace.codebuddyNativeDeletePreview === true ? "codebuddyNativeDeletePreview" : null;
     if (codebuddyPreview !== null && (
@@ -527,11 +544,16 @@ export function validateConfigObject(
     }
     for (const backendId of ["opencode", "codebuddy", "qoder"] as const) {
       const backend = config.backends[backendId];
-      const isolatedBackend = config.isolation.mode === "auto" && backend?.enabled === true &&
+      const isolated = config.isolation.mode === "auto" && backend?.enabled === true;
+      const isolatedBackend = isolated &&
         (backend.adapter !== QODER_ADAPTER_ID || (backend.auth.mode === "cli-login" && workspace.profiles.includes("review")));
       const isolationRequirement = backendId === "qoder"
         ? "需要 review、isolation.mode=auto 和启用的 Qoder CLI 登录"
         : `需要 isolation.mode=auto 和启用的 ${backendId}`;
+      if (workspace.modelApprovalBackends?.includes(backendId) && (!isolated ||
+        (backend.adapter !== OPENCODE_ADAPTER_ID && (backend.auth.mode !== "cli-login" || backend.approvals.mode !== "operator")))) {
+        issues.push(`workspaces.${workspace.id}.modelApprovalBackends: 需要隔离、启用的 ${backendId} 及本地审批通道`);
+      }
       if (workspace[`${backendId}CommandTools`] !== undefined && !isolatedBackend) {
         issues.push(`workspaces.${workspace.id}.${backendId}CommandTools: ${isolationRequirement}`);
       }

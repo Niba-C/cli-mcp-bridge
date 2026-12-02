@@ -14,6 +14,9 @@ import type { Approval, ApprovalDecision, LocalApprovalActor, Run } from "../con
 import { isTerminalRunState } from "../contracts/run.ts";
 import { isId, type ApprovalId, type RunId } from "../contracts/ids.ts";
 import type { BridgeStore } from "../storage/index.ts";
+import { MODEL_REVIEW_POLICY } from "../contracts/model-review.ts";
+import type { FileReview } from "./file-approval-review.ts";
+import type { ApprovalReviewer } from "./model-reviewer.ts";
 
 interface Waiter {
   readonly resolvers: Array<(answer: ApprovalAnswer) => void>;
@@ -45,6 +48,7 @@ export interface ApprovalRulePreview {
 }
 
 export type AutomaticToolDecision = ApprovalDecision | { readonly decision: ApprovalDecision; readonly match: ApprovalRuleMatch };
+export type ToolApprovalPolicy = AutomaticToolDecision | { readonly kind: "ask" } | FileReview | null;
 type LocalApprovalResult = Approval & { readonly rememberedRule?: ApprovalRule };
 
 const ARGUMENTS_DISPLAY_LIMIT = 2_000;
@@ -67,17 +71,21 @@ export class DaemonApprovalQueue {
   private readonly waiters = new Map<ApprovalId, Waiter>();
   private readonly byBackendRequest = new Map<string, ApprovalId>();
   private readonly backendRequestByApproval = new Map<ApprovalId, string>();
-  private readonly automaticDecision: ((approval: Approval) => AutomaticToolDecision | null) | undefined;
+  private readonly reviewing = new Map<ApprovalId, { readonly runId: RunId; readonly controller: AbortController }>();
+  private readonly automaticDecision: ((approval: Approval) => ToolApprovalPolicy) | undefined;
   private readonly previewRule: ((approval: Approval) => ApprovalRulePreview | null) | undefined;
+  private readonly reviewer: ApprovalReviewer | undefined;
 
   constructor(
     store: BridgeStore,
-    automaticDecision?: (approval: Approval) => AutomaticToolDecision | null,
+    automaticDecision?: (approval: Approval) => ToolApprovalPolicy,
     previewRule?: (approval: Approval) => ApprovalRulePreview | null,
+    reviewer?: ApprovalReviewer,
   ) {
     this.store = store;
     this.automaticDecision = automaticDecision;
     this.previewRule = previewRule;
+    this.reviewer = reviewer;
   }
 
   /** coordinator 的 onApprovalRecorded 回调入口：先于决策请求被调用。 */
@@ -88,29 +96,76 @@ export class DaemonApprovalQueue {
     this.backendRequestByApproval.set(approval.approvalId, key);
   }
 
-  /** 优先由 daemon 的工作区规则决定，其余由 operator 处理。 */
+  /** Fixed rules take priority over independent review, including an explicit ask. */
   waitForDecision(request: BackendApprovalRequest): Promise<ApprovalAnswer> {
     const key = backendRequestKey(request);
     const approvalId = key === undefined ? undefined : this.byBackendRequest.get(key);
     if (approvalId === undefined) {
       return Promise.resolve({ decision: "channel_lost", actor: "channel_lost" });
     }
+    const alreadyWaiting = this.waiters.has(approvalId);
     const pending = this.wait(approvalId);
-    if (this.automaticDecision === undefined || !this.waiters.has(approvalId)) return pending;
+    if (alreadyWaiting || this.automaticDecision === undefined || !this.waiters.has(approvalId)) return pending;
     try {
       const approval = this.store.approvals.require(approvalId);
       const decision = this.automaticDecision(approval);
-      if (decision !== null) {
-        const { payloadHash, serverEpoch, attemptId } = approval.summary;
-        const choice = typeof decision === "string" ? decision : decision.decision;
-        this.decideBound({ approvalId, decision: choice, payloadHash, serverEpoch, attemptId },
-          "static_preauthorization", typeof decision === "string" ? undefined : decision.match);
+      if (decision === null) return pending;
+      if (typeof decision === "string" || "decision" in decision) {
+        this.applyAutomaticDecision(approval, decision, "static_preauthorization");
+      } else if (this.reviewer !== undefined && decision.kind === "review") {
+        const controller = new AbortController();
+        this.reviewing.set(approvalId, { runId: approval.summary.runId, controller });
+        void this.reviewApproval(approval, decision, this.reviewer, controller);
+      } else if (this.reviewer !== undefined && decision.kind === "ask") {
+        this.reviewAudit(approval, "operator", "explicit_rule");
       }
     } catch {
       this.expireQuietly(approvalId);
       this.resolveWaiter(approvalId, { decision: "channel_lost", actor: "channel_lost" });
     }
     return pending;
+  }
+
+  private applyAutomaticDecision(approval: Approval, decision: AutomaticToolDecision, actor: LocalApprovalActor): void {
+    const { payloadHash, serverEpoch, attemptId } = approval.summary;
+    this.decideBound({ approvalId: approval.approvalId, decision: typeof decision === "string" ? decision : decision.decision,
+      payloadHash, serverEpoch, attemptId }, actor, typeof decision === "string" ? undefined : decision.match);
+  }
+
+  private reviewAudit(approval: Approval, outcome: string, reason: string): void {
+    this.store.appendRunEvent(approval.summary.runId, {
+      type: "run.approval_review",
+      payload: { approvalId: approval.approvalId, payloadHash: approval.summary.payloadHash,
+        policyVersion: MODEL_REVIEW_POLICY, model: this.reviewer?.model ?? null, outcome, reason },
+    });
+  }
+
+  private async reviewApproval(approval: Approval, candidate: FileReview, reviewer: ApprovalReviewer, controller: AbortController): Promise<void> {
+    const { approvalId, summary } = approval;
+    try {
+      const result = await reviewer.review(candidate.descriptor, summary.expiresAt, controller.signal)
+        .catch(() => ({ verdict: "defer" as const, reason: "unavailable" as const }));
+      if (controller.signal.aborted || !this.waiters.has(approvalId)) return;
+      const current = this.automaticDecision?.(approval) ?? null;
+      if (current !== null && (typeof current === "string" || "decision" in current)) {
+        this.applyAutomaticDecision(approval, current, "static_preauthorization");
+      } else if (current?.kind === "ask") {
+        this.reviewAudit(approval, "operator", "explicit_rule");
+      } else if (current === null || current.baseline !== candidate.baseline) {
+        this.reviewAudit(approval, "denied", "request_changed");
+        this.applyAutomaticDecision(approval, "deny", "static_preauthorization");
+      } else if (result.verdict === "defer") {
+        this.reviewAudit(approval, "operator", result.reason);
+      } else {
+        this.reviewAudit(approval, result.verdict, result.reason);
+        this.applyAutomaticDecision(approval, result.verdict === "allow" ? "allow_once" : "deny", "model_review");
+      }
+    } catch {
+      this.expireQuietly(approvalId);
+      this.resolveWaiter(approvalId, { decision: "channel_lost", actor: "channel_lost" });
+    } finally {
+      this.reviewing.delete(approvalId);
+    }
   }
 
   private wait(approvalId: ApprovalId): Promise<ApprovalAnswer> {
@@ -144,6 +199,8 @@ export class DaemonApprovalQueue {
     const waiter = this.waiters.get(approvalId);
     clearTimeout(waiter?.timer);
     this.waiters.delete(approvalId);
+    this.reviewing.get(approvalId)?.controller.abort();
+    this.reviewing.delete(approvalId);
     const key = this.backendRequestByApproval.get(approvalId);
     if (key !== undefined && this.byBackendRequest.get(key) === approvalId) {
       this.byBackendRequest.delete(key);
@@ -158,6 +215,9 @@ export class DaemonApprovalQueue {
    * 绑定失效时先作废请求。若当前请求无法保存为规则，操作者仍可逐项决定。
    */
   decide(input: ApprovalDecisionInput): LocalApprovalResult {
+    if (isId("approval", input.approvalId) && this.reviewing.has(input.approvalId)) {
+      throw new ZBridgeError("REVISION_CONFLICT", "独立审批尚在进行");
+    }
     return this.decideBound(input, "operator");
   }
 
@@ -289,7 +349,7 @@ export class DaemonApprovalQueue {
   }
 
   list(): readonly ApprovalListItem[] {
-    return this.store.listPendingApprovals().map((approval) => {
+    return this.store.listPendingApprovals().filter(({ approvalId }) => !this.reviewing.has(approvalId)).map((approval) => {
       const waitlisted = this.waiters.has(approval.approvalId);
       const remember = waitlisted ? this.previewRule?.(approval) : null;
       return {
@@ -317,6 +377,11 @@ export class DaemonApprovalQueue {
   }
 
   pendingCount(): number {
-    return this.waiters.size;
+    return this.waiters.size - this.reviewing.size;
+  }
+
+  isReviewingOnly(runId: RunId): boolean {
+    const requests = this.store.listPendingApprovals(runId);
+    return requests.length > 0 && requests.every(({ approvalId }) => this.reviewing.has(approvalId));
   }
 }

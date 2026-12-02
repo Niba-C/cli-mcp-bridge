@@ -72,7 +72,7 @@ export interface CodebuddyAdapterOptions {
   readonly strictNativeWriteApprovals?: boolean;
   readonly allowNativeWrite?: boolean;
   readonly allowNativeDelete?: boolean;
-  readonly allowStaticPreauthorization?: boolean;
+  readonly allowAutomaticApproval?: boolean;
   readonly manageReviewReads?: () => boolean;
   readonly serverEpoch: number;
   /** 测试注入：worker 的 --sdk-module（默认真实 SDK 包名）。 */
@@ -614,8 +614,8 @@ export class CodebuddyAdapter implements ManagedAdapter {
     const answer: ApprovalAnswer = await pending.sink.requestApproval(request);
     if (this.options.strictNativeWriteApprovals === true &&
       (this.worker !== worker || this.pending.get(pending.spec.runId) !== pending)) return;
-    const decision = answer.decision === "allow_once" && answer.actor === "static_preauthorization" &&
-      this.options.allowStaticPreauthorization !== true
+    const decision = answer.decision === "allow_once" && answer.actor !== "operator" &&
+      this.options.allowAutomaticApproval !== true
       ? "channel_lost" : answer.decision;
     this.send({
       kind: "approval_decision", approvalId: report.approvalId, decision,

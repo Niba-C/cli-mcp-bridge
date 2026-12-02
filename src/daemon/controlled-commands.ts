@@ -7,8 +7,10 @@ import {
   TEMPORARY_COMMAND_POLICY_VERSION, type TemporaryCommand,
 } from "../contracts/controlled-command.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
+import { nativeFileTarget, nativeWriteBaseline } from "../backend/native-write.ts";
 import type { OperationId, RunId, WorkspaceId } from "../contracts/ids.ts";
 import { canonicalJson, payloadHash } from "../contracts/json.ts";
+import type { ReviewDescriptor } from "../contracts/model-review.ts";
 import { OPERATION_LIMITS, recomputeOperationPayloadHash, type OperationRecord } from "../contracts/operation.ts";
 import type { BackendId } from "../contracts/version.ts";
 import {
@@ -49,6 +51,19 @@ interface CommandPlan {
 interface ActiveCommand {
   readonly abort: AbortController;
   readonly completion: Promise<OperationRecord>;
+}
+
+function nodeTestReview(plan: CommandPlan): { descriptor: ReviewDescriptor; baseline: string } | null {
+  const [command, isolation, file, ...rest] = plan.args;
+  if (plan.temporaryCommand === undefined || plan.executable !== realpathSync(process.execPath) ||
+    command !== "--test" || isolation !== "--test-isolation=none" || file === undefined || rest.length !== 0 ||
+    !/^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?js$/.test(file) || file.startsWith("-")) return null;
+  const target = nativeFileTarget(file, plan.cwd);
+  const baseline = nativeWriteBaseline(target.filePath, OPERATION_LIMITS.maxContentBytes);
+  if (baseline === null) return null;
+  return { baseline: payloadHash({ file, identity: baseline.identity, content: baseline.content }),
+    descriptor: { operation: "node_test", area: "tests", beforeBytes: Buffer.byteLength(baseline.content),
+      addedBytes: 0, removedBytes: 0, replacements: 0 } };
 }
 
 export class ControlledCommandService {
@@ -131,7 +146,22 @@ export class ControlledCommandService {
     if ((temporary === undefined && record.policyVersion !== POLICY_VERSION) || declaration === undefined) throw new Error("policy_changed");
     const plan = this.plan(declaration, copyRoot, record.runId, temporary);
     if (canonicalJson(plan) !== record.contentText) throw new Error("command_changed");
+    if (record.decisionSource === "model_review" &&
+      (record.modelReview?.verdict !== "allow" || nodeTestReview(plan)?.baseline !== record.modelReview.baseline)) {
+      throw new Error("reviewed_test_changed");
+    }
     return plan;
+  }
+
+  reviewTest(record: OperationRecord): ReturnType<typeof nodeTestReview> {
+    if (record.kind !== "shell_exec" || record.policyVersion !== TEMPORARY_COMMAND_POLICY_VERSION) return null;
+    const workspace = this.options.store.workspaces.require(record.workspaceId);
+    if (workspace.copyRoot === null || workspace.generation !== record.workspaceGeneration) return null;
+    try {
+      return nodeTestReview(this.approvedPlan(record, workspace.copyRoot));
+    } catch {
+      return null;
+    }
   }
 
   registeredApproval(record: OperationRecord): { commandId: string; definitionHash: string } | null {
@@ -235,6 +265,7 @@ export class ControlledCommandService {
       claimed = true;
       const result = await runControlledCommand({
         executable: plan.executable, args: plan.args, workspaceRoot: plan.cwd, stateRoot: plan.stateRoot,
+        readOnlyWorkspace: record.decisionSource === "model_review",
         timeoutMs: plan.timeoutMs, profilePath, signal,
         exitReceiptBinding: this.exitBinding(record, server.serverEpoch),
         onStopRequested: (reason) => {

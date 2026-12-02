@@ -4,6 +4,7 @@ import { constants as systemConstants } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ZBridgeError } from "../contracts/errors.ts";
+import { PATCH_PROTECTED_EXACT_PATHS, PATCH_PROTECTED_PATH_PREFIXES } from "../contracts/operation.ts";
 import { groupHasMembers, processIdentity, readProcessTable } from "./proc.ts";
 import { wrapWithSandbox } from "./seatbelt.ts";
 
@@ -15,6 +16,7 @@ export interface ControlledCommandOptions {
   readonly profilePath: string;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
+  readonly readOnlyWorkspace?: boolean;
   /** 将退出回执写入 profile 旁的受保护文件，并绑定到该次执行。 */
   readonly exitReceiptBinding?: string;
   readonly onStopRequested?: (reason: "cancelled" | "timeout" | "startup_failed") => void;
@@ -123,13 +125,24 @@ function isInside(root: string, path: string): boolean {
   return from === "" || (!isAbsolute(from) && from !== ".." && !from.startsWith(`..${sep}`));
 }
 
-function renderCommandProfile(executable: string, cwd: string, state: string): string {
+function renderCommandProfile(executable: string, cwd: string, state: string, readOnlyWorkspace: boolean): string {
   const q = (value: string): string => JSON.stringify(value);
   const subpath = (value: string): string => `(subpath ${q(value)})`;
   const ancestors = new Set<string>();
   for (const value of [cwd, state, executable]) {
     for (let path = dirname(value); path !== sep; path = dirname(path)) ancestors.add(path);
   }
+  const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const protectedName = (value: string): string => escapeRegex(value).replace(/[a-z]/gi,
+    (letter) => `[${letter.toLowerCase()}${letter.toUpperCase()}]`);
+  const protectedNames = [
+    ...PATCH_PROTECTED_EXACT_PATHS.map(protectedName),
+    ...PATCH_PROTECTED_PATH_PREFIXES.filter((prefix) => prefix.endsWith("/")).map((prefix) => protectedName(prefix.slice(0, -1))),
+    ...[".codebuddy", ".ssh", ".aws"].map(protectedName),
+    `${protectedName(".env.")}[^/]+`,
+  ];
+  const protectedPath = `^${escapeRegex(cwd)}/([^/]+/)*(${protectedNames.join("|")})(/|$)`;
+  const protectedPattern = protectedPath.replaceAll('"', '\\"');
   return [
     "(version 1)",
     "(deny default)",
@@ -141,7 +154,8 @@ function renderCommandProfile(executable: string, cwd: string, state: string): s
     `(allow file-read* (literal ${q(executable)} "/" "/dev/null" "/dev/urandom" "/dev/random") ${[
       cwd, state, "/System", "/usr/lib", "/usr/share", "/private/var/db/dyld",
     ].map(subpath).join(" ")})`,
-    `(allow file-write* ${subpath(cwd)} ${subpath(state)} (literal "/dev/null"))`,
+    `(allow file-write* ${readOnlyWorkspace ? "" : subpath(cwd)} ${subpath(state)} (literal "/dev/null"))`,
+    ...(readOnlyWorkspace ? [`(deny file-read* (regex #"${protectedPattern}"))`] : []),
     "(deny network*)",
     // 目前只运行单进程命令；内核拦截 fork，防止留下无法证明退出的脱离后代。
     "(deny process-fork)",
@@ -167,7 +181,7 @@ export async function runControlledCommand(options: ControlledCommandOptions): P
   const env = controlledCommandEnvironment(state);
   mkdirSync(env["HOME"]!, { mode: 0o700 });
   mkdirSync(env["TMPDIR"]!, { mode: 0o700 });
-  writeFileSync(profilePath, renderCommandProfile(executable, cwd, state), { flag: "wx", mode: 0o600 });
+  writeFileSync(profilePath, renderCommandProfile(executable, cwd, state, options.readOnlyWorkspace === true), { flag: "wx", mode: 0o600 });
   try {
     const sandboxed = wrapWithSandbox(profilePath, { executable, args: options.args });
     return await superviseCommand(sandboxed.executable, sandboxed.args, cwd, env, options, profilePath);

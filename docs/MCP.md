@@ -60,6 +60,12 @@
 - OpenCode 和 CodeBuddy 可在 `agent_start.contextArtifactIds` 接收有权读取的文本工件。正文和工件按 64 KiB 限制，重试时保留原工件列表。
 - `workspace_list` 按后端在 `opencodeCommandTools`、`codebuddyCommandTools` 或 `qoderCommandTools` 中列出可用的临时工具 ID。用 `agent_start.automaticOperations` 指定本轮操作并在 `prompt` 写明任务。Qoder 的自动命令使用新的 `review` 会话。 [配置示例](USAGE.md#qoder-受控命令)
 
+## 混合审批
+
+查询 `workspace_list.workspaces[].modelApprovalBackends`，选中该工作区启用的后端，用 `edit` 发起普通文件开发任务。需要测试时请后端提议用已登记的 Node 工具运行一个测试文件，省略 `automaticOperations`。Qoder 使用同一工作区的 `review` 会话提交测试。 [启用步骤](USAGE.md#独立模型审批)
+
+`agent_events` 的 `run.approval_review` 提供审批编号、请求哈希、裁决模型、策略版本、结果和理由。`run.approval_decided` 记录文件请求的实际决定来源。`agent_get.operations` 的 `modelReview` 记录测试裁决，`decisionSource` 和 `state` 记录操作结果。需要人工时使用本地 operator 通道。验收可用 `agent_result` 与 `artifact_read` 查询 `workspace-diff`、`workspace-patch` 和 `command-result`。
+
 ## 停止与关闭
 
 `agent_interrupt` / `agent_cancel` 要求 runId、clientRequestId、当前 run 的 expectedRevision 和 serviceEpoch；`agent_close` 使用 sessionId 及当前 session revision。停止未确认时按结果中的状态处理，不把超时或连接中断当作已取消。

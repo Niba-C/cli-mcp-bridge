@@ -42,6 +42,7 @@ export const DECISION_ACTORS = [
   "operator",
   "platform_native",
   "static_preauthorization",
+  "model_review",
   "product_expiry",
   "channel_lost",
 ] as const;
@@ -54,7 +55,7 @@ export const HUMAN_DECISION_ACTORS = ["operator"] as const satisfies readonly De
 export const SYSTEM_DECISION_ACTORS = ["product_expiry", "channel_lost"] as const satisfies readonly DecisionActor[];
 
 export type ApprovalDecision = "allow_once" | "deny";
-export type LocalApprovalActor = "operator" | "static_preauthorization";
+export type LocalApprovalActor = "operator" | "static_preauthorization" | "model_review";
 
 export interface ApprovalRuleMatch {
   readonly rule: ApprovalRule;

@@ -183,7 +183,7 @@ test("能力默认全关：结构就位不等于已开放", () => {
 test("决策来源分层：只有 operator 代表人工批准", () => {
   assert.deepEqual(
     [...DECISION_ACTORS],
-    ["operator", "platform_native", "static_preauthorization", "product_expiry", "channel_lost"],
+    ["operator", "platform_native", "static_preauthorization", "model_review", "product_expiry", "channel_lost"],
   );
   assert.deepEqual([...HUMAN_DECISION_ACTORS], ["operator"]);
   assert.deepEqual([...SYSTEM_DECISION_ACTORS], ["product_expiry", "channel_lost"]);

@@ -4,6 +4,7 @@ import { BridgeStore } from "../../src/storage/index.ts";
 import { DaemonApprovalQueue } from "../../src/daemon/approvals.ts";
 import type { BackendApprovalRequest } from "../../src/contracts/backend.ts";
 import type { Approval } from "../../src/contracts/index.ts";
+import { parseReviewVerdict, type ReviewResult } from "../../src/contracts/model-review.ts";
 
 const T0 = "2026-10-23T00:00:00.000Z";
 const T_EXP = "2026-10-23T00:05:00.000Z";
@@ -18,7 +19,8 @@ interface World {
   readonly approval: Approval;
 }
 
-function setup(automaticDecision?: ConstructorParameters<typeof DaemonApprovalQueue>[1]): World {
+function setup(automaticDecision?: ConstructorParameters<typeof DaemonApprovalQueue>[1],
+  reviewer?: ConstructorParameters<typeof DaemonApprovalQueue>[3]): World {
   const store = BridgeStore.openMemory({ now: () => T0 });
   store.beginService({ at: T0 });
   store.beginServerInstance({ serviceEpoch: 1, at: T0 });
@@ -63,12 +65,110 @@ function setup(automaticDecision?: ConstructorParameters<typeof DaemonApprovalQu
     targetPaths: [],
     payloadHash: "sha256:" + "a".repeat(64),
     policyVersion: "oc04-controlled-v1",
-    expiresAt: T_EXP,
+    expiresAt: reviewer === undefined ? T_EXP : new Date(Date.now() + 60_000).toISOString(),
     at: T0,
   });
-  const queue = new DaemonApprovalQueue(store, automaticDecision);
+  const queue = new DaemonApprovalQueue(store, automaticDecision, undefined, reviewer);
   return { store, queue, approval };
 }
+
+const candidate = {
+  kind: "review", baseline: "baseline",
+  descriptor: { operation: "edit", area: "source", beforeBytes: 100, addedBytes: 3, removedBytes: 3, replacements: 1 },
+} as const;
+
+function pendingReview() {
+  let resolve!: (result: ReviewResult) => void;
+  const promise = new Promise<ReviewResult>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("规则未命中时，同一个请求先由独立审批决定，审批期间不进入人工列表", async () => {
+  const output = pendingReview();
+  const { store, queue, approval } = setup(() => candidate, { model: "reviewer", review: () => output.promise });
+  try {
+    const request = makeRequest(approval);
+    queue.approvalRecorded(approval, request);
+    const decision = queue.waitForDecision(request);
+    assert.deepEqual(queue.list(), []);
+    assert.equal(queue.pendingCount(), 0);
+    assert.equal(queue.isReviewingOnly(approval.summary.runId), true);
+    assert.throws(() => queue.decide({ approvalId: approval.approvalId, serverEpoch: 1, attemptId: "att_1",
+      payloadHash: approval.summary.payloadHash, decision: "allow_once" }), { code: "REVISION_CONFLICT" });
+    output.resolve({ verdict: "allow", reason: "routine" });
+    assert.deepEqual(await decision, { decision: "allow_once", actor: "model_review" });
+    assert.equal(store.approvals.require(approval.approvalId).decisionActor, "model_review");
+    const audit = store.readEvents(approval.summary.runId, {}).events.find(({ type }) => type === "run.approval_review");
+    assert.equal(audit?.payload["payloadHash"], approval.summary.payloadHash);
+  } finally {
+    queue.sweepAll();
+    store.close();
+  }
+});
+
+test("显式询问优先，并且独立审批无法裁决定时交给原人工队列", async (t) => {
+  for (const mode of ["explicit", "invalid", "unavailable", "timeout", "insufficient_context"] as const) {
+    await t.test(mode, async () => {
+      let calls = 0;
+      const { store, queue, approval } = setup(() => mode === "explicit" ? { kind: "ask" } : candidate, {
+        model: "reviewer",
+        review: async () => {
+          calls++;
+          return { verdict: "defer", reason: mode === "explicit" ? "invalid" : mode };
+        },
+      });
+      try {
+        const request = makeRequest(approval);
+        queue.approvalRecorded(approval, request);
+        const waiting = queue.waitForDecision(request);
+        await new Promise((done) => setImmediate(done));
+        assert.equal(calls, mode === "explicit" ? 0 : 1);
+        assert.equal(queue.list()[0]?.approvalId, approval.approvalId);
+        const audit = store.readEvents(approval.summary.runId, {}).events.find(({ type }) => type === "run.approval_review");
+        assert.equal(audit?.payload["reason"], mode === "explicit" ? "explicit_rule" : mode);
+        queue.decide({ approvalId: approval.approvalId, serverEpoch: 1, attemptId: "att_1",
+          payloadHash: approval.summary.payloadHash, decision: "deny" });
+        assert.deepEqual(await waiting, { decision: "deny", actor: "operator" });
+      } finally {
+        queue.sweepAll();
+        store.close();
+      }
+    });
+  }
+});
+
+test("取消过程中终止独立审批，迟到的允许不能恢复执行", async () => {
+  const output = pendingReview();
+  let signal: AbortSignal | undefined;
+  const { store, queue, approval } = setup(() => candidate, { model: "reviewer", review: (_operation, _deadline, current) => {
+    signal = current;
+    return output.promise;
+  } });
+  try {
+    const request = makeRequest(approval);
+    queue.approvalRecorded(approval, request);
+    const decision = queue.waitForDecision(request);
+    queue.sweepRun(approval.summary.runId);
+    assert.equal(signal?.aborted, true);
+    output.resolve({ verdict: "allow", reason: "routine" });
+    assert.deepEqual(await decision, { decision: "channel_lost", actor: "channel_lost" });
+    assert.equal(store.approvals.require(approval.approvalId).state, "cancelled");
+  } finally {
+    store.close();
+  }
+});
+
+test("审批回复要求精确票据和结构化决定", () => {
+  const ticket = "b806cc60-9a3d-4235-805c-87c45cb964fa";
+  const answer = { ticket, verdict: "deny", reason: "disproportionate" };
+  assert.deepEqual(parseReviewVerdict(JSON.stringify(answer), ticket), { verdict: "deny", reason: "disproportionate" });
+  for (const invalid of [
+    JSON.stringify({ ...answer, ticket: "e9dafb1e-6c78-4130-aa97-e435aa32b125" }),
+    JSON.stringify({ ...answer, command: "ignored" }),
+    JSON.stringify({ ...answer, reason: "routine" }),
+    "I suggest allowing the operation",
+  ]) assert.deepEqual(parseReviewVerdict(invalid, ticket), { verdict: "defer", reason: "invalid" });
+});
 
 test("后台规则的允许与拒绝均在唤醒请求前记录为静态决定", async (t) => {
   for (const decision of ["allow_once", "deny"] as const) {

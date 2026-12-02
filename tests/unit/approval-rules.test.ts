@@ -13,7 +13,7 @@ const fileRule: ApprovalRuleInput = {
   backendId: "opencode", profile: "edit", tool: "write", selector: "exact", path: "docs/status.txt", effect: "allow",
 };
 
-function fixture() {
+function fixture(modelReview = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "bridge-rules-")));
   mkdirSync(join(root, "docs"));
   const config = productConfigSchema.parse({
@@ -23,7 +23,7 @@ function fixture() {
       modelProfiles: { default: { providerID: "minimax", modelID: "fake" } },
     } },
     workspaces: [{ id: "workspace", root, profiles: ["edit"], nativeWritePreview: true,
-      opencodeAutoApproval: { paths: ["docs/legacy.txt"] } }],
+      ...(modelReview ? { modelApprovalBackends: ["opencode"] } : { opencodeAutoApproval: { paths: ["docs/legacy.txt"] } }) }],
     limits: {}, transport: { stdio: true, http: { enabled: false, bind: "127.0.0.1" } },
   });
   const store = BridgeStore.openMemory({ now: () => T0 });
@@ -57,14 +57,14 @@ test("工作区规则优先，隔离和预览前提仍生效，旧配置的未�
   const { workspaceId, generation } = workspace;
   assert.equal(rules.decide(approval.summary), "deny");
   rules.setPolicy(workspaceId, generation, { inheritGlobal: true, legacyMiss: "ask" });
-  assert.equal(rules.decide(approval.summary), null);
+  assert.deepEqual(rules.decide(approval.summary), { kind: "ask" });
 
   const { rule: global } = rules.put({ ...fileRule, selector: "glob", path: "docs/**" });
   assert.deepEqual(rules.decide(approval.summary), { decision: "allow_once", match: { rule: global, target: fileRule.path } });
   const { rule: globDeny } = rules.put({ ...fileRule, effect: "deny", selector: "glob", path: "**" }, workspaceId, generation);
   assert.deepEqual(rules.decide(approval.summary), { decision: "deny", match: { rule: globDeny, target: fileRule.path } });
   const { rule: exactAsk } = rules.put({ ...fileRule, effect: "ask" }, workspaceId, generation);
-  assert.equal(rules.decide(approval.summary), null);
+  assert.deepEqual(rules.decide(approval.summary), { kind: "ask" });
   assert.equal(rules.preview(approval.summary)?.rule.tool, "write");
   assert.equal(rules.preview({ ...approval.summary, requestKind: "scope_expansion" }), null);
   assert.equal(new ApprovalRules(store, config, false).decide(approval.summary), null);
@@ -72,7 +72,7 @@ test("工作区规则优先，隔离和预览前提仍生效，旧配置的未�
   rules.setPolicy(workspaceId, generation, { inheritGlobal: false, legacyMiss: "ask" });
   rules.remove(globDeny.ruleId);
   rules.remove(exactAsk.ruleId);
-  assert.equal(rules.decide(approval.summary), null);
+  assert.deepEqual(rules.decide(approval.summary), { kind: "ask" });
   store.workspaces.updateGeneration(workspaceId, generation + 1, T0);
   assert.throws(() => rules.put(fileRule, workspaceId, generation), { code: "POLICY_REVOKED" });
   assert.equal(rules.preview(approval.summary), null);
@@ -108,4 +108,28 @@ test("文件目标只接受受控相对路径，写入规则不会顺带授权�
   assert.equal(rules.decide({ ...approval.summary, toolName: "edit", argumentsText: JSON.stringify({
     tool: "edit", filePath: join(root, fileRule.path), oldString: "available", newString: "edited",
   }) }), "deny");
+});
+
+test("OpenCode 独立审批只接受真实未命中的完整单文件变更", (t) => {
+  const { rules, approval, workspace, root, close } = fixture(true);
+  t.after(close);
+  const { workspaceId, generation } = workspace;
+  assert.deepEqual(rules.decide(approval.summary), { kind: "review", baseline: null, descriptor: {
+    operation: "create", area: "docs", beforeBytes: 0, addedBytes: 5, removedBytes: 0, replacements: 1,
+  } });
+
+  const filePath = join(root, fileRule.path);
+  writeFileSync(filePath, "ready\nready\n");
+  const edit = { tool: "edit", filePath, oldString: "ready", newString: "done", replaceAll: true, matchCount: 2 };
+  const change = (args: typeof edit) => rules.decide({ ...approval.summary, toolName: "edit", argumentsText: JSON.stringify(args) });
+  const decision = change(edit);
+  assert.ok(decision !== null && typeof decision === "object" && "kind" in decision && decision.kind === "review");
+  assert.deepEqual(decision.descriptor, { operation: "edit", area: "docs", beforeBytes: 12, addedBytes: 8, removedBytes: 10, replacements: 2 });
+  assert.equal(change({ ...edit, matchCount: 1 }), null);
+  assert.equal(rules.decide(approval.summary), null);
+
+  const { rule } = rules.put({ ...fileRule, tool: "edit", effect: "deny" }, workspaceId, generation);
+  assert.deepEqual(change(edit), { decision: "deny", match: { rule, target: fileRule.path } });
+  rules.put({ ...fileRule, tool: "edit", effect: "ask" }, workspaceId, generation);
+  assert.deepEqual(change(edit), { kind: "ask" });
 });

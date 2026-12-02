@@ -12,6 +12,7 @@
  */
 
 import { mkdirSync } from "node:fs";
+import { createServer } from "node:net";
 
 /** 键名命中即剔除：凭证类环境变量没有可信的穷举，只能按命名约定拦。 */
 const SENSITIVE_KEY = /(^|_)(API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|SESSION_?KEY)(_|$)/i;
@@ -62,4 +63,17 @@ export function sandboxTempDir(stateRoot: string): string {
   const dir = `${stateRoot}/tmp`;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
+}
+
+export function reserveLoopbackPort(): Promise<number | null> {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.unref();
+    server.on("error", () => resolve(null));
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      server.close(() => resolve(port > 0 ? port : null));
+    });
+  });
 }

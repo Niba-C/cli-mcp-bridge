@@ -301,6 +301,31 @@ test("Qoder 自动审批配置只接受当前 review 工作区登记的命令和
   assert.equal(validateConfigObject({ ...configured, isolation: { mode: "off" } }).ok, false);
 });
 
+test("混合审批需要独立模型、实际后端和可停住原生请求的审批模式", () => {
+  const config = withCodebuddy((entry) => { entry["enabled"] = true; }) as Record<string, unknown>;
+  const backends = config["backends"] as Record<string, unknown>;
+  const qoder = {
+    adapter: "qoder-sdk", enabled: true, pinnedVersion: QODER_PINNED_CLI_VERSION, executable: "/opt/homebrew/bin/qodercli",
+    auth: { mode: "cli-login" }, approvals: { mode: "operator" }, models: { default: "qfmodel", allowed: ["qfmodel"] },
+  };
+  backends["qoder"] = qoder;
+  const workspace = {
+    id: "preview", root: `${homedir()}/preview-project`, profiles: ["edit"], modelApprovalBackends: ["codebuddy", "opencode", "qoder"],
+  };
+  const hybrid = { ...config, workspaces: [workspace], isolation: { mode: "auto" }, approvalReviewer: { model: "glm-5.3" } };
+  assert.equal(validateConfigObject(hybrid).ok, true);
+  for (const draft of [
+    { ...hybrid, approvalReviewer: undefined },
+    { ...hybrid, approvalReviewer: { model: "not-registered" } },
+    { ...hybrid, isolation: { mode: "off" } },
+    { ...hybrid, workspaces: [{ ...workspace, modelApprovalBackends: ["qoder", "qoder"] }] },
+    { ...hybrid, backends: { ...backends, qoder: { ...qoder, enabled: false } } },
+    { ...hybrid, backends: { ...backends, qoder: { ...qoder, approvals: { mode: "platform_auto" } } } },
+  ]) {
+    assert.equal(validateConfigObject(draft).ok, false);
+  }
+});
+
 test("v2 的 `backend` 与 v3 的 `backends`/`defaultBackend` 混用被拒绝", () => {
   const mixed = withConfig((config) => {
     config["schemaVersion"] = 2;

@@ -257,6 +257,7 @@ test("自动决定只处理当前完成任务的待批提议，并记录预授�
   const world = createWorld([PATCH, rejectedPatch].join("\n"));
   const context = {
     canContinue: () => true,
+    signal: new AbortController().signal,
     reserveCommandSlot: () => assert.fail("补丁不使用命令执行器"),
   };
   let unexpectedDecisions = 0;
@@ -292,6 +293,7 @@ test("自动批准的补丁在应用前仍核对真实基线，冲突时不写�
     writeFileSync(join(world.copyRoot, "edit.txt"), "changed after proposal\n");
     await world.service.applyAutomatic(world.runId, () => "allow_once", {
       canContinue: () => true,
+      signal: new AbortController().signal,
       reserveCommandSlot: () => assert.fail("补丁不使用命令执行器"),
     });
     const [record] = world.store.listOperations(world.runId);

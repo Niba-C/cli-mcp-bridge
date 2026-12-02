@@ -98,9 +98,9 @@ CodeBuddy 和 Qoder 预览要求 `auth.mode="cli-login"` 及 `approvals.mode="op
 
 在 macOS 配置根对象设置 `"isolation":{"mode":"auto"}`，重启后台，然后打开 **审批 → 自动审批规则**。选择全局或指定工作区。**启用常用规则** 会允许 CodeBuddy 在隔离工作副本内读取、查找文件和搜索。现有及新登记的工作区默认继承通用规则。
 
-符合执行条件的请求依次匹配工作区规则、通用规则和已有自动审批配置。每条规则绑定后端、执行模式、工具和相对路径。同一范围内精确路径优先，其他重叠规则按拒绝、询问、允许的顺序判定。未命中的请求进入待处理列表。采用旧版 JSON 规则的工作区默认拒绝未命中的请求，可以在工作区策略中改为询问。
+符合执行条件的请求依次匹配工作区规则、通用规则和已有自动审批配置。每条规则绑定后端、执行模式、工具和相对路径。同一范围内精确路径优先，其他重叠规则按拒绝、询问、允许的顺序判定。显式询问直接进入人工队列。开启独立模型审批后，合格的未命中请求先送独立会话裁决。采用旧版 JSON 规则的工作区默认拒绝未命中的请求，可以在工作区策略中改为询问。
 
-待批请求可选 **仅本次允许**、**此工作区始终允许**或**拒绝**。始终允许会放行本次调用并保存精确规则。之后可修改或撤销，在「最近规则命中」查看依据。全局启用 CodeBuddy 只读审批后，关闭规则继承的工作区对未命中自身规则的读取或搜索仍会逐项询问。
+待批请求可选 **仅本次允许**、**此工作区始终允许**或**拒绝**。始终允许会放行本次调用并保存精确规则。之后可修改或撤销，在「最近规则命中」查看依据。关闭规则继承的工作区使用自身规则和已配置的审批策略。
 
 ```sh
 cli-mcp-bridge operator common-rules
@@ -114,6 +114,24 @@ cli-mcp-bridge operator rule-remove --rule-id RULE_ID
 终端审批可用 `--decision allow_always` 保存精确规则。OpenCode 和 CodeBuddy 的已登记命令可在面板保存规则并执行，或使用 `operator approve --remember`。后续任务仍需通过 `automaticOperations.commandId` 或 `--auto-command` 选中此命令。可执行文件、参数或超时等定义变化后会重新待批。
 
 规则和继承设置保存在本机数据库中，修改后立即生效。工作区重新登记并更新代际时，需为新代际重新设置工作区规则。文件变更受各后端的原生预览开关限制。Qoder 使用本机审批规则时选择 `operator`。
+
+### 独立模型审批
+
+保持 `isolation.mode="auto"`。在配置根对象添加 `approvalReviewer`，所用模型必须在已启用的 CodeBuddy 本机登录模型列表中。
+
+```json
+{
+  "approvalReviewer": { "model": "deepseek-v4.1-flash", "timeoutMs": 15000 }
+}
+```
+
+在工作区对象添加 `modelApprovalBackends: ["codebuddy", "opencode", "qoder"]`，选用所需后端。文件审批需要 `edit` 和对应的原生写入预览。CodeBuddy 和 Qoder 使用 `approvals.mode="operator"`，让 SDK 在执行前调用桥接。安全检查和显式规则优先。独立允许或拒绝记为 `model_review`，无法判断、无效、不可用或超时交由原人工队列。
+
+独立会话只接收一次性票据、操作类型、文件类别和变更量。原审批的路径、文件内容、命令参数和任务上下文留在本机。
+
+要自动审批测试，在相应的 `codebuddyCommandTools`、`opencodeCommandTools` 或 `qoderCommandTools` 中登记一次运行桥接所用的 Node 绝对路径。后端可提议 `--test --test-isolation=none` 加一个副本内已有的 `.test.js`、`.test.mjs`、`.test.cjs` 或同类 `.spec` 文件。测试在只读副本中运行，Seatbelt 禁止读取受保护文件、联网和派生进程。Qoder 在 `review` 会话发起测试。
+
+用 `cli-mcp-bridge config validate` 检查配置，重启后在 `workspace_list` 核对 `modelApprovalBackends`。 [MCP 调用与审计](MCP.md#混合审批)
 
 ### 既有 JSON 规则与临时命令
 
@@ -145,7 +163,7 @@ CodeBuddy 对应字段为 `codebuddyAutoApproval` 和 `codebuddyCommandTools`，
 - 既有路径规则可批准或拒绝原生文件变更。可为该工作区把未命中行为设为询问。
 - `review` 任务可提出受控补丁。用 `automaticOperations: {"patch":true}` 选中该轮补丁，全部目标符合规则时应用到副本。登记命令使用 `automaticOperations: {"commandId":"smoke"}`。
 - 临时命令无需预登记完整参数。用 `automaticOperations: {"temporaryCommand":{"tool":"node","parameters":["--test","--test-isolation=none","smoke.test.mjs"],"timeoutMs":12000}}` 授权匹配的提议。执行器逐项传入参数，在副本内执行一个隔离进程，最长 20 秒。结果保存为 `command-result`。
-- 模型提出的其他操作保留为待批项。用 `cli-mcp-bridge operator operations --run-id RUN_ID` 查询，用 `operator operation` 读完整内容，`operator approve` 或 `operator deny` 处理。自动决定的来源为 `static_preauthorization`。
+- 需人工决定的提议保留为待批项。用 `cli-mcp-bridge operator operations --run-id RUN_ID` 查询，用 `operator operation` 读完整内容，`operator approve` 或 `operator deny` 处理。该轮选中并按规则自动决定的来源为 `static_preauthorization`。
 
 ### Qoder 受控命令
 

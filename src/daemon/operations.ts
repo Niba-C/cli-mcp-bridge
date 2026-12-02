@@ -39,6 +39,7 @@ import type { ArtifactManager } from "./artifacts.ts";
 import type { BridgeStore } from "../storage/index.ts";
 import type { ControlledCommandService } from "./controlled-commands.ts";
 import type { CompletedRunContext } from "./scheduler.ts";
+import type { ModelReviewReceipt } from "../contracts/model-review.ts";
 import { applyPatch, currentFileSha256, planPatch, renderPatchDiff, resolveWorkspaceRoot, sha256OfText, type PatchPlanEntry } from "../core/patch-apply.ts";
 import { renderWorkspacePatch, workspacePatchText } from "../core/workspace-patch.ts";
 
@@ -94,6 +95,9 @@ export function projectOperation(record: OperationRecord): Record<string, unknow
     payloadHash: record.payloadHash,
     policyVersion: record.policyVersion,
     decisionSource: record.decisionSource,
+    ...(record.modelReview === undefined ? {} : { modelReview: {
+      model: record.modelReview.model, verdict: record.modelReview.verdict, reason: record.modelReview.reason, policyVersion: record.modelReview.policyVersion,
+    } }),
     ...(record.approvalRuleId === undefined ? {} : { approvalRuleId: record.approvalRuleId }),
     approvalId: record.approvalId,
     expiresAt: record.expiresAt,
@@ -114,6 +118,7 @@ export class OperationService {
   private readonly now: () => IsoTimestamp;
   private readonly onEvent: (message: string) => void;
   private readonly commands: ControlledCommandService | undefined;
+  private readonly reviewing = new Set<string>();
   /** 应用串行化：同一 daemon 内一次只执行一个补丁，避免自建并发窗口。 */
   private applying = false;
 
@@ -240,7 +245,8 @@ export class OperationService {
   list(runId: RunId | null = null): readonly OperationRecord[] {
     // 不带 runId 时返回**全部**状态：operator 必须能看到 unknown（需要核对）与
     // cancelled／failed（需要解释），只列 proposed 会让崩溃后的记录彻底不可见。
-    return runId === null ? this.store.listAllOperations() : this.store.listOperations(runId);
+    const records = runId === null ? this.store.listAllOperations() : this.store.listOperations(runId);
+    return records.filter(({ operationId }) => !this.reviewing.has(operationId));
   }
 
   /** 所有未核对的操作（daemon 启动提示用）。 */
@@ -260,6 +266,7 @@ export class OperationService {
    * 允许省略？不：必须显式给出，防止「看到的和批准的不是一条」。
    */
   approve(input: BoundOperationDecision & { readonly apply?: boolean; readonly remember?: boolean }): OperationDecision {
+    if (this.reviewing.has(input.operationId)) throw new ZBridgeError("REVISION_CONFLICT", "独立审批尚在进行");
     const record = this.requireDecisionSnapshot(input);
     const rememberCommand = input.remember === true ? this.commands?.registeredApproval(record) ?? null : null;
     if (input.remember === true && rememberCommand === null) {
@@ -288,6 +295,7 @@ export class OperationService {
   }
 
   deny(input: { readonly operationId: string; readonly expectedRevision: number }): OperationRecord {
+    if (this.reviewing.has(input.operationId)) throw new ZBridgeError("REVISION_CONFLICT", "独立审批尚在进行");
     const record = this.store.getOperation(input.operationId as never);
     if (record.revision !== input.expectedRevision) {
       throw new ZBridgeError("REVISION_CONFLICT", "操作已被推进，请重新查看后再决定", {
@@ -300,7 +308,8 @@ export class OperationService {
   /** 自动决定只处理本轮正常收尾后仍在待批的提议。执行与人工路径共用检查和回执。 */
   async applyAutomatic(
     runId: RunId,
-    decide: (record: OperationRecord) => ApprovalDecision | { readonly approvalRuleId: string } | null,
+    decide: (record: OperationRecord) => ApprovalDecision | { readonly approvalRuleId: string } | null |
+      Promise<{ readonly modelReview: ModelReviewReceipt } | null>,
     context: CompletedRunContext,
   ): Promise<void> {
     if (this.store.runs.get(runId)?.state !== "completed") return;
@@ -308,7 +317,9 @@ export class OperationService {
       if (!context.canContinue()) return;
       if (proposal.state !== "proposed") continue;
       try {
-        const decision = decide(proposal);
+        const requested = decide(proposal);
+        if (requested instanceof Promise) this.reviewing.add(proposal.operationId);
+        const decision = await requested;
         if (decision === null) continue;
         if (!context.canContinue()) return;
         const record = this.requireDecisionSnapshot({
@@ -319,17 +330,21 @@ export class OperationService {
           this.store.expireOperation(record.operationId, { at });
           continue;
         }
-        if (decision === "deny") {
+        const review = typeof decision === "object" && "modelReview" in decision ? decision.modelReview : undefined;
+        if (review !== undefined) this.store.operations.recordModelReview(record.operationId, record.revision, review);
+        if (review?.verdict === "defer") continue;
+        const actor = review === undefined ? "static_preauthorization" : "model_review";
+        if (decision === "deny" || review?.verdict === "deny") {
           this.store.services.requireActiveServer(record.serverEpoch);
           const workspace = this.store.workspaces.require(record.workspaceId);
           if (workspace.generation !== record.workspaceGeneration) {
             throw new ZBridgeError("POLICY_REVOKED", "workspace generation 已变化，旧操作不可决定");
           }
-          this.store.denyOperation(record.operationId, "static_preauthorization", at);
+          this.store.denyOperation(record.operationId, actor, at);
           continue;
         }
-        this.store.approveOperation(record.operationId, "static_preauthorization", {
-          at, ...(typeof decision === "string" ? {} : { approvalRuleId: decision.approvalRuleId }),
+        this.store.approveOperation(record.operationId, actor, {
+          at, ...(typeof decision === "object" && "approvalRuleId" in decision ? { approvalRuleId: decision.approvalRuleId } : {}),
         });
         const applied = record.kind === "shell_exec"
           ? await this.applyCommand(record.operationId, context.reserveCommandSlot)
@@ -339,6 +354,8 @@ export class OperationService {
         const code = error instanceof ZBridgeError ? error.code : "unknown";
         this.onEvent(`automatic operation failed: ${proposal.operationId}: ${code}`);
         if (code === "SESSION_BUSY") return;
+      } finally {
+        this.reviewing.delete(proposal.operationId);
       }
     }
   }

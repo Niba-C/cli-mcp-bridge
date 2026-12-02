@@ -19,6 +19,7 @@ import type {
 import { canTransitionOperation } from "../../contracts/index.ts";
 import type { ApprovalId, OperationId, PrincipalId, RunId, SessionId, WorkspaceId } from "../../contracts/ids.ts";
 import type { BackendId } from "../../contracts/version.ts";
+import type { ModelReviewReceipt } from "../../contracts/model-review.ts";
 import type { SqliteConnection } from "../db.ts";
 import { num, nullableStr, str, type SqlRow } from "../rows.ts";
 
@@ -90,6 +91,7 @@ function parseBaseline(raw: string): Readonly<Record<string, string>> {
 function mapOperation(row: SqlRow): OperationRecord {
   return {
     ...(typeof row["approval_rule_id"] === "string" ? { approvalRuleId: row["approval_rule_id"] } : {}),
+    ...(typeof row["model_review"] === "string" ? { modelReview: JSON.parse(row["model_review"]) as ModelReviewReceipt } : {}),
     operationId: str(row, "operation_id") as OperationId,
     ownerId: str(row, "owner_id") as PrincipalId,
     runId: str(row, "run_id") as RunId,
@@ -202,6 +204,14 @@ export class OperationRepository {
       .prepare("SELECT * FROM operations WHERE state = 'proposed' ORDER BY created_at")
       .all();
     return rows.map((row) => mapOperation(row as SqlRow));
+  }
+
+  recordModelReview(id: OperationId, revision: number, review: ModelReviewReceipt): void {
+    const updated = this.db.raw.prepare(`
+      UPDATE operations SET model_review = ?, revision = revision + 1
+      WHERE operation_id = ? AND revision = ? AND state = 'proposed'
+    `).run(JSON.stringify(review), id, revision);
+    if (Number(updated.changes) !== 1) throw new ZBridgeError("REVISION_CONFLICT", "提议在审批期间变化");
   }
 
   /** 全部操作（operator 列表用；按创建时间升序）。 */
