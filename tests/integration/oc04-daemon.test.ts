@@ -16,6 +16,18 @@ interface RunStart {
 
 let harness: DaemonHarness;
 
+async function waitForBackendTool(harness: DaemonHarness, runId: string): Promise<void> {
+  await harness.waitFor(
+    "已派发并进入工具阶段",
+    async () => {
+      const page = await harness.client<{ events: readonly RunEvent[] }>("run.events", { runId });
+      return page.events.find((event) => event.type === "run.tool" &&
+        event.payload["tool"] === "bash" && event.payload["phase"] === "started") ?? null;
+    },
+    10_000,
+  );
+}
+
 before(async () => {
   // 主环境：text-happy —— 正常完成、幂等、断连继续。
   harness = await startDaemon({
@@ -133,14 +145,7 @@ test("忙碌 session 拒绝追加 prompt（SESSION_BUSY），取消后释放", a
       clientRequestId: "req-busy-1",
     })) as RunStart;
     assert.equal(first.queued, false, "全局空闲时应立即开始");
-    await slow.waitFor(
-      "run 进入 running/busy",
-      async () => {
-        const snap = (await slow.client("run.get", { runId: first.runId })) as { state: string };
-        return ["starting", "running"].includes(snap.state) ? snap : null;
-      },
-      10_000,
-    );
+    await waitForBackendTool(slow, first.runId);
 
     const session = (await slow.client("run.get", { runId: first.runId })) as { sessionId: string };
     await assert.rejects(
@@ -148,8 +153,9 @@ test("忙碌 session 拒绝追加 prompt（SESSION_BUSY），取消后释放", a
       (error: unknown) => (error as { code?: string }).code === "SESSION_BUSY",
     );
 
-    const stopped = (await slow.client("run.stop", { runId: first.runId, intent: "cancel" })) as { found: string };
+    const stopped = await slow.client<{ found: string; confirmed: boolean }>("run.stop", { runId: first.runId, intent: "cancel" });
     assert.equal(stopped.found, "run");
+    assert.equal(stopped.confirmed, true);
     await slow.waitFor(
       "取消收敛",
       async () => {
@@ -172,15 +178,7 @@ test("全局活动上限 1：跨 session 排队且稳定 runId 全程可查；�
       prompt: "占位长任务",
       clientRequestId: "req-queue-1",
     })) as RunStart;
-    await queued.waitFor(
-      "占位 run 已派发并进入工具阶段",
-      async () => {
-        const page = await queued.client<{ events: readonly RunEvent[] }>("run.events", { runId: first.runId });
-        return page.events.find((event) => event.type === "run.tool" &&
-          event.payload["tool"] === "bash" && event.payload["phase"] === "started") ?? null;
-      },
-      10_000,
-    );
+    await waitForBackendTool(queued, first.runId);
 
     // 另一个自动 session 的 run：进入队列，但已持久化、有稳定 runId。
     const second = (await queued.client("run.start", {
