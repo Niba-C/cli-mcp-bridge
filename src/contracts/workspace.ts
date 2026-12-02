@@ -32,4 +32,5 @@ export interface WorkspaceSummary {
   readonly generation: number;
   readonly opencodeCommandTools?: readonly string[];
   readonly codebuddyCommandTools?: readonly string[];
+  readonly qoderCommandTools?: readonly string[];
 }

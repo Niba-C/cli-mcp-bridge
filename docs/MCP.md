@@ -33,7 +33,7 @@
 }
 ```
 
-`serviceEpoch` 必须取自本次 `agent_capabilities`。OpenCode 的 `model` 使用 `providerID/modelID`；CodeBuddy/Qoder 使用原生模型 ID。新会话省略 backend/model 使用配置默认；续接时传原 sessionId、省略 backend 继承绑定、省略 model 继承最近选择。跨后端续接会拒绝。
+`serviceEpoch` 必须取自本次 `agent_capabilities`，工作区可用的 `profile` 从 `workspace_list.workspaces[].profiles` 读取。OpenCode 的 `model` 使用 `providerID/modelID`，CodeBuddy 和 Qoder 使用原生模型 ID。新会话省略 backend/model 使用配置默认。续接时传原 sessionId，省略 backend 继承绑定，省略 model 继承最近选择。跨后端续接会拒绝。
 
 同一 `clientRequestId` 和相同参数重试返回原任务；改变参数会冲突。同一会话忙碌时应使用 `agent_steer` 处理当前轮次。断连后查询原 runId，不自动重建任务。
 
@@ -58,7 +58,7 @@
 - `agent_steer` 接受 `runId`、`serviceEpoch`、`clientRequestId` 和 `message`。OpenCode 在同一活动轮次的下一模型步骤读取追加内容。
 - `agent_get.state="waiting_input"` 时，向用户展示 `pendingInput.question`。收到实际回答后调用 `agent_answer`，带上该 `runId`、`serviceEpoch`、新的 `clientRequestId`、`pendingInput.inputRequestId` 和 `answer`。单选示例为 `{"kind":"single_choice","selections":["青色"],"text":null}`，多选用 `multi_choice`。多道问题依次展示。工具审批仍走本地配置或 operator。
 - OpenCode 和 CodeBuddy 可在 `agent_start.contextArtifactIds` 接收有权读取的文本工件。正文和工件按 64 KiB 限制，重试时保留原工件列表。
-- `workspace_list.opencodeCommandTools` 和 `workspace_list.codebuddyCommandTools` 列出可用的临时工具 ID。用 `agent_start.automaticOperations` 指定本轮操作并在 `prompt` 写明任务。 [配置示例](USAGE.md#工作区自动审批与临时命令)
+- `workspace_list` 按后端在 `opencodeCommandTools`、`codebuddyCommandTools` 或 `qoderCommandTools` 中列出可用的临时工具 ID。用 `agent_start.automaticOperations` 指定本轮操作并在 `prompt` 写明任务。Qoder 的自动命令使用新的 `review` 会话。 [配置示例](USAGE.md#qoder-受控命令)
 
 ## 停止与关闭
 

@@ -46,6 +46,8 @@ export interface DaemonHarnessOptions {
       readonly model: string;
       readonly fakeModule: string;
       readonly models?: readonly string[];
+      readonly cliLogin?: boolean;
+      readonly approvalMode?: "operator" | "platform_auto";
     };
   };
   readonly defaultBackend?: "opencode" | "codebuddy" | "qoder";
@@ -58,6 +60,8 @@ export interface DaemonHarnessOptions {
   readonly opencodeCommandTools?: WorkspaceConfig["opencodeCommandTools"];
   readonly codebuddyAutoApproval?: WorkspaceConfig["codebuddyAutoApproval"];
   readonly codebuddyCommandTools?: WorkspaceConfig["codebuddyCommandTools"];
+  readonly qoderAutoApproval?: WorkspaceConfig["qoderAutoApproval"];
+  readonly qoderCommandTools?: WorkspaceConfig["qoderCommandTools"];
   /** 首代 daemon 完成指定次数的补丁 rename 后强退。重启不加载故障夹具。 */
   readonly crashAfterPatchRenames?: 1 | 2;
   /** 首代 daemon 读到已落盘的命令退出回执时强退，重启后由 operator 核对。 */
@@ -147,18 +151,20 @@ export async function startDaemon(options: DaemonHarnessOptions): Promise<Daemon
     writeFileSync(join(root, "codebuddy-auth.json"), `${JSON.stringify({ accessToken: "oc09-fake-cb-pat" })}\n`, { mode: 0o600 });
   }
   if (options.sdkBackends?.qoder !== undefined) {
+    const qoder = options.sdkBackends.qoder;
+    const authFile = join(root, "qoder-auth.json");
     backends["qoder"] = {
       adapter: "qoder-sdk",
       enabled: true,
       pinnedVersion: "1.1.78",
-      executable: options.sdkBackends.qoder.executable,
-      auth: { mode: "credential-file", file: join(root, "qoder-auth.json") },
-      models: {
-        default: options.sdkBackends.qoder.model,
-        allowed: options.sdkBackends.qoder.models ?? [options.sdkBackends.qoder.model],
-      },
+      executable: qoder.executable,
+      auth: qoder.cliLogin === true ? { mode: "cli-login" } : { mode: "credential-file", file: authFile },
+      models: { default: qoder.model, allowed: qoder.models ?? [qoder.model] },
+      ...(qoder.approvalMode === undefined ? {} : { approvals: { mode: qoder.approvalMode } }),
     };
-    writeFileSync(join(root, "qoder-auth.json"), `${JSON.stringify({ accessToken: "oc09-fake-qd-pat" })}\n`, { mode: 0o600 });
+    if (qoder.cliLogin !== true) {
+      writeFileSync(authFile, `${JSON.stringify({ accessToken: "oc09-fake-qd-pat" })}\n`, { mode: 0o600 });
+    }
   }
   const config = {
     schemaVersion: 3,
@@ -173,7 +179,9 @@ export async function startDaemon(options: DaemonHarnessOptions): Promise<Daemon
         ...(options.opencodeAutoApproval === undefined ? {} : { opencodeAutoApproval: options.opencodeAutoApproval }),
         ...(options.opencodeCommandTools === undefined ? {} : { opencodeCommandTools: options.opencodeCommandTools }),
         ...(options.codebuddyAutoApproval === undefined ? {} : { codebuddyAutoApproval: options.codebuddyAutoApproval }),
-        ...(options.codebuddyCommandTools === undefined ? {} : { codebuddyCommandTools: options.codebuddyCommandTools }) },
+        ...(options.codebuddyCommandTools === undefined ? {} : { codebuddyCommandTools: options.codebuddyCommandTools }),
+        ...(options.qoderAutoApproval === undefined ? {} : { qoderAutoApproval: options.qoderAutoApproval }),
+        ...(options.qoderCommandTools === undefined ? {} : { qoderCommandTools: options.qoderCommandTools }) },
       { id: "alt", name: "alt", root: altWorkspaceDir, profiles: ["review"],
         ...(options.altCommandPreview === undefined ? {} : { commandPreview: options.altCommandPreview }) },
     ],

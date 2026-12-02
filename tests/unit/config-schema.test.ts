@@ -274,6 +274,33 @@ test("Qoder 登记命令需要本机登录和隔离，review 无需启用 Write"
   }
 });
 
+test("Qoder 自动审批配置只接受当前 review 工作区登记的命令和工具", () => {
+  const config = withConfig((draft) => {
+    const backends = draft["backends"] as Record<string, unknown>;
+    backends["qoder"] = {
+      adapter: "qoder-sdk", enabled: true, pinnedVersion: QODER_PINNED_CLI_VERSION, executable: "/opt/homebrew/bin/qodercli",
+      auth: { mode: "cli-login" }, approvals: { mode: "platform_auto" }, models: { default: "qfmodel", allowed: ["qfmodel"] },
+    };
+  }) as Record<string, unknown>;
+  const command = { id: "test", backend: "qoder", executable: "/usr/bin/true", args: [], timeoutMs: 1_000 };
+  const workspace = {
+    id: "preview", root: `${homedir()}/preview-project`, profiles: ["review"],
+    commandPreview: [command], qoderAutoApproval: { commandIds: ["test"] },
+    qoderCommandTools: [{ id: "node", executable: process.execPath }],
+  };
+  const configured = { ...config, isolation: { mode: "auto" }, workspaces: [workspace] };
+  assert.equal(validateConfigObject(configured).ok, true);
+  for (const invalid of [
+    { ...workspace, profiles: ["edit"] },
+    { ...workspace, commandPreview: [{ ...command, backend: "opencode" }] },
+    { ...workspace, qoderAutoApproval: { commandIds: ["test"], paths: ["docs/**"] } },
+    { ...workspace, qoderCommandTools: [{ id: "node", executable: "node" }] },
+  ]) {
+    assert.equal(validateConfigObject({ ...configured, workspaces: [invalid] }).ok, false);
+  }
+  assert.equal(validateConfigObject({ ...configured, isolation: { mode: "off" } }).ok, false);
+});
+
 test("v2 的 `backend` 与 v3 的 `backends`/`defaultBackend` 混用被拒绝", () => {
   const mixed = withConfig((config) => {
     config["schemaVersion"] = 2;

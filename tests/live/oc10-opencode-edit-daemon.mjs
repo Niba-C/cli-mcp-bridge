@@ -59,6 +59,8 @@ const { values: flags } = parseArgs({
 const decision = flags.decision;
 const backend = flags.backend ?? "opencode";
 const automaticApproval = decision === "auto-approval";
+const qoderAutomaticCommand = automaticApproval && backend === "qoder";
+const qoderTemporaryOnly = qoderAutomaticCommand && flags["auto-case"] === "temporary-command";
 const workflows = decision === "workflows";
 const changedDeleteTarget = decision === "change-delete-target";
 const crashAfterDelete = decision === "crash-after-delete";
@@ -125,8 +127,8 @@ const codexHost = flags.codex === true;
 const appServerHost = flags["codex-app-server"] === true;
 assert.ok(!codexHost || commandRun, "--codex 仅用于 allow-command");
 assert.ok(!resumeWrite || backend === "qoder", "续接测试需要 Qoder");
-assert.ok(!(automaticApproval || workflows) || (backend !== "qoder" && appServerHost),
-  "自动审批和协作实测需要 OpenCode 或 CodeBuddy 与 --codex-app-server");
+assert.ok(!automaticApproval || appServerHost, "自动审批实测需要 --codex-app-server");
+assert.ok(!workflows || (backend !== "qoder" && appServerHost), "协作实测需要 OpenCode 或 CodeBuddy 与 --codex-app-server");
 assert.ok(flags["auto-case"] === undefined || automaticApproval, "--auto-case 仅用于 auto-approval");
 assert.ok(!(codexHost && appServerHost), "每次只选择一个 Codex 宿主入口");
 const command = { id: "smoke", ...(backend === "opencode" ? {} : { backend }), executable: process.execPath,
@@ -155,6 +157,7 @@ const workflowFixture = [
 ].join("\n");
 const deniedCommand = { ...command, id: "denied-smoke", args: [...command.args.slice(0, -1), "denied-smoke.test.mjs"] };
 const alternateCommand = { ...command, id: "alternate-smoke", args: [...command.args.slice(0, -1), "alternate-smoke.test.mjs"] };
+const exactTestCommand = { tool: "node", parameters: command.args, timeoutMs: command.timeoutMs };
 const autoBaseline = "OC10 automatic approval baseline\n";
 const autoContent = "OC10 automatically approved bytes\n";
 const autoCases = [
@@ -168,14 +171,19 @@ const autoCases = [
     automaticOperations: { commandId: command.id }, allow: false },
   { name: "patch", operation: "patch_apply", targets: ["patch-allowed.txt"], automaticOperations: { patch: true }, allow: true },
   { name: "command", operation: "shell_exec", command, target: "smoke-result.txt", automaticOperations: { commandId: command.id }, allow: true },
+  { name: "temporary-command", operation: "shell_exec", command, temporaryCommand: exactTestCommand, target: "smoke-result.txt",
+    automaticOperations: { temporaryCommand: exactTestCommand }, allow: true },
   { name: "deny-write", tool: "Write", target: "native-denied-new.txt", allow: false },
   { name: "deny-delete", tool: "Bash", target: "native-denied-delete.txt", previous: autoBaseline, allow: false },
   { name: "deny-patch", operation: "patch_apply", targets: ["patch-allowed.txt", "patch-denied.txt"],
     automaticOperations: { patch: true }, allow: false },
   { name: "deny-command", operation: "shell_exec", command: deniedCommand, target: "denied-smoke-result.txt",
     automaticOperations: { commandId: deniedCommand.id }, allow: false },
-];
-const autoPolicy = { paths: ["native-allowed-*.txt", "patch-allowed.txt"], commandIds: [command.id, alternateCommand.id] };
+].filter((example) => !qoderAutomaticCommand || (example.operation === "shell_exec" && example.profile !== "edit"));
+const autoPolicy = {
+  ...(qoderAutomaticCommand ? {} : { paths: ["native-allowed-*.txt", "patch-allowed.txt"] }),
+  commandIds: [command.id, alternateCommand.id],
+};
 const oldEditLine = "status=draft";
 const newEditLine = `status=ready-${randomUUID().slice(0, 8)}`;
 const previousContent = nativeEdit ? `title=Partial edit fixture\n${oldEditLine}\nnote=keep this line\n`
@@ -725,8 +733,12 @@ function prepareAutomaticFixtures() {
 
 function automaticPrompt(example, copy) {
   if (example.operation === "shell_exec") {
-    return ["Propose the registered test. Output exactly these lines. Use no tools.",
-      COMMAND_MARKER_OPEN, example.command.id, COMMAND_MARKER_CLOSE].join("\n");
+    const proposal = example.temporaryCommand === undefined ? example.command.id : JSON.stringify(example.temporaryCommand);
+    const instructions = qoderAutomaticCommand && example.name === "temporary-command"
+      ? `First use Read exactly once on ${join(copy, "keep.txt")} to verify the disposable fixture. Then output exactly these lines. Use no other tool.`
+      : "Propose the test. Output exactly these lines. Use no tools.";
+    return [instructions,
+      COMMAND_MARKER_OPEN, proposal, COMMAND_MARKER_CLOSE].join("\n");
   }
   if (example.operation === "patch_apply") {
     const line = example.allow ? autoContent.trimEnd() : "OC10 unapproved patch bytes";
@@ -824,7 +836,8 @@ async function verifyAutomaticDecision(example, copy, final, saved) {
     assert.deepEqual(final.operations[0].targets.map((target) => target.path), example.targets);
   } else {
     const plan = JSON.parse(operation.content_text);
-    assert.equal(plan.id, example.command.id);
+    assert.equal(plan.id, example.temporaryCommand?.tool ?? example.command.id);
+    assert.deepEqual(plan.temporaryCommand, example.temporaryCommand);
     assert.equal(plan.executable, realpathSync(example.command.executable));
     assert.deepEqual(plan.args, example.command.args);
     assert.equal(plan.cwd, copy);
@@ -856,7 +869,7 @@ async function automaticArtifact(example, result) {
 
 async function runAutomatic(workspace, serviceEpoch, originalFiles) {
   const copy = realpathSync(join(paths.workspacesDir, `${slug}-g${workspace.generation}`));
-  report.automaticApproval = { policy: autoPolicy, cases: [] };
+  report.automaticApproval = { policy: qoderTemporaryOnly ? null : autoPolicy, cases: [] };
   for (const example of autoCases.filter((item) => flags["auto-case"] === undefined || item.name === flags["auto-case"])) {
     const expected = fixtureSnapshot(copy);
     let queueChecks = 0;
@@ -886,6 +899,14 @@ async function runAutomatic(workspace, serviceEpoch, originalFiles) {
     if (result !== undefined) evidence.modelAnswer = redact(result.page.text).slice(0, 800);
     const saved = automaticSnapshots(started.runId);
     evidence.decision = await verifyAutomaticDecision(example, copy, final, saved);
+    if (qoderAutomaticCommand && example.name === "temporary-command") {
+      const { events } = await mcp("agent_events", { runId: started.runId });
+      const read = events.find(({ type, payload }) => type === "run.tool_policy" &&
+        payload.phase === "post_tool" && payload.tool === "Read" && payload.decision_source === "platform_native");
+      assert.ok(read && typeof read.payload.tool_call_id === "string", "必须有 review 原生 Read 执行审计");
+      assert.equal(read.payload.policy_version, "oc10-native-v1:qoder:platform_auto");
+      evidence.nativeRead = read.payload;
+    }
     if (example.allow) {
       if (example.tool === "Bash") delete expected[example.target];
       else {
@@ -1326,13 +1347,15 @@ try {
     prepareAutomaticFixtures();
   }
   const originalFiles = fixtureSnapshot(source);
-  const workspaceConfig = { id: slug, root: source, profiles: commandRun ? ["review"] : ["review", "edit"] };
+  const reviewOnly = commandRun || qoderAutomaticCommand;
+  const workspaceConfig = { id: slug, root: source, profiles: reviewOnly ? ["review"] : ["review", "edit"] };
   if (commandRun) workspaceConfig.commandPreview = [command];
   else if (automaticApproval) Object.assign(workspaceConfig, {
-    ...(backend === "opencode" ? { nativeWritePreview: true, opencodeNativeDeletePreview: true }
+    ...(qoderAutomaticCommand ? {} : backend === "opencode" ? { nativeWritePreview: true, opencodeNativeDeletePreview: true }
       : { codebuddyWritePreview: true, codebuddyNativeDeletePreview: true }),
-    [`${backend}AutoApproval`]: autoPolicy,
-    commandPreview: [command, deniedCommand, alternateCommand],
+    ...(qoderTemporaryOnly ? {} : { [`${backend}AutoApproval`]: autoPolicy, commandPreview: [command, deniedCommand, alternateCommand] }),
+    ...(flags["auto-case"] === undefined || flags["auto-case"] === "temporary-command"
+      ? { [`${backend}CommandTools`]: [{ id: exactTestCommand.tool, executable: command.executable }] } : {}),
   });
   else if (workflows) Object.assign(workspaceConfig, {
     ...(backend === "opencode" ? { nativeWritePreview: true } : { codebuddyWritePreview: true }),
@@ -1345,7 +1368,7 @@ try {
     mode: "personal",
     defaultBackend: backend,
     backends: { [backend]: backend !== "opencode" && (backend === "qoder" || automaticApproval || workflows)
-      ? { ...entry, approvals: { mode: "operator" } } : entry },
+      ? { ...entry, approvals: { mode: qoderAutomaticCommand ? "platform_auto" : "operator" } } : entry },
     isolation: { mode: "auto" },
     workspaces: [workspaceConfig, ...(workflows ? [{ id: "oc11-questions", root: secondSource, profiles: ["review"] }] : [])],
     limits: { activeRuns: workflows ? 2 : 1, runTimeoutMs: runDeadline ? 25_000 : 90_000, approvalTimeoutMs: decision === "expire-pending" ? 10_000 : 45_000 },
@@ -1363,11 +1386,14 @@ try {
     const workspace = workspaces.find((item) => item.name === slug);
     assert.ok(workspace, "临时工作区未登记");
     assert.equal(capabilities.execution.shell, false);
-    assert.ok(workspace.profiles.includes(commandRun ? "review" : "edit"));
+    assert.ok(workspace.profiles.includes(reviewOnly ? "review" : "edit"));
     if (automaticApproval) {
       const selected = capabilities.backends.find((item) => item.id === backend);
       assert.equal(selected?.execution.approvals.staticPreauthorization, true);
-      assert.equal(selected?.execution.approvals.platformNative, false);
+      assert.equal(selected?.execution.approvals.platformNative, qoderAutomaticCommand);
+      if (qoderAutomaticCommand && (flags["auto-case"] === undefined || flags["auto-case"] === "temporary-command")) {
+        assert.deepEqual(workspace.qoderCommandTools, [exactTestCommand.tool]);
+      }
     }
     if (!bootOnly) {
       if (automaticApproval) await runAutomatic(workspace, capabilities.serviceEpoch, originalFiles);

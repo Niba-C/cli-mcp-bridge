@@ -12,6 +12,7 @@ import type { AutomaticOperations } from "../contracts/tools.ts";
 import type { WorkspaceProfile } from "../contracts/workspace.ts";
 
 type AutoApproval = NonNullable<WorkspaceConfig["codebuddyAutoApproval"]>;
+type OperationApprovalPolicy = Pick<AutoApproval, "commandIds"> & Partial<Pick<AutoApproval, "paths">>;
 
 export function parseApprovalObject(text: string): Record<string, unknown> | null {
   try {
@@ -23,10 +24,10 @@ export function parseApprovalObject(text: string): Record<string, unknown> | nul
   return null;
 }
 
-function allowsPath(policy: AutoApproval, path: string): boolean {
+function allowsPath(patterns: AutoApproval["paths"], path: string): boolean {
   const segments = path.split("/");
   return segments.every((_segment, index) => !isProtectedPatchPath(segments.slice(index).join("/"))) &&
-    policy.paths.some((pattern) => posix.matchesGlob(path, pattern));
+    patterns.some((pattern) => posix.matchesGlob(path, pattern));
 }
 
 function allowsSearch(tool: string, input: Record<string, unknown>, workspaceRoot: string): boolean {
@@ -71,7 +72,7 @@ export function decideCodebuddyToolApproval(
     : name === "Edit" && workspace.codebuddyWritePreview === true ? prepareCodebuddyNativeEdit(input, workspaceRoot)
     : name === "Bash" && workspace.codebuddyNativeDeletePreview === true ? prepareNativeDeleteCommand(input, workspaceRoot) : null;
   return prepared !== null && prepared.argumentsText === request.argumentsText &&
-    prepared.targetPath === request.targetPaths[0] && allowsPath(policy, prepared.targetPath) ? "allow_once" : "deny";
+    prepared.targetPath === request.targetPaths[0] && allowsPath(policy.paths, prepared.targetPath) ? "allow_once" : "deny";
 }
 
 /** OpenCode records only a fully attributed, prechecked native file request in edit. */
@@ -84,15 +85,16 @@ export function decideOpencodeToolApproval(
     request.targetPaths.length !== 1 || target === undefined) return "deny";
   const enabled = request.toolName === "write" || request.toolName === "edit" ? workspace.nativeWritePreview === true
     : (request.toolName === "apply_patch" || request.toolName === "bash") && workspace.opencodeNativeDeletePreview === true;
-  return enabled && allowsPath(policy, target) ? "allow_once" : "deny";
+  return enabled && allowsPath(policy.paths, target) ? "allow_once" : "deny";
 }
 
 export function decideOperationApproval(
-  policy: AutoApproval | undefined, operation: OperationRecord, requested: AutomaticOperations,
+  policy: OperationApprovalPolicy | undefined, operation: OperationRecord, requested: AutomaticOperations,
 ): ApprovalDecision | null {
   if (operation.kind === "patch_apply") {
     if (requested.patch !== true) return null;
-    return policy !== undefined && operation.targets.length > 0 && operation.targets.every(({ path }) => allowsPath(policy, path)) ? "allow_once" : "deny";
+    const paths = policy?.paths;
+    return paths !== undefined && operation.targets.length > 0 && operation.targets.every(({ path }) => allowsPath(paths, path)) ? "allow_once" : "deny";
   }
   if (operation.kind === "shell_exec") {
     if (operation.policyVersion === TEMPORARY_COMMAND_POLICY_VERSION) {

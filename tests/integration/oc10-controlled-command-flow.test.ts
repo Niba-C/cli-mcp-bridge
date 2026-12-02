@@ -254,6 +254,81 @@ for (const backend of ["opencode", "codebuddy"] as const) {
   });
 }
 
+test("Qoder review 按本轮选择执行已登记命令与精确临时命令", isolated, async (t) => {
+  const parameters = ["--test", "--test-isolation=none", "smoke.test.mjs"];
+  const temporaryCommand = { tool: "node", parameters, timeoutMs: 5_000 };
+  const harness = await startDaemon({
+    scenario: "text-happy", isolationMode: "auto", defaultBackend: "qoder",
+    sdkBackends: { qoder: {
+      executable: fileURLToPath(new URL("../fixtures/oc09-fake-qoder-cli.mjs", import.meta.url)),
+      fakeModule: fileURLToPath(new URL("../fixtures/qoder-fake-sdk.mjs", import.meta.url)),
+      model: "fake-qoder", cliLogin: true, approvalMode: "platform_auto",
+    } },
+    workspaceFiles: { "smoke.test.mjs": example, "registered.test.mjs": example.replace("built.txt", "registered.txt") },
+    qoderCommandTools: [{ id: "node", executable: process.execPath }],
+    qoderAutoApproval: { commandIds: ["smoke", "alternate"] },
+    commandPreview: [
+      { id: "smoke", backend: "qoder", executable: process.execPath, timeoutMs: 5_000,
+        args: ["--test", "--test-isolation=none", "registered.test.mjs"] },
+      { id: "alternate", backend: "qoder", executable: process.execPath, timeoutMs: 5_000, args: ["--version"] },
+    ],
+  });
+  t.after(async () => { try { await harness.shutdown(); } finally { cleanupHarness(harness); } });
+  const copy = join(harness.paths.workspacesDir, "main-g1");
+  const { workspaces } = await harness.client<{ workspaces: { name: string; qoderCommandTools?: string[] }[] }>("workspace.list");
+  assert.deepEqual(workspaces.find(({ name }) => name === "main")?.qoderCommandTools, ["node"]);
+  const input = { workspaceSlug: "main", profile: "review", prompt: "SCENARIO:policy-auto SCENARIO:qoder-temporary-command", waitMs: 10_000 };
+  await assert.rejects(harness.client("run.start", {
+    ...input, clientRequestId: "qoder-disallow-patch", automaticOperations: { patch: true },
+  }), { code: "PROFILE_NOT_ALLOWED" });
+  await assert.rejects(harness.client("run.start", {
+    ...input, clientRequestId: "qoder-unregistered-tool", automaticOperations: { temporaryCommand: { ...temporaryCommand, tool: "other" } },
+  }), { code: "INVALID_ARGUMENT" });
+
+  const run = async (clientRequestId: string, fields: Record<string, unknown> = {}) => {
+    const started = await harness.client<{ runId: string; state: string }>("run.start", { ...input, clientRequestId, ...fields });
+    assert.equal(started.state, "completed");
+    const waited = await harness.client<{ waitTimedOut: boolean }>("run.wait", {
+      runs: [{ runId: started.runId }], returnWhen: "all_terminal", timeoutMs: 10_000,
+    });
+    assert.equal(waited.waitTimedOut, false);
+    const { operations } = await harness.operator<{ operations: OperationView[] }>("operation.list", { runId: started.runId });
+    assert.equal(operations.length, 1);
+    return { runId: started.runId, operation: operations[0]! };
+  };
+
+  assert.equal((await run("qoder-no-selection")).operation.state, "proposed");
+  const wrongArguments = await run("qoder-wrong-arguments", {
+    automaticOperations: { temporaryCommand: { ...temporaryCommand, parameters: ["--version"] } },
+  });
+  assert.equal(wrongArguments.operation.state, "denied");
+  const registered = { prompt: "SCENARIO:qoder-registered-command" };
+  const wrongCommand = await run("qoder-wrong-command", { ...registered, automaticOperations: { commandId: "alternate" } });
+  assert.equal(wrongCommand.operation.state, "denied");
+  assert.equal(existsSync(join(copy, "built.txt")), false);
+  assert.equal(existsSync(join(copy, "registered.txt")), false);
+
+  const exact = { automaticOperations: { temporaryCommand } };
+  const applied = await run("qoder-exact-command", exact);
+  assert.equal(applied.operation.state, "applied");
+  assert.equal(applied.operation.decisionSource, "static_preauthorization");
+  assert.equal(applied.operation.resultText, "exit:exit=0:signal=none");
+  assert.deepEqual(await run("qoder-exact-command", exact), applied);
+  await assert.rejects(harness.client("run.start", {
+    ...input, clientRequestId: "qoder-exact-command", automaticOperations: { commandId: "smoke" },
+  }), { code: "IDEMPOTENCY_CONFLICT" });
+  const fixed = await run("qoder-exact-id", { ...registered, automaticOperations: { commandId: "smoke" } });
+  assert.equal(fixed.operation.state, "applied");
+  assert.equal(fixed.operation.decisionSource, "static_preauthorization");
+  for (const name of ["built.txt", "registered.txt"]) {
+    assert.equal(readFileSync(join(copy, name), "utf8"), "ok\n");
+    assert.equal(existsSync(join(harness.workspaceDir, name)), false);
+  }
+  const result = await harness.client<{ artifacts: { label: string }[] }>("run.result", { runId: applied.runId });
+  assert.ok(result.artifacts.some(({ label }) => label === "command-result"));
+  assert.deepEqual((await harness.operator<{ approvals: unknown[] }>("approval.list", {})).approvals, []);
+});
+
 test("两个副本的受控命令并行，取消按 operationId 作用于各自进程", isolated, async (t) => {
   const command = {
     id: "smoke", executable: process.execPath,

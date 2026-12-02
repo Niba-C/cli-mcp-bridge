@@ -129,6 +129,7 @@ const commandPreviewSchema = z.strictObject({
 export type CommandPreviewConfig = z.infer<typeof commandPreviewSchema>;
 export type CommandToolConfig = z.infer<typeof commandToolSchema>;
 
+const autoApprovalCommandIds = z.array(commandPreviewIdSchema).max(8);
 const autoApprovalSchema = z.strictObject({
   paths: z.array(z.string().refine((path) => {
     try {
@@ -138,7 +139,7 @@ const autoApprovalSchema = z.strictObject({
       return false;
     }
   }, { message: "必须是工作副本内的相对路径或 glob" })).max(64).default([]),
-  commandIds: z.array(commandPreviewIdSchema).max(8).default([]),
+  commandIds: autoApprovalCommandIds.default([]),
 }).refine(({ paths, commandIds }) => paths.length + commandIds.length > 0, {
   message: "至少声明一个文件范围或登记命令",
 });
@@ -159,6 +160,8 @@ const workspaceConfigV3Schema = workspaceConfigSchema.extend({
   qoderWritePreview: z.boolean().optional(),
   qoderNativeDeletePreview: z.boolean().optional(),
   qoderLiveSessionPreview: z.boolean().optional(),
+  qoderAutoApproval: z.strictObject({ commandIds: autoApprovalCommandIds.min(1) }).optional(),
+  qoderCommandTools: commandToolsSchema.optional(),
   commandPreview: z.array(commandPreviewSchema).max(8).refine(
     (commands) => new Set(commands.map((command) => command.id)).size === commands.length,
     { message: "命令 ID 在同一工作区内必须唯一" },
@@ -522,17 +525,21 @@ export function validateConfigObject(
     )) {
       issues.push(`workspaces.${workspace.id}.${codebuddyPreview}: 需要 edit、isolation.mode=auto、启用的 CodeBuddy CLI 登录和 operator 审批`);
     }
-    for (const backendId of ["opencode", "codebuddy"] as const) {
+    for (const backendId of ["opencode", "codebuddy", "qoder"] as const) {
       const backend = config.backends[backendId];
-      const isolatedBackend = config.isolation.mode === "auto" && backend?.enabled === true;
+      const isolatedBackend = config.isolation.mode === "auto" && backend?.enabled === true &&
+        (backend.adapter !== QODER_ADAPTER_ID || (backend.auth.mode === "cli-login" && workspace.profiles.includes("review")));
+      const isolationRequirement = backendId === "qoder"
+        ? "需要 review、isolation.mode=auto 和启用的 Qoder CLI 登录"
+        : `需要 isolation.mode=auto 和启用的 ${backendId}`;
       if (workspace[`${backendId}CommandTools`] !== undefined && !isolatedBackend) {
-        issues.push(`workspaces.${workspace.id}.${backendId}CommandTools: 需要 isolation.mode=auto 和启用的 ${backendId}`);
+        issues.push(`workspaces.${workspace.id}.${backendId}CommandTools: ${isolationRequirement}`);
       }
       const autoApproval = workspace[`${backendId}AutoApproval`];
       if (autoApproval === undefined) continue;
       const label = `workspaces.${workspace.id}.${backendId}AutoApproval`;
       if (!isolatedBackend || (backend?.adapter === CODEBUDDY_ADAPTER_ID && backend.approvals.mode !== "operator")) {
-        issues.push(`${label}: 需要 isolation.mode=auto 和启用的 ${backendId} 本地审批`);
+        issues.push(`${label}: ${isolationRequirement}${backendId === "qoder" ? "" : " 本地审批"}`);
       }
       for (const id of autoApproval.commandIds) {
         if (!workspace.commandPreview?.some((entry) => entry.id === id && (entry.backend ?? "opencode") === backendId)) {

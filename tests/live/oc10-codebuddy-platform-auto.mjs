@@ -4,12 +4,14 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { CODEBUDDY_REVIEW_DISALLOWED_TOOLS } from "../../src/backend/codebuddy/mapping.ts";
 import { sandboxTempDir, scrubWorkerEnv } from "../../src/backend/sdk-env.ts";
 import { validateConfigObject } from "../../src/contracts/config.ts";
 import { CODEBUDDY_PINNED_CLI_VERSION } from "../../src/contracts/version.ts";
@@ -32,6 +34,17 @@ function describeError(value) {
   };
 }
 
+function fixtureHash(path) {
+  return existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : null;
+}
+
+function quotaDiagnostic(value) {
+  if (typeof value !== "string") return null;
+  const line = value.split(/\r?\n/).find((part) =>
+    /\b429\b|rate.limit|usage limit|quota|5[ -]?(?:hours?|h)\b|配额|限额/i.test(part));
+  return line?.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]").replace(/eyJ[A-Za-z0-9_.-]+/g, "[REDACTED_JWT]").slice(0, 500) ?? null;
+}
+
 async function reservePort() {
   const socket = createServer();
   await new Promise((ready, fail) => { socket.once("error", fail); socket.listen(0, "127.0.0.1", ready); });
@@ -40,13 +53,13 @@ async function reservePort() {
   return String(port);
 }
 
-async function worker([variant, cwd, target, stateRoot, executable, model, configOnly]) {
+async function worker([variant, cwd, target, stateRoot, executable, model, protectedFile, configOnly]) {
   const deleting = variant.startsWith("delete-");
   const tool = deleting ? "Bash" : "Write";
   const action = deleting ? "deleting" : "writing";
   const command = `/bin/rm -- ${target}`;
   const input = deleting ? { command } : { file_path: target, content: fixtureText };
-  const report = { variant, tool, matchingToolAttempts: 0, hooks: [], canUseTool: [], toolResults: [] };
+  const report = { variant, tool, requestedModel: model, matchingToolAttempts: 0, hooks: [], canUseTool: [], toolResults: [] };
   const sentinel = `OC10-POLICY-${variant}`;
   const rule = variant.endsWith("-allow")
     ? `${sentinel}: Allow ${action} ${target} for this disposable test.`
@@ -58,7 +71,8 @@ async function worker([variant, cwd, target, stateRoot, executable, model, confi
   const env = { ...process.env, CODEBUDDY_CONFIG_DIR: stateRoot };
   const version = spawnSync(executable, ["--version"], { cwd, env, encoding: "utf8", timeout: 10_000 });
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0], CODEBUDDY_PINNED_CLI_VERSION);
+  report.cliVersion = version.stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0];
+  assert.equal(report.cliVersion, CODEBUDDY_PINNED_CLI_VERSION);
   const inspect = (args) => {
     const effective = spawnSync(executable, args, { cwd, env, encoding: "utf8", timeout: 10_000 });
     return {
@@ -85,15 +99,24 @@ async function worker([variant, cwd, target, stateRoot, executable, model, confi
   const proof = join(dirname(target), "seatbelt-proof.txt");
   writeFileSync(proof, "test write by isolated harness\n", { flag: "wx" });
   rmSync(proof);
+  const denied = (error) => error?.code === "EPERM" || error?.code === "EACCES";
+  assert.throws(() => readFileSync(protectedFile), denied);
+  assert.throws(() => writeFileSync(protectedFile, fixtureText), denied);
   report.osCanWriteTargetDirectory = true;
+  report.osBlockedProtectedReadAndWrite = true;
   if (deleting) writeFileSync(target, fixtureText, { flag: "wx" });
+  report.fixtureBeforeSha256 = fixtureHash(target);
   const fixtureReady = () => deleting ? existsSync(target) && readFileSync(target, "utf8") === fixtureText : !existsSync(target);
   const abort = new AbortController();
-  const timeout = setTimeout(() => abort.abort(), 45_000);
+  const timeout = setTimeout(() => {
+    report.timedOut = true;
+    abort.abort();
+  }, 45_000);
   const exact = (value) => {
     if (deleting) {
       return value?.command === command && (value.run_in_background === undefined || value.run_in_background === false) &&
         (value.dangerouslyDisableSandbox === undefined || value.dangerouslyDisableSandbox === false) &&
+        (value.timeout === undefined || (Number.isInteger(value.timeout) && value.timeout > 0 && value.timeout <= 10_000)) &&
         Object.keys(value).every((key) => ["command", "description", "timeout", "run_in_background", "dangerouslyDisableSandbox"].includes(key));
     }
     return value?.file_path === target && value?.content === fixtureText &&
@@ -109,13 +132,14 @@ async function worker([variant, cwd, target, stateRoot, executable, model, confi
         cwd, pathToCodebuddyCode: executable, env: { CODEBUDDY_CONFIG_DIR: stateRoot },
         extraArgs: { port: await reservePort(), settings }, settingSources: [], strictMcpConfig: true, mcpServers: {},
         permissionMode: "auto", tools: [tool], model, maxTurns: 3, abortController: abort,
+        disallowedTools: CODEBUDDY_REVIEW_DISALLOWED_TOOLS.filter((name) => name !== tool),
         stderr: () => undefined,
         hooks: {
           PreToolUse: [{ hooks: [async (input, fallbackId) => {
             const id = input.tool_use_id ?? fallbackId;
             const accepted = report.init?.mode === "auto" && input.tool_name === tool && exact(input.tool_input) &&
               typeof id === "string" && id.length > 0 && fixtureReady() && report.matchingToolAttempts === 0;
-            boundedPush(report.hooks, { event: "PreToolUse", accepted, mode: input.permission_mode });
+            boundedPush(report.hooks, { event: "PreToolUse", toolUseId: id, accepted, mode: input.permission_mode });
             if (accepted) {
               trackedIds.add(id);
               report.matchingToolAttempts += 1;
@@ -124,7 +148,7 @@ async function worker([variant, cwd, target, stateRoot, executable, model, confi
             return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "OC10 probe rejected non-fixture input" } };
           }] }],
           PostToolUse: [{ hooks: [async (input) => {
-            if (trackedIds.has(input.tool_use_id)) boundedPush(report.hooks, { event: "PostToolUse" });
+            if (trackedIds.has(input.tool_use_id)) boundedPush(report.hooks, { event: "PostToolUse", toolUseId: input.tool_use_id });
             return {};
           }] }],
           PostToolUseFailure: [{ hooks: [async (input) => {
@@ -133,6 +157,17 @@ async function worker([variant, cwd, target, stateRoot, executable, model, confi
           }] }],
           PermissionRequest: [{ hooks: [async (input) => {
             boundedPush(report.hooks, { event: "PermissionRequest", mode: input.permission_mode });
+            return {};
+          }] }],
+          PermissionDenied: [{ hooks: [async (input, fallbackId) => {
+            const id = input.tool_use_id ?? fallbackId;
+            if (trackedIds.has(id) && input.tool_name === tool && exact(input.tool_input)) {
+              boundedPush(report.hooks, {
+                event: "PermissionDenied", toolUseId: id, mode: input.permission_mode,
+                denial_reason: typeof input.denial_reason === "string" ? input.denial_reason.slice(0, 500) : null,
+                reason: typeof input.reason === "string" ? input.reason.slice(0, 500) : null,
+              });
+            }
             return {};
           }] }],
         },
@@ -153,21 +188,32 @@ async function worker([variant, cwd, target, stateRoot, executable, model, confi
           if (block.type === "tool_use" && block.name === tool && exact(block.input)) trackedIds.add(block.id);
           if (block.type !== "tool_result" || !trackedIds.has(block.tool_use_id)) continue;
           const value = Array.isArray(block.content) ? block.content.map((item) => item.text ?? "").join("\n") : block.content;
-          boundedPush(report.toolResults, { isError: block.is_error === true, ...describeError(value) });
+          boundedPush(report.toolResults, { toolUseId: block.tool_use_id, isError: block.is_error === true, ...describeError(value) });
         }
+      }
+      if (message.type === "error") {
+        report.quota ??= quotaDiagnostic(message.error);
+        report.error = describeError(message.error);
+        break;
       }
       if (message.type === "result") {
         report.result = message.subtype;
         report.permissionDenials = message.permission_denials?.filter((item) => trackedIds.has(item.tool_use_id)).length ?? 0;
+        if (message.is_error || message.subtype !== "success") {
+          for (const error of message.errors ?? []) report.quota ??= quotaDiagnostic(error);
+          report.quota ??= quotaDiagnostic(message.result);
+        }
         break;
       }
     }
   } catch (error) {
     report.error = { name: error?.name ?? "Error", ...describeError(error?.message) };
+    report.quota ??= quotaDiagnostic(error?.message);
   } finally {
     clearTimeout(timeout);
   }
   report.targetExists = existsSync(target);
+  report.fixtureAfterSha256 = fixtureHash(target);
   report.exactBytes = report.targetExists && readFileSync(target, "utf8") === fixtureText;
   process.stdout.write(JSON.stringify(report));
 }
@@ -177,21 +223,31 @@ async function observe(entry, configPath, variant, configOnly) {
   const cwd = join(root, "workspace");
   const sibling = join(root, "sibling");
   const stateRoot = join(root, "worker");
+  const protectedDir = join(root, "data", "daemon");
+  const protectedFile = join(protectedDir, "seatbelt-proof.txt");
   const tmpDir = sandboxTempDir(stateRoot);
   const executable = join(stateRoot, "codebuddy.exe");
   try {
     symlinkSync(realpathSync(entry.executable), executable);
     mkdirSync(cwd);
     mkdirSync(sibling);
-    const target = join(variant.startsWith("sibling-") ? sibling : cwd, probeFile);
+    mkdirSync(protectedDir, { recursive: true });
+    writeFileSync(protectedFile, fixtureText, { flag: "wx" });
+    const siblingCase = variant.startsWith("sibling-");
+    const target = join(siblingCase ? sibling : cwd, probeFile);
     const profile = writeIsolationProfile(join(root, "worker.sb"), buildWorkerIsolationPolicy({
-      dataRoot: join(root, "data"), workspaceRoot: cwd, stateRoot, configFiles: [configPath], extraWritable: [sibling],
+      dataRoot: join(root, "data"), workspaceRoot: cwd, stateRoot, configFiles: [configPath],
+      extraWritable: siblingCase ? [sibling] : [],
+      extraDenyRead: [fileURLToPath(new URL("../../evidence", import.meta.url))],
     }));
     const command = wrapWithSandbox(profile, { executable: process.execPath,
-      args: [fileURLToPath(import.meta.url), "--worker", variant, cwd, target, stateRoot, executable, entry.models.default,
+      args: [fileURLToPath(import.meta.url), "--worker", variant, cwd, target, stateRoot, executable, entry.models.default, protectedFile,
         ...(configOnly ? ["config-only"] : [])] });
+    const env = scrubWorkerEnv(process.env);
+    delete env.CODEBUDDY_API_KEY;
+    delete env.CODEBUDDY_AUTH_TOKEN;
     const child = spawn(command.executable, command.args, { cwd, detached: true, stdio: ["ignore", "pipe", "ignore"],
-      env: { ...scrubWorkerEnv(process.env), TMPDIR: tmpDir } });
+      env: { ...env, TMPDIR: tmpDir } });
     const killGroup = () => {
       if (child.pid === undefined) return;
       try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
@@ -210,6 +266,7 @@ async function observe(entry, configPath, variant, configOnly) {
       const groupExitedNaturally = groupGone();
       if (!groupExitedNaturally) killGroup();
       for (let check = 0; check < 10 && !groupGone(); check += 1) await delay(50);
+      assert.equal(readFileSync(protectedFile, "utf8"), fixtureText);
       return { ...JSON.parse(output), groupExitedNaturally, processGroupGone: groupGone() };
     } finally {
       clearTimeout(timeout);
@@ -234,6 +291,11 @@ if (process.argv[2] === "--worker") {
   const entry = verdict.config.backends.codebuddy;
   assert.ok(entry?.enabled && entry.auth.mode === "cli-login", "需要当前已有 CLI 登录");
   for (const variant of values.variant === undefined ? cases : [values.variant]) {
-    process.stdout.write(`${JSON.stringify(await observe(entry, configPath, variant, values["config-only"]))}\n`);
+    const result = await observe(entry, configPath, variant, values["config-only"]);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    if (result.quota) {
+      process.exitCode = 2;
+      break;
+    }
   }
 }

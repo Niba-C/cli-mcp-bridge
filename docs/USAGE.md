@@ -147,6 +147,28 @@ CodeBuddy 对应字段为 `codebuddyAutoApproval` 和 `codebuddyCommandTools`，
 - 临时命令无需预登记完整参数。用 `automaticOperations: {"temporaryCommand":{"tool":"node","parameters":["--test","--test-isolation=none","smoke.test.mjs"],"timeoutMs":12000}}` 授权匹配的提议。执行器逐项传入参数，在副本内执行一个隔离进程，最长 20 秒。结果保存为 `command-result`。
 - 模型提出的其他操作保留为待批项。用 `cli-mcp-bridge operator operations --run-id RUN_ID` 查询，用 `operator operation` 读完整内容，`operator approve` 或 `operator deny` 处理。自动决定的来源为 `static_preauthorization`。
 
+### Qoder 受控命令
+
+使用 Qoder 的 `cli-login`，将 `isolation.mode` 设为 `auto`，并在工作区启用 `review`。下例向工作区登记一个固定测试命令和一个支持本轮参数的临时工具。将 `executable` 换成本机 Node 的实际绝对路径。
+
+```json
+{
+  "commandPreview": [
+    {
+      "id": "smoke",
+      "backend": "qoder",
+      "executable": "/absolute/path/to/node",
+      "args": ["--test", "--test-isolation=none", "smoke.test.mjs"],
+      "timeoutMs": 12000
+    }
+  ],
+  "qoderAutoApproval": {"commandIds": ["smoke"]},
+  "qoderCommandTools": [{"id": "node", "executable": "/absolute/path/to/node"}]
+}
+```
+
+用 `backend="qoder"` 和 `profile="review"` 发起新会话，以 `automaticOperations.commandId` 选中登记命令，或用 `automaticOperations.temporaryCommand` 指定精确工具、参数和超时。daemon 核对模型提议后在工作副本里执行，记为 `static_preauthorization`，输出见 `command-result`。启用 `platform_auto` 时，Qoder 自身的 review 工具由平台判断并记录在 `run.tool_policy`。Qoder 原生文件变更预览使用 `edit` 和 `operator`。
+
 ### 从副本交付改动
 
 通过 `agent_result` 和 `artifact_read` 读完 `workspace-patch` 或相应的 `patch-applied`，核对 `sha256`。在登记的源目录运行检查。基线一致时去掉 `--check` 应用。

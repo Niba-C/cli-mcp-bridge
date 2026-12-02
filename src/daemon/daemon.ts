@@ -455,7 +455,7 @@ export class Daemon {
       onCompleted: async (runId, context, requested) => {
         if (requested === undefined) return;
         const run = store.runs.require(runId);
-        if (run.backendId === "qoder" || !this.isolation.enforced) return;
+        if (!this.isolation.enforced || (run.backendId === "qoder" && run.profile !== "review")) return;
         const session = store.sessions.require(run.sessionId);
         const workspace = store.workspaces.require(session.workspaceId);
         const policy = this.options.config.workspaces.find((entry) => entry.id === workspace.name)?.[`${run.backendId}AutoApproval`];
@@ -481,8 +481,11 @@ export class Daemon {
   ): void {
     const workspace = this.requireStore().workspaces.require(workspaceId);
     const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
-    if (backendId === "qoder" || !this.isolation.enforced || config === undefined) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "本轮自动应用需要 OpenCode 或 CodeBuddy 的隔离工作区");
+    if (!this.isolation.enforced || config === undefined) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "本轮自动操作需要已启用隔离的工作区");
+    }
+    if (backendId === "qoder" && (profile !== "review" || requested.patch === true)) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "Qoder 仅在 review 会话自动执行受控命令");
     }
     if (requested.patch === true && config[`${backendId}AutoApproval`] === undefined) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "本轮自动应用需要为所选后端配置工作区自动审批规则");
@@ -832,7 +835,8 @@ export class Daemon {
           const nativeWritePreview = session.profile === "edit" && workspaceConfig?.qoderWritePreview === true;
           const nativeDeletePreview = session.profile === "edit" && workspaceConfig?.qoderNativeDeletePreview === true;
           const ephemeralReview = session.profile === "review" && session.backendSessionId === null &&
-            workspaceConfig?.commandPreview?.some((item) => item.backend === "qoder") === true;
+            (workspaceConfig?.qoderCommandTools !== undefined ||
+              workspaceConfig?.commandPreview?.some((item) => item.backend === "qoder") === true);
           const server = this.requireStore().beginServerInstance({
             serviceEpoch: this.serviceEpoch,
             backendId: "qoder",
@@ -1455,7 +1459,7 @@ export class Daemon {
   }
 
   private commandTools(backendId: BackendId, workspace: string) {
-    return this.isolation.enforced && backendId !== "qoder"
+    return this.isolation.enforced
       ? this.options.config.workspaces.find((entry) => entry.id === workspace)?.[`${backendId}CommandTools`] ?? []
       : [];
   }
@@ -1464,6 +1468,7 @@ export class Daemon {
     return this.requireStore().workspaces.list().filter((workspace) => this.runtimes.has(workspace.workspaceId)).map((workspace) => {
       const opencodeTools = this.commandTools("opencode", workspace.name);
       const codebuddyTools = this.commandTools("codebuddy", workspace.name);
+      const qoderTools = this.commandTools("qoder", workspace.name);
       return {
         workspaceId: workspace.workspaceId,
         name: workspace.name,
@@ -1471,6 +1476,7 @@ export class Daemon {
         generation: workspace.generation,
         ...(opencodeTools.length === 0 ? {} : { opencodeCommandTools: opencodeTools.map(({ id }) => id) }),
         ...(codebuddyTools.length === 0 ? {} : { codebuddyCommandTools: codebuddyTools.map(({ id }) => id) }),
+        ...(qoderTools.length === 0 ? {} : { qoderCommandTools: qoderTools.map(({ id }) => id) }),
       };
     });
   }
@@ -2332,8 +2338,9 @@ export class Daemon {
       const observedVersion =
         handles.map((handle) => handle.adapter.observedCliVersion ?? null).find((value): value is string => value !== null) ?? null;
       const staticApproval = entry.enabled && this.isolation.enforced &&
-        ((id !== "qoder" && this.options.config.workspaces.some((workspace) => workspace[`${id}AutoApproval`] !== undefined)) ||
-          this.approvalRules().hasAllow(id));
+        (this.options.config.workspaces.some((workspace) => workspace[`${id}AutoApproval`] !== undefined ||
+          (id === "qoder" && workspace.qoderCommandTools !== undefined)) ||
+          ((entry.adapter === OPENCODE_ADAPTER_ID || entry.approvals.mode === "operator") && this.approvalRules().hasAllow(id)));
       if (entry.adapter === OPENCODE_ADAPTER_ID) {
         summaries.push({
           id,
@@ -2359,7 +2366,7 @@ export class Daemon {
           configuredVersion: entry.pinnedVersion,
           observedVersion,
           // OC-10-04：审批来源按配置模式声明；platformNative 只在该后端实测通过时为 true。
-          execution: nativeApprovalCapability(id, entry.approvals.mode, entry.approvals.mode === "operator" && staticApproval),
+          execution: nativeApprovalCapability(id, entry.approvals.mode, staticApproval),
         });
       }
     }

@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { COMMAND_MARKER_OPEN, COMMAND_MARKER_CLOSE } from "../../src/contracts/controlled-command.ts";
 
 const { QoderCliInitializationError } = await import(
   fileURLToPath(new URL("../../node_modules/@qoder-ai/qoder-agent-sdk/dist/index.js", import.meta.url))
@@ -351,6 +352,12 @@ function query(params) {
         if (prompt.includes("SCENARIO:no-result")) {
           return;
         }
+        const commandProposal = prompt.includes("SCENARIO:qoder-temporary-command")
+          ? JSON.stringify({ tool: "node", parameters: ["--test", "--test-isolation=none", "smoke.test.mjs"], timeoutMs: 5_000 })
+          : prompt.includes("SCENARIO:qoder-registered-command") ? "smoke" : null;
+        const text = commandProposal === null
+          ? "QODER FAKE 结果"
+          : [COMMAND_MARKER_OPEN, commandProposal, COMMAND_MARKER_CLOSE].join("\n");
         yield {
           type: "assistant",
           uuid: "as_qd_1",
@@ -359,7 +366,7 @@ function query(params) {
             id: "msg_qd_1",
             role: "assistant",
             model: prompt.includes("SCENARIO:mismatch") ? "qoder-mismatch" : (captured.model ?? "fake-qoder-model"),
-            content: [{ type: "text", text: "QODER FAKE 完成文本" }],
+            content: [{ type: "text", text: commandProposal === null ? "QODER FAKE 完成文本" : text }],
           },
           parent_tool_use_id: null,
         };
@@ -381,7 +388,7 @@ function query(params) {
           type: "result",
           subtype: "success",
           is_error: false,
-          result: "QODER FAKE 结果",
+          result: text,
           session_id: "qd-fake-session",
           stop_reason: "end_turn",
           usage: { input_tokens: 3, output_tokens: 5 },
