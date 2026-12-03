@@ -69,7 +69,7 @@ test("正常文本：本 run 归属 + finish=stop 才完成，推理文本不进
 });
 
 test("多段 assistant 工具轮：tool-calls 不是终态，末段 finish=stop 才完成", async () => {
-  const harness = await createAdapterHarness({ scenario: "tool-round", pollIntervalMs: 5 });
+  const harness = await createAdapterHarness({ scenario: "tool-round", pollIntervalMs: 100 });
   try {
     const result = await harness.adapter.executeTurn(
       { runId: RUN_ID, session: sessionOf(harness), prompt: "执行并总结", model: { backendId: "opencode", modelRef: "minimax/MiniMax-M3.1-Flash", opencode: { providerID: "minimax", modelID: "MiniMax-M3.1-Flash" } }, deadlineAt: deadline() },

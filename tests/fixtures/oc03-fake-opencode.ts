@@ -78,6 +78,7 @@ let steerText = "";
 let steerUserId: string | null = null;
 const sseClients = new Set<ServerResponse>();
 const requestLog: unknown[] = [];
+const toolRoundSnapshots = { pending: 0, running: 0 };
 
 function record(entry: unknown): void {
   requestLog.push(entry);
@@ -92,6 +93,17 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 
 function messageById(id: string): MessageRecord | null {
   return messages.find((message) => message.info["id"] === id) ?? null;
+}
+
+function waitForToolRoundSnapshots(status: keyof typeof toolRoundSnapshots, count: number): Step {
+  return {
+    delay: 0,
+    async run() {
+      const deadline = nowMs() + 4_000;
+      while (toolRoundSnapshots[status] < count && nowMs() < deadline) await delay(5);
+      if (toolRoundSnapshots[status] < count) throw new Error(`Tool round did not serve ${count} ${status} snapshots`);
+    },
+  };
 }
 
 function pushEvent(type: string, properties: Record<string, unknown>, id?: string): void {
@@ -537,8 +549,11 @@ const SCENARIOS: Record<string, Scenario> = {
       userMessage(10),
       assistantStart(30, M1, parentUser),
       toolStep(40, M1, "prt_tool1", "call_1", "bash", "pending"),
-      toolStep(50, M1, "prt_tool1", "call_1", "bash", "running"),
-      toolStep(60, M1, "prt_tool1", "call_1", "bash", "completed"),
+      // 确认派发也会读取快照，第二次读取会进入工具观察循环。
+      waitForToolRoundSnapshots("pending", 2),
+      toolStep(0, M1, "prt_tool1", "call_1", "bash", "running"),
+      waitForToolRoundSnapshots("running", 1),
+      toolStep(0, M1, "prt_tool1", "call_1", "bash", "completed"),
       finishStep(70, M1, "tool-calls"),
       assistantStart(90, M2, parentUser),
       textStep(100, M2, "prt_text2", "DONE"),
@@ -1071,6 +1086,10 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
       firstId: messages.at(0)?.info["id"] ?? null,
     });
     json(response, 200, messages);
+    if (scenarioName === "tool-round") {
+      const status = messageById(M1)?.parts.find(({ id }) => id === "prt_tool1")?.state?.["status"];
+      if (status === "pending" || status === "running") toolRoundSnapshots[status] += 1;
+    }
     return;
   }
 
