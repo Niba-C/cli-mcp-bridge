@@ -4,12 +4,14 @@ import SwiftUI
 struct ApprovalManagementView: View {
     let client: BridgeClient
     let status: BridgeStatus?
+    let refreshStatus: () -> Void
 
     @StateObject private var lookup = ManagementRequest()
     @StateObject private var decision = ManagementRequest()
     @StateObject private var cancellation = ManagementRequest()
-    @State private var showingRules = false
+    @State private var page = Page.queue
     @State private var rulesRefresh = 0
+    @State private var reviewerRefresh = 0
     @State private var target = [String]()
     @State private var approvals: [PermissionApproval]?
     @State private var operations: OperationPage?
@@ -25,6 +27,7 @@ struct ApprovalManagementView: View {
     @State private var releaseNote = ""
 
     private var dataFlag: [String] { targetDataFlag(status, client) }
+    private var reviewerScope: [String] { [client.configPath ?? status?.configFile ?? ""] + dataFlag }
     private var context: [String] {
         dataFlag + [status?.state ?? "", String(status?.serviceEpoch ?? 0)]
     }
@@ -39,18 +42,23 @@ struct ApprovalManagementView: View {
     var body: some View {
         VStack(spacing: 0) {
             ManagementPageHeader(title: "审批") {
-                Picker("审批视图", selection: $showingRules) {
-                    Text("待处理").tag(false)
-                    Text("自动审批规则").tag(true)
+                Picker("审批视图", selection: $page) {
+                    Text("待处理").tag(Page.queue)
+                    Text("自动审批规则").tag(Page.rules)
+                    Text("审批模型").tag(Page.reviewer)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
                 Button("刷新", systemImage: "arrow.clockwise") {
-                    if showingRules { rulesRefresh += 1 } else { reload() }
+                    switch page {
+                    case .queue: reload()
+                    case .rules: rulesRefresh += 1
+                    case .reviewer: reviewerRefresh += 1
+                    }
                 }
                     .buttonStyle(.bordered)
-                    .disabled(!ready || busy)
+                    .disabled(page != .reviewer && (!ready || busy))
             }
             Divider()
             ScrollViewReader { reader in
@@ -59,10 +67,14 @@ struct ApprovalManagementView: View {
                         ManagementRequestFeedback(request: lookup)
                         ManagementRequestFeedback(request: decision)
                         ManagementRequestFeedback(request: cancellation)
-                        if !ready {
+                        if page == .reviewer {
+                            ApprovalReviewerView(client: client, dataFlag: dataFlag,
+                                                 refreshKey: context + [String(reviewerRefresh)], onSave: refreshStatus)
+                                .id(reviewerScope)
+                        } else if !ready {
                             Label("启动服务后可查询审批和操作。", systemImage: "circle.dotted")
                                 .foregroundStyle(.secondary)
-                        } else if showingRules {
+                        } else if page == .rules {
                             ApprovalRulesView(client: client, dataFlag: dataFlag, refreshToken: rulesRefresh)
                                 .id(context)
                         } else {
@@ -108,6 +120,8 @@ struct ApprovalManagementView: View {
             Text(pending.subject.joined(separator: "\n"))
         }
     }
+
+    private enum Page: Hashable { case queue, rules, reviewer }
 
     private var approvalQueue: some View {
         ManagementSection(title: "待处理审批") {

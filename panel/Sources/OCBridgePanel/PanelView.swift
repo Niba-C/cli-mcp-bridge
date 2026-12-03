@@ -189,7 +189,7 @@ struct PanelView: View {
         case .runs:
             RunManagementView(client: client, status: status, onChanged: refreshStatus)
         case .approvals:
-            ApprovalManagementView(client: client, status: status)
+            ApprovalManagementView(client: client, status: status, refreshStatus: refreshStatus)
         }
     }
 

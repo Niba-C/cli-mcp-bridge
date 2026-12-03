@@ -312,6 +312,7 @@ export const productConfigSchema = z.strictObject({
   approvalReviewer: z.strictObject({
     model: nativeModelIdSchema,
     timeoutMs: z.number().int().min(250).max(25_000).default(15_000),
+    enabled: z.boolean().optional(),
   }).optional(),
   transport: transportSchema,
 });
@@ -505,9 +506,9 @@ export function validateConfigObject(
   const seenIds = new Set<string>();
   const reviewer = config.approvalReviewer;
   const reviewerBackend = config.backends.codebuddy;
-  if (reviewer !== undefined && (config.isolation.mode !== "auto" || reviewerBackend?.adapter !== CODEBUDDY_ADAPTER_ID || !reviewerBackend.enabled ||
-      reviewerBackend.auth.mode !== "cli-login" || !reviewerBackend.models.allowed.includes(reviewer.model))) {
-    issues.push("approvalReviewer: 需要 isolation.mode=auto、启用的 CodeBuddy CLI 登录和允许列表内的模型");
+  if (reviewer !== undefined && reviewer.enabled !== false && (config.isolation.mode !== "auto" ||
+      reviewerBackend?.adapter !== CODEBUDDY_ADAPTER_ID || !reviewerBackend.enabled || reviewerBackend.auth.mode !== "cli-login")) {
+    issues.push("approvalReviewer: 需要 isolation.mode=auto 和启用的 CodeBuddy CLI 登录");
   }
   for (const workspace of config.workspaces) {
     if (seenIds.has(workspace.id)) issues.push(`workspaces: 重复的 id ${workspace.id}`);
@@ -550,7 +551,7 @@ export function validateConfigObject(
       const isolationRequirement = backendId === "qoder"
         ? "需要 review、isolation.mode=auto 和启用的 Qoder CLI 登录"
         : `需要 isolation.mode=auto 和启用的 ${backendId}`;
-      if (workspace.modelApprovalBackends?.includes(backendId) && (!isolated ||
+      if (reviewer?.enabled !== false && workspace.modelApprovalBackends?.includes(backendId) && (!isolated ||
         (backend.adapter !== OPENCODE_ADAPTER_ID && (backend.auth.mode !== "cli-login" || backend.approvals.mode !== "operator")))) {
         issues.push(`workspaces.${workspace.id}.modelApprovalBackends: 需要隔离、启用的 ${backendId} 及本地审批通道`);
       }

@@ -117,11 +117,21 @@ cli-mcp-bridge operator rule-remove --rule-id RULE_ID
 
 ### 独立模型审批
 
-保持 `isolation.mode="auto"`。在配置根对象添加 `approvalReviewer`，所用模型必须在已启用的 CodeBuddy 本机登录模型列表中。
+保持 `isolation.mode="auto"`。在管理面板打开 **审批 → 审批模型**，刷新 CodeBuddy 本机登录账户的目录后选择并保存。目录提供 `glm-5.3-flash` 时，面板将它推荐给首次选择的用户。执行任务的模型在 **模型** 页面独立设置。
+
+选择 **规则与人工审批** 并保存，可关闭独立裁决。工作区设置和已有规则会保留。保存时备份原配置，新的模式和模型在后台下次启动时生效。运行中的后台继续使用已加载的设置，面板会显示当前状态。也可从终端管理。
+
+```sh
+cli-mcp-bridge config approval-reviewer show --online
+cli-mcp-bridge config approval-reviewer set glm-5.3-flash
+cli-mcp-bridge config approval-reviewer off
+```
+
+顶层配置的 `enabled` 省略时沿用启用行为。
 
 ```json
 {
-  "approvalReviewer": { "model": "deepseek-v4.1-flash", "timeoutMs": 15000 }
+  "approvalReviewer": { "model": "glm-5.3-flash", "timeoutMs": 15000 }
 }
 ```
 

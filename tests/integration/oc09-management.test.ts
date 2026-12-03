@@ -742,6 +742,68 @@ test("C12/C15：available 不冒充 allowed／verified；zbridge 入口与管理
   }
 });
 
+test("审批模型按账户目录保存和关闭，任务模型与工作区范围独立保留", async () => {
+  const env = sdkOnlyEnv("codebuddy");
+  const previousScenario = process.env["ZB_CATALOG_SCENARIO"];
+  const readConfig = () => JSON.parse(readFileSync(env.configPath, "utf8"));
+  const original = readConfig();
+  const workspaces = [{ ...original.workspaces[0], profiles: ["review", "edit"], modelApprovalBackends: ["codebuddy"] }];
+  const originalReviewer = { model: "native-model-1", timeoutMs: 17_200 };
+  const taskModels = { default: "native-model-1", allowed: ["native-model-1", "native-model-2"] };
+  const command = (args: string[]) => callJson(["config", "approval-reviewer", ...args, ...flagsOf(env)]);
+  const sdk = ["--test-sdk-module", CB_CATALOG];
+  try {
+    original.backends.codebuddy.models = taskModels;
+    writeFileSync(env.configPath, JSON.stringify({
+      ...original, isolation: { mode: "auto" }, workspaces, approvalReviewer: originalReviewer,
+    }));
+    const before = readFileSync(env.configPath, "utf8");
+    process.env["ZB_CATALOG_SCENARIO"] = "reviewer";
+    const catalog = await command(["show", "--online", ...sdk]);
+    assert.equal(catalog.exitCode, 0, catalog.output);
+    assert.equal(catalog.value["model"], "native-model-1");
+    assert.equal(catalog.value["recommendedModel"], "glm-5.3-flash");
+    assert.deepEqual(catalog.value["availableModels"], ["glm-5.3-flash", "glm-5.3-flashx"]);
+    assert.equal(readFileSync(env.configPath, "utf8"), before);
+
+    const missing = await command(["set", "glm-5.3", ...sdk]);
+    assert.equal(missing.exitCode, 4, missing.output);
+    assert.equal((missing.value["error"] as Record<string, unknown>)["code"], "APPROVAL_MODEL_UNAVAILABLE");
+    assert.equal(readFileSync(env.configPath, "utf8"), before);
+    assert.equal(backupFiles(env).length, 0);
+
+    const selected = await command(["set", "glm-5.3-flash", ...sdk]);
+    assert.equal(selected.exitCode, 0, selected.output);
+    assert.equal(selected.value["serviceState"], "stopped");
+    assert.equal(readFileSync(selected.value["backup"] as string, "utf8"), before);
+    const expected = { model: "glm-5.3-flash", timeoutMs: 17_200 };
+    assert.deepEqual(readConfig().approvalReviewer, expected);
+    assert.deepEqual(readConfig().backends.codebuddy.models, taskModels);
+
+    const changedTask = await callJson(["models", "default", "native-model-2", "--backend", "codebuddy", ...flagsOf(env)]);
+    assert.equal(changedTask.exitCode, 0, changedTask.output);
+    assert.deepEqual(readConfig().approvalReviewer, expected);
+    process.env["ZB_CATALOG_SCENARIO"] = "auth";
+    const off = await command(["off"]);
+    assert.equal(off.exitCode, 0, off.output);
+    assert.equal(off.value["enabled"], false);
+    const reloaded = await command(["show"]);
+    assert.equal(reloaded.exitCode, 0, reloaded.output);
+    assert.equal(reloaded.value["model"], "glm-5.3-flash");
+    assert.equal(reloaded.value["enabled"], false);
+    assert.deepEqual(readConfig().approvalReviewer, { ...expected, enabled: false });
+    assert.deepEqual(readConfig().workspaces, workspaces);
+    assert.equal(readConfig().backends.codebuddy.models.default, "native-model-2");
+    const repeat = await command(["off"]);
+    assert.equal(repeat.exitCode, 0, repeat.output);
+    assert.equal(repeat.value["changed"], false);
+  } finally {
+    if (previousScenario === undefined) delete process.env["ZB_CATALOG_SCENARIO"];
+    else process.env["ZB_CATALOG_SCENARIO"] = previousScenario;
+    env.cleanup();
+  }
+});
+
 // ---------------------------------------------------------------- C12 online errors
 
 test("C12：在线目录空目录/不支持/认证失败都有明确来源且不碰允许列表", async () => {

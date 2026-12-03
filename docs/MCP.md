@@ -62,6 +62,8 @@
 
 ## 混合审批
 
+可在 **审批 → 审批模型** 选择独立裁决模型或关闭。设置在后台下次启动时生效。关闭后继续按已有规则和人工队列处理。
+
 查询 `workspace_list.workspaces[].modelApprovalBackends`，选中该工作区启用的后端，用 `edit` 发起普通文件开发任务。需要测试时请后端提议用已登记的 Node 工具运行一个测试文件，省略 `automaticOperations`。Qoder 使用同一工作区的 `review` 会话提交测试。 [启用步骤](USAGE.md#独立模型审批)
 
 `agent_events` 的 `run.approval_review` 提供审批编号、请求哈希、裁决模型、策略版本、结果和理由。`run.approval_decided` 记录文件请求的实际决定来源。`agent_get.operations` 的 `modelReview` 记录测试裁决，`decisionSource` 和 `state` 记录操作结果。需要人工时使用本地 operator 通道。验收可用 `agent_result` 与 `artifact_read` 查询 `workspace-diff`、`workspace-patch` 和 `command-result`。

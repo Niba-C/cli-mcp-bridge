@@ -228,7 +228,7 @@ export class ApprovalRules {
         : decideCodebuddyToolApproval(config, root, profile, approval);
       return legacy === "deny" && target !== null && policy.legacyMiss === "ask" ? { kind: "ask" } : legacy;
     }
-    if (target === null || !config.modelApprovalBackends?.some((backend) => backend === backendId)) return null;
+    if (this.config.approvalReviewer?.enabled === false || target === null || !config.modelApprovalBackends?.includes(backendId)) return null;
     return fileReview(approval, target, root);
   }
 }

@@ -33,6 +33,9 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
                                             只校验 schema/路径，不启动后端
   config migrate --config <path> [--opencode <abs>] [--provider-config <p>] [--json]
                                             v2 → v3 迁移（自动备份原文件）
+  config approval-reviewer show [--online] [--json]
+  config approval-reviewer set <模型ID> | off [--json]
+                                            管理独立审批模型，配置在后台下次启动时加载
   tools list [--json]                       工具面与注册状态
   fake list [--json]                        可用的 fake 场景
   fake run --scenario <name> [--approval allow|deny|timeout]

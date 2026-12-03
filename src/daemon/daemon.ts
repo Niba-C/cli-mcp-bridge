@@ -155,6 +155,11 @@ export interface ManagementStatus extends DaemonStatus {
   readonly activeCommandOperationId: string | null;
   readonly activeCommandOperationIds: readonly string[];
   readonly loadedConfigPath: string | null;
+  readonly approvalReviewer: {
+    readonly configuredModel: string | null;
+    readonly timeoutMs: number | null;
+    readonly activeModel: string | null;
+  };
   readonly backendDetails: readonly BackendManagementStatus[];
   readonly overrides: {
     readonly executable: string | null;
@@ -372,8 +377,8 @@ export class Daemon {
       const reviewerConfig = this.options.config.approvalReviewer;
       const codebuddy = this.options.config.backends.codebuddy;
       const testSdkModule = this.options.testSdkModuleIds?.codebuddy;
-      if (this.isolation.enforced && reviewerConfig !== undefined && codebuddy?.adapter === "codebuddy-sdk" && codebuddy.enabled &&
-          codebuddy.auth.mode === "cli-login" && codebuddy.models.allowed.includes(reviewerConfig.model)) {
+      if (this.isolation.enforced && reviewerConfig !== undefined && reviewerConfig.enabled !== false &&
+          codebuddy?.adapter === "codebuddy-sdk" && codebuddy.enabled && codebuddy.auth.mode === "cli-login") {
         this.approvalReviewer = new CodebuddyApprovalReviewer({
           executable: codebuddy.executable, ...reviewerConfig, dataRoot: this.paths.dataRoot,
           protectedRoots: [this.paths.workspacesDir, this.paths.artifactsDir, join(this.paths.dataRoot, "backends"), ...this.controlPlaneFiles(),
@@ -2416,6 +2421,7 @@ export class Daemon {
    */
   private managementStatusPayload(): ManagementStatus {
     const base = this.statusPayload();
+    const reviewer = this.options.config.approvalReviewer;
     const details: BackendManagementStatus[] = [];
     for (const summary of this.backendStatusSummaries()) {
       const entry = this.options.config.backends[summary.id];
@@ -2455,6 +2461,11 @@ export class Daemon {
       activeCommandOperationId: this.controlledCommands?.activeOperationId ?? null,
       activeCommandOperationIds: this.controlledCommands?.activeOperationIds ?? [],
       loadedConfigPath: this.options.sourceConfigPath ?? null,
+      approvalReviewer: {
+        configuredModel: reviewer?.enabled === false ? null : reviewer?.model ?? null,
+        timeoutMs: reviewer?.enabled === false ? null : reviewer?.timeoutMs ?? null,
+        activeModel: this.approvalReviewer?.model ?? null,
+      },
       backendDetails: details,
       overrides: {
         executable: this.options.executable ?? null,

@@ -35,6 +35,7 @@ import {
   type ProductConfig,
 } from "../contracts/config.ts";
 import { canonicalJson } from "../contracts/json.ts";
+import { RECOMMENDED_APPROVAL_MODEL } from "../contracts/model-review.ts";
 import { checkNativeApprovalMode, isNativeApprovalMode } from "../contracts/execution-policy.ts";
 import {
   CODEBUDDY_ADAPTER_ID,
@@ -811,7 +812,7 @@ function buildSnapshot(
     const anyUnloaded = backends.some(
       (view) => view.loaded === false && (view.configured || view.differences.length > 0),
     );
-    restartRequired = defaultChanged || anyUnloaded;
+    restartRequired = defaultChanged || anyUnloaded || (disk.ok && reviewerRestartRequired(disk.config, status));
   }
   if (running && diskUsable && !service.legacy && loadedDefault !== null && diskDefault !== null && loadedDefault !== diskDefault) {
     warnings.push(`默认后端已改为 ${diskDefault}；daemon 仍加载 ${loadedDefault}`);
@@ -1109,6 +1110,7 @@ function v3ConfigText(
     limits: raw["limits"] ?? loaded.config.limits,
     transport: raw["transport"] ?? loaded.config.transport,
     ...(raw["isolation"] === undefined ? {} : { isolation: raw["isolation"] }),
+    ...(raw["approvalReviewer"] === undefined ? {} : { approvalReviewer: raw["approvalReviewer"] }),
   };
   const checked = validateConfigObject(next);
   if (!checked.ok) {
@@ -2320,6 +2322,112 @@ async function configMigrateCommand(flags: Flags): Promise<CommandResult> {
   );
 }
 
+function reviewerBackend(config: ProductConfig): SdkEntry | undefined {
+  const entry = config.backends.codebuddy;
+  return entry?.adapter === CODEBUDDY_ADAPTER_ID && entry.enabled && entry.auth.mode === "cli-login" ? entry : undefined;
+}
+
+async function refreshReviewerCatalog(flags: Flags, paths: ReturnType<typeof managementPaths>, entry: SdkEntry | undefined) {
+  if (entry?.executable == null) {
+    throw new ManagementError(EXIT.precondition, "APPROVAL_REVIEWER_UNAVAILABLE", "请先启用使用本机登录的 CodeBuddy");
+  }
+  const executable = checkedExecutable(entry.executable, entry.pinnedVersion);
+  assertAuthUsable("codebuddy", entry.auth);
+  const catalog = await queryOnlineCatalog(flags, "codebuddy", entry, executable.path);
+  writeModelsCache(paths.data, "codebuddy", catalog);
+  return catalog;
+}
+
+function reviewerRestartRequired(config: ProductConfig, status: ObjectValue | null): boolean {
+  const loaded = status?.["approvalReviewer"];
+  const reviewer = config.approvalReviewer;
+  const enabled = reviewer !== undefined && reviewer.enabled !== false;
+  if (!object(loaded)) return enabled;
+  return (enabled ? reviewer.model : null) !== stringValue(loaded["configuredModel"]) ||
+    (enabled ? reviewer.timeoutMs : null) !== (loaded["timeoutMs"] ?? null);
+}
+
+async function approvalReviewerCommand(positional: readonly string[], flags: Flags): Promise<CommandResult> {
+  const action = positional[2] ?? "show";
+  const model = positional[3];
+  const online = flags["online"] === true;
+  assertKnownFlags(flags, ["config", "data-dir", "online", "test-sdk-module"]);
+  if (!["show", "set", "off"].includes(action) || (action === "set" ? positional.length !== 4 : model !== undefined)) {
+    throw new UsageError("用法: ocbridge config approval-reviewer <show|set 模型ID|off>");
+  }
+  if ((online && action !== "show") || (flags["test-sdk-module"] !== undefined && action !== "set" && !online)) {
+    throw new UsageError("--online 仅用于 show，目录校验测试仅用于在线查询或 set");
+  }
+  const paths = managementPaths(flags);
+  let loaded = requireDiskConfig(paths.config);
+  const previous = loaded.config.approvalReviewer;
+  const entry = reviewerBackend(loaded.config);
+  let selected = previous;
+  let backup: string | null = null;
+  if (online) await refreshReviewerCatalog(flags, paths, entry);
+  if (action === "set") {
+    const modelId = model!;
+    const issue = checkNativeModelId(modelId);
+    if (issue !== null) throw new UsageError(`模型 ID 不合法：${issue}`);
+    if (previous?.model !== modelId || previous.enabled === false) {
+      if (loaded.sourceSchemaVersion !== CONFIG_SCHEMA_VERSION || loaded.config.isolation.mode !== "auto") {
+        throw new ManagementError(EXIT.precondition, "APPROVAL_REVIEWER_UNAVAILABLE", "模型审批要求 v3 配置并启用隔离");
+      }
+      const catalog = await refreshReviewerCatalog(flags, paths, entry);
+      if (!catalog.models.includes(modelId)) {
+        throw new ManagementError(EXIT.precondition, "APPROVAL_MODEL_UNAVAILABLE", `CodeBuddy 账户目录中没有 ${modelId}，审批设置未保存`);
+      }
+      const current = requireDiskConfig(paths.config);
+      const currentEntry = reviewerBackend(current.config);
+      if (canonicalJson(current.config.approvalReviewer ?? null) !== canonicalJson(previous ?? null) ||
+          currentEntry?.executable !== entry?.executable || currentEntry?.pinnedVersion !== entry?.pinnedVersion) {
+        throw new ManagementError(EXIT.precondition, "CONFIG_CHANGED", "查询期间审批设置或 CodeBuddy 配置已变化，请刷新后再试");
+      }
+      loaded = current;
+      selected = { model: modelId, timeoutMs: previous?.timeoutMs ?? 15_000 };
+    }
+  } else if (action === "off" && previous !== undefined && previous.enabled !== false) {
+    selected = { ...previous, enabled: false };
+  }
+  if (selected !== previous) {
+    const raw = { ...loaded.raw, approvalReviewer: selected };
+    const validation = validateConfigObject(raw);
+    if (!validation.ok) throw new ManagementError(EXIT.usage, "CONFIG_INVALID", `修改后配置不合法：${validation.issues.join("；")}`);
+    backup = saveFile(paths.config, json(raw));
+    loaded = { ...loaded, raw, config: validation.config };
+  }
+
+  const service = await serviceState(paths.data);
+  const loadedPath = normalizePath(service.status?.["loadedConfigPath"]);
+  const otherConfig = loadedPath !== null && loadedPath !== paths.config;
+  const running = service.state === "running";
+  const applied = running && !otherConfig && object(service.status?.["approvalReviewer"]) ? service.status["approvalReviewer"] : null;
+  const enabled = selected !== undefined && selected.enabled !== false;
+  const cache = readModelsCache(paths.data, "codebuddy");
+  const availableModels = cache.source === "sdk_catalog" ? [...new Set(cache.models.filter((id) => checkNativeModelId(id) === null))] : [];
+  const view = {
+    enabled,
+    model: selected?.model ?? null,
+    runningModel: applied === null ? null : stringValue(applied["activeModel"]),
+    runtimeKnown: applied !== null,
+    serviceState: service.state,
+    otherConfig,
+    restartRequired: running && !otherConfig && reviewerRestartRequired(loaded.config, service.status),
+    canRefresh: reviewerBackend(loaded.config)?.executable != null,
+    canEnable: loaded.sourceSchemaVersion === CONFIG_SCHEMA_VERSION && loaded.config.isolation.mode === "auto" &&
+      reviewerBackend(loaded.config)?.executable != null,
+    workspaceCount: loaded.config.workspaces.filter((workspace) => workspace.modelApprovalBackends !== undefined).length,
+    availableModels,
+    recommendedModel: availableModels.includes(RECOMMENDED_APPROVAL_MODEL) ? RECOMMENDED_APPROVAL_MODEL : null,
+    catalogDiscoveredAt: cache.discoveredAt,
+    catalogError: cache.error,
+    changed: backup !== null,
+    backup,
+  };
+  const heading = selected !== undefined && enabled ? `独立模型审批 ${selected.model}` : "规则与人工审批";
+  return response(flags, view, backup === null ? heading : `${heading}\n已保存，后台下次启动时加载。\n备份 ${backup}`);
+}
+
 export async function runConfigCommand(positional: readonly string[], flags: Flags): Promise<CommandResult> {
   return guarded(flags, async () => {
     const sub = positional[1];
@@ -2335,7 +2443,8 @@ export async function runConfigCommand(positional: readonly string[], flags: Fla
       if (positional.length !== 2) throw new UsageError("config migrate 不接受额外位置参数");
       return configMigrateCommand(flags);
     }
-    throw new UsageError("用法: ocbridge config <init|validate|migrate> …");
+    if (sub === "approval-reviewer") return approvalReviewerCommand(positional, flags);
+    throw new UsageError("用法: ocbridge config <init|validate|migrate|approval-reviewer> …");
   });
 }
 

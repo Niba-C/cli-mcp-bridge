@@ -312,11 +312,14 @@ test("混合审批需要独立模型、实际后端和可停住原生请求的�
   const workspace = {
     id: "preview", root: `${homedir()}/preview-project`, profiles: ["edit"], modelApprovalBackends: ["codebuddy", "opencode", "qoder"],
   };
-  const hybrid = { ...config, workspaces: [workspace], isolation: { mode: "auto" }, approvalReviewer: { model: "glm-5.3" } };
+  const hybrid = { ...config, workspaces: [workspace], isolation: { mode: "auto" }, approvalReviewer: { model: "glm-5.3-flash" } };
   assert.equal(validateConfigObject(hybrid).ok, true);
+  assert.equal(validateConfigObject({
+    ...hybrid, isolation: { mode: "off" }, approvalReviewer: { ...hybrid.approvalReviewer, enabled: false },
+  }).ok, true);
   for (const draft of [
     { ...hybrid, approvalReviewer: undefined },
-    { ...hybrid, approvalReviewer: { model: "not-registered" } },
+    { ...hybrid, approvalReviewer: { model: "foreign/registered" } },
     { ...hybrid, isolation: { mode: "off" } },
     { ...hybrid, workspaces: [{ ...workspace, modelApprovalBackends: ["qoder", "qoder"] }] },
     { ...hybrid, backends: { ...backends, qoder: { ...qoder, enabled: false } } },

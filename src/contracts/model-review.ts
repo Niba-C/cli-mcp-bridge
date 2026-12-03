@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const MODEL_REVIEW_POLICY = "model-review-v1";
+export const RECOMMENDED_APPROVAL_MODEL = "glm-5.3-flash";
 
 // The reviewer receives only enumerations and counts. Paths, file bytes,
 // command arguments, credentials and the originating conversation stay local.
