@@ -356,6 +356,16 @@ function loadAuthToken(file: string | null): string | null {
   }
 }
 
+function hasBaselinePermissionRuntime(): boolean {
+  try {
+    return execFileSync(executable!, ["--version"], {
+      encoding: "utf8", timeout: 8_000, stdio: ["ignore", "pipe", "ignore"],
+    }).trim() === QODER_PINNED_CLI_VERSION;
+  } catch {
+    return false;
+  }
+}
+
 async function main(): Promise<void> {
   const sdk = (await import(sdkModuleId)) as unknown as QdSdkModule;
   if (typeof sdk.query !== "function" || typeof sdk.accessToken !== "function") {
@@ -365,8 +375,7 @@ async function main(): Promise<void> {
     fail("认证文件不存在或不含 accessToken 字段");
   }
   if (liveSessionPreview && !nativeEditPreview) fail("Qoder 会话续接需要原生文件变更预览");
-  if (ephemeral && (authMode !== "cli-login" ||
-    execFileSync(executable!, ["--version"], { encoding: "utf8", timeout: 8_000, stdio: ["ignore", "pipe", "ignore"] }).trim() !== QODER_PINNED_CLI_VERSION)) {
+  if (ephemeral && (authMode !== "cli-login" || !hasBaselinePermissionRuntime())) {
     fail("Qoder 预览要求锁定的 CLI 版本及已有登录");
   }
 
@@ -421,8 +430,6 @@ async function handleCommand(command: QoderWorkerCommand): Promise<void> {
 
 async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): Promise<void> {
   const sdk = (await import(sdkModuleId)) as unknown as QdSdkModule;
-  const abort = new AbortController();
-  activeRunAbort = abort;
   /**
    * 本轮策略（OC-10-04）。adapter 总是下发；缺省按 operator + worker 内置名单，
    * 避免旧调用方（或缺字段的协议帧）退化成「没有执行前限制」。
@@ -434,6 +441,18 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
     policyVersion: "oc10-native-v1:qoder:operator",
   };
   const autoMode = policy.mode === "platform_auto";
+  // Auto skips operator callbacks. Its baseline evidence does not extend to a
+  // different runtime just because that runtime can answer a catalog query.
+  if (autoMode && !hasBaselinePermissionRuntime()) {
+    send({ kind: "dispatch", runId: command.runId, accepted: false, messageId: null });
+    send({ kind: "outcome", runId: command.runId, subtype: "error_during_execution", isError: true,
+      resultText: null, errors: [], stopReason: "backend_error", terminalReason: null,
+      usage: null, modelUsageKeys: [], numTurns: 0,
+      failureCode: "PROFILE_NOT_ALLOWED", failureMessage: "Qoder 平台自动审批缺少该运行时的行为验证" });
+    return;
+  }
+  const abort = new AbortController();
+  activeRunAbort = abort;
   let live = liveWriteQuery;
   let nativePolicyConfirmed = live?.sessionId != null;
   let toolSessionId = live?.sessionId ?? null;
@@ -667,8 +686,12 @@ async function runTurn(command: Extract<QoderWorkerCommand, { kind: "run" }>): P
         options: { ...options, ...sdkCallbacks(callbacks, policy.auditHooks || nativeEditPreview), abortController: abort },
       });
     }
+    if (typeof query?.[Symbol.asyncIterator] !== "function" || typeof query.interrupt !== "function") {
+      throw new TypeError("Qoder SDK query 接口不兼容");
+    }
   } catch {
     clearTimeout(deadlineTimer);
+    abort.abort();
     if (ephemeral) await closeEphemeralQuery();
     activeRunAbort = null;
     send({ kind: "dispatch", runId: command.runId, messageId: null, accepted: false });
