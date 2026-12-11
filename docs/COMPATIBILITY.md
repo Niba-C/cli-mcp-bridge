@@ -30,4 +30,4 @@ OpenCode v2 的原生写入预览须为当前运行时通过隔离资格验证�
 
 本次干净副本的实际验证结果单独记在 [VALIDATION.md](VALIDATION.md)。离线用例使用 fake SDK 和模拟服务，验证协议、审批、停止、恢复和数据边界；通过不代表任意账号或模型在线可用。
 
-MCP 外部契约版本 9，配置 schema 版本 3，SQLite migration 版本 9。工具和字段以 `agent_capabilities` / `tools/list` 返回值为准。
+MCP 外部契约版本 10，配置 schema 版本 3，SQLite migration 版本 9。工具和字段以 `agent_capabilities` 与 `tools/list` 返回值为准。

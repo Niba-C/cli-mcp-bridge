@@ -20,7 +20,7 @@ test("version --json 报告契约版本、配置版本与基线", () => {
   const { status, stdout } = cli(["version", "--json"]);
   assert.equal(status, 0);
   const payload = JSON.parse(stdout) as Record<string, unknown>;
-  assert.equal(payload["contractVersion"], "9");
+  assert.equal(payload["contractVersion"], "10");
   assert.equal(payload["name"], "cli-mcp-bridge");
   assert.equal(payload["displayName"], "CLI MCP Bridge");
   assert.equal(payload["configSchemaVersion"], 3);
@@ -190,5 +190,5 @@ test("bin/zbridge.mjs 可执行入口与源码入口行为一致", () => {
     encoding: "utf8",
   });
   assert.equal(result.status, 0);
-  assert.equal(JSON.parse(result.stdout)["contractVersion"], "9");
+  assert.equal(JSON.parse(result.stdout)["contractVersion"], "10");
 });

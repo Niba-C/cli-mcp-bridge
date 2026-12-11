@@ -44,15 +44,16 @@ test("agent_start 的单次自动执行意图只接受确切的补丁许可或�
 
 test("MCP agent_start 原样转发单次自动执行意图，省略时不增加该字段", async () => {
   const requests: Record<string, unknown>[] = [];
-  const results: Record<string, unknown> = {
-    ping: { contractVersion: CONTRACT_VERSION },
-    "workspace.list": { workspaces: [{ workspaceId: WS, name: "main" }] },
-    "run.start": {},
-  };
   const client: DaemonClient = {
     async call<T>(kind: string, payload: Record<string, unknown>): Promise<T> {
-      if (kind === "run.start") requests.push(payload);
-      return results[kind] as T;
+      assert.equal(kind, "run.startByWorkspaceId");
+      requests.push(payload);
+      return {
+        contractVersion: CONTRACT_VERSION,
+        clientRequestId: payload["clientRequestId"],
+        runId: "run_11111111-1111-4111-8111-111111111111",
+        deadlineAt: "2026-12-11T02:00:00.000Z",
+      } as T;
     },
   };
   await handleAgentStart(agentStartInput.parse(validStart), client);

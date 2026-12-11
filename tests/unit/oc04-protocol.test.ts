@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { encodeResponse, parseRequestFrame, validatePayload } from "../../src/daemon/protocol.ts";
+import { encodeResponse, isClientKind, isOperatorKind, parseRequestFrame, validatePayload } from "../../src/daemon/protocol.ts";
 import { ZBridgeError } from "../../src/contracts/errors.ts";
 
 const RUN = "run_00000000-0000-4000-8000-000000000002";
@@ -52,6 +52,37 @@ test("run.start 需要有界 prompt 与合法 ID 形状", () => {
   // 合法输入通过并填充默认。
   const ok = validatePayload("run.start", { prompt: "hi", clientRequestId: "r-1", workspaceSlug: "main" });
   assert.equal(ok["workspaceSlug"], "main");
+});
+
+test("run.startByWorkspaceId 复用 MCP 参数校验并要求显式版本和代际", () => {
+  const kind = "run.startByWorkspaceId";
+  const start = {
+    workspaceId: "ws_11111111-1111-4111-8111-111111111111",
+    clientRequestId: "run-start-by-id",
+    prompt: "hi",
+    serviceEpoch: 4,
+    contractVersion: "10",
+    timeoutMs: 900_000,
+    model: "fake/provider-model",
+    backend: "opencode",
+    profile: "review",
+    contextArtifactIds: ["art_00000000-0000-4000-8000-000000000003"],
+    automaticOperations: { patch: true },
+  };
+  assert.equal(isClientKind(kind), true);
+  assert.equal(isOperatorKind(kind), false);
+  assert.deepEqual(validatePayload(kind, start), start);
+  // 版本差异在 daemon 受理前返回协议错误，帧校验仅要求版本字段有值。
+  assert.equal(validatePayload(kind, { ...start, contractVersion: "9" })["contractVersion"], "9");
+  for (const change of [
+    { workspaceId: undefined }, { workspaceId: "main" }, { workspaceSlug: "main" },
+    { contractVersion: undefined }, { contractVersion: 10 }, { serviceEpoch: undefined },
+    { timeoutMs: 0 }, { waitMs: 0 }, { principalId: "prn_fake" },
+    { automaticOperations: { patch: true, cwd: "/tmp" } },
+  ]) {
+    assert.throws(() => validatePayload(kind, { ...start, ...change }), { code: "INVALID_ARGUMENT" });
+  }
+  assert.throws(() => validatePayload("run.start", start), { code: "INVALID_ARGUMENT" });
 });
 
 test("IPC 保留显式 profile，run.start 省略 profile 时交由会话继承", () => {

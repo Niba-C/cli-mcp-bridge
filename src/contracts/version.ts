@@ -2,7 +2,8 @@
  * 对外契约版本。任何 DTO / 工具 schema / 错误码语义变化都必须改这里，
  * 并同步 docs/技术规格.md 与 docs/adr/0006-OpenCode路线.md。
  *
- * "9" 是 MCP 工具结果里 `contractVersion` 字段唯一允许的取值（技术规格 §9）。
+ * "10" 是当前 MCP 工具结果的 `contractVersion`（技术规格 §9）。
+ * v10：agent_start 通过一次带版本的 IPC 受理，公开工作区与后端的实际准入，等待回执附带结果及待答信息。
  * v9：OpenCode 接入同轮交互、工件上下文和按工作区明确授权的操作。
  * v8：CodeBuddy 同轮交互、工件上下文和临时命令，独立工作副本并行与文本修改交付。
  * v7（OC-10-06 预览）：`agent_start.profile` 由 daemon 裁决并绑定会话。
@@ -34,7 +35,7 @@
  * 注意：内部后端 DTO 与配置 schema 的迁移不自动改变外部 wire contract；
  * `CONFIG_SCHEMA_VERSION` 单独版本化，两者不联动。
  */
-export const CONTRACT_VERSION = "9" as const;
+export const CONTRACT_VERSION = "10" as const;
 export type ContractVersion = typeof CONTRACT_VERSION;
 
 /** 产品版本与 MCP 契约版本独立。 */

@@ -78,13 +78,14 @@ import { ControlledCommandService } from "./controlled-commands.ts";
 import { CodebuddyApprovalReviewer, type ApprovalReviewer } from "./model-reviewer.ts";
 import { MODEL_REVIEW_POLICY } from "../contracts/model-review.ts";
 import { IpcServer } from "./ipc.ts";
+import { daemonContractMismatch } from "./protocol.ts";
 import { resolveDaemonPaths, type DaemonPaths } from "./layout.ts";
 import { ensureDaemonDir, InstanceLock, processIdentity } from "./lock.ts";
 import { reclaimWorkerRecord, verifyOwnership, type OwnershipVerdict } from "./ownership.ts";
 import { OperationService, OPERATION_POLICY_VERSION, projectOperation } from "./operations.ts";
 import { patchInstruction } from "../contracts/patch.ts";
 import { RunInputs } from "./run-inputs.ts";
-import { Scheduler, type QueuedView, type RuntimeHandle, type StopReport } from "./scheduler.ts";
+import { Scheduler, type QueuedView, type RuntimeHandle, type StartOutcome, type StopReport } from "./scheduler.ts";
 import { WorkspaceManager, type RegistrationResult } from "./workspacemgr.ts";
 
 export interface DaemonOptions {
@@ -1696,6 +1697,82 @@ export class Daemon {
     return receipt?.runId ?? null;
   }
 
+  private async submitRun(payload: Record<string, unknown>, workspaceSlug: string | undefined): Promise<StartOutcome> {
+    const store = this.requireStore();
+    const scheduler = this.requireScheduler();
+    const principal = this.principal();
+    const sessionId = typeof payload["sessionId"] === "string" ? (payload["sessionId"] as SessionId) : undefined;
+    // MCP agent_start 复用 session 的前提：workspace 必须与 session 一致，
+    // 且该 workspace 仍在主体当前允许列表里（配置移除后旧实体一律不可见）。
+    if (sessionId !== undefined) {
+      const session = store.sessions.get(sessionId);
+      if (session === null || session.ownerId !== principal.principalId) {
+        throw new ZBridgeError("NOT_FOUND", "session 不存在");
+      }
+      assertWorkspaceAllowed(principal, session.workspaceId);
+      if (workspaceSlug !== undefined) {
+        const workspace = store.workspaces.list().find((candidate) => candidate.name === workspaceSlug);
+        if (workspace === undefined || workspace.workspaceId !== session.workspaceId) {
+          throw new ZBridgeError("INVALID_ARGUMENT", "sessionId 与 workspaceSlug 不匹配，拒绝受理");
+        }
+      }
+    } else if (workspaceSlug !== undefined) {
+      const workspace = store.workspaces.list().find((candidate) => candidate.name === workspaceSlug);
+      if (workspace === undefined) {
+        throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", `workspace ${workspaceSlug} 未登记`);
+      }
+      assertWorkspaceAllowed(principal, workspace.workspaceId);
+    }
+    // OC-08 模型解析：
+    // - 已有同 key 回执 → 重试。不重新解析（防「此刻默认值/会话当前选择」漂移），
+    //   只透传显式值，由 scheduler 对照原 run 的持久化选择判冲突；
+    // - 新请求 → 显式（格式 + 允许列表）> 会话上次已受理选择 > default。
+    const explicitModel = typeof payload["model"] === "string" ? (payload["model"] as string) : undefined;
+    const hasReceipt =
+      store.findReceiptByClientRequest(principal.principalId, "agent_start", payload["clientRequestId"] as string) !== null;
+    // OC-09 backend：重试不重新解析（显式值交 scheduler 对原归属判冲突）；
+    // 新请求显式值原样透传，省略时 scheduler 按会话归属/加载的默认后端解析。
+    const explicitBackend = typeof payload["backend"] === "string" ? (payload["backend"] as BackendId) : undefined;
+    const backend = explicitBackend;
+    const profile = payload["profile"] as WorkspaceProfile | undefined;
+    // 已有会话显式换后端必须在模型解析前拒绝：否则会先按另一后端的
+    // 允许列表报模型错误，掩盖规格要求的 backend_session_mismatch。
+    if (!hasReceipt && sessionId !== undefined && explicitBackend !== undefined) {
+      const session = store.sessions.get(sessionId);
+      if (session !== null && session.backendId !== explicitBackend) {
+        throw new ZBridgeError("INVALID_ARGUMENT", "session 固定归属另一后端；跨 CLI 不复用会话", {
+          details: { reason: "backend_session_mismatch", sessionBackend: session.backendId, requested: explicitBackend },
+        });
+      }
+    }
+    if (!hasReceipt && (sessionId === undefined ? backend ?? this.options.config.defaultBackend
+      : store.sessions.require(sessionId).backendId) === "opencode") await this.ensureOpencodeProtocol();
+    if (!hasReceipt && sessionId !== undefined) this.assertOpencodeSessionProtocol(store.sessions.require(sessionId));
+    const model = hasReceipt ? explicitModel : this.resolveModelForNewRequest(explicitModel, sessionId, backend);
+    const contextArtifactIds = payload["contextArtifactIds"] as readonly ArtifactId[] | undefined;
+    let contextPrompt: string | undefined;
+    if (!hasReceipt && contextArtifactIds?.length) {
+      const selectedBackend = sessionId === undefined
+        ? backend ?? this.options.config.defaultBackend
+        : store.sessions.require(sessionId).backendId;
+      if (selectedBackend === "qoder") throw new ZBridgeError("INVALID_ARGUMENT", "附加文本工件支持 OpenCode 和 CodeBuddy");
+      contextPrompt = this.loadContextPrompt(contextArtifactIds, payload["prompt"] as string, principal);
+    }
+    return scheduler.submit({
+      prompt: payload["prompt"] as string,
+      clientRequestId: payload["clientRequestId"] as string,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(workspaceSlug !== undefined ? { workspaceSlug } : {}),
+      ...(typeof payload["serviceEpoch"] === "number" ? { serviceEpoch: payload["serviceEpoch"] as number } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(backend !== undefined ? { backend } : {}),
+      ...(profile !== undefined ? { profile } : {}),
+      ...(payload["automaticOperations"] === undefined ? {} : { automaticOperations: payload["automaticOperations"] as AutomaticOperations }),
+      ...(contextArtifactIds?.length ? { contextArtifactIds } : {}),
+      ...(contextPrompt === undefined ? {} : { contextPrompt }),
+    });
+  }
+
   private async handleClient(kind: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     const store = this.requireStore();
     const scheduler = this.requireScheduler();
@@ -1730,78 +1807,29 @@ export class Daemon {
           profile: session.profile,
         };
       }
+      case "run.startByWorkspaceId": {
+        const requestedVersion = payload["contractVersion"] as string;
+        if (requestedVersion !== CONTRACT_VERSION) {
+          throw daemonContractMismatch(CONTRACT_VERSION, requestedVersion);
+        }
+        const timeoutMs = payload["timeoutMs"] as number | undefined;
+        const configuredTimeoutMs = this.options.config.limits.runTimeoutMs;
+        if (timeoutMs !== undefined && timeoutMs !== configuredTimeoutMs) {
+          throw new ZBridgeError("INVALID_ARGUMENT", "timeoutMs 只接受服务端配置的 run 期限；期限在首次受理时固定，重试不重新计算", {
+            details: { requested: timeoutMs, configured: configuredTimeoutMs },
+          });
+        }
+        const workspaceId = payload["workspaceId"] as WorkspaceId;
+        const workspace = store.workspaces.get(workspaceId);
+        if (workspace === null || !principal.allowedWorkspaces.includes(workspaceId)) {
+          throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "workspace 未登记或不属于当前主体");
+        }
+        const outcome = await this.submitRun(payload, workspace.name);
+        return { contractVersion: CONTRACT_VERSION, ...outcome };
+      }
       case "run.start": {
-        const sessionId = typeof payload["sessionId"] === "string" ? (payload["sessionId"] as SessionId) : undefined;
-        const workspaceSlug = typeof payload["workspaceSlug"] === "string" ? (payload["workspaceSlug"] as string) : undefined;
-        // MCP agent_start 复用 session 的前提：workspace 必须与 session 一致，
-        // 且该 workspace 仍在主体当前允许列表里（配置移除后旧实体一律不可见）。
-        if (sessionId !== undefined) {
-          const session = store.sessions.get(sessionId);
-          if (session === null || session.ownerId !== principal.principalId) {
-            throw new ZBridgeError("NOT_FOUND", "session 不存在");
-          }
-          assertWorkspaceAllowed(principal, session.workspaceId);
-          if (workspaceSlug !== undefined) {
-            const workspace = store.workspaces.list().find((candidate) => candidate.name === workspaceSlug);
-            if (workspace === undefined || workspace.workspaceId !== session.workspaceId) {
-              throw new ZBridgeError("INVALID_ARGUMENT", "sessionId 与 workspaceSlug 不匹配，拒绝受理");
-            }
-          }
-        } else if (workspaceSlug !== undefined) {
-          const workspace = store.workspaces.list().find((candidate) => candidate.name === workspaceSlug);
-          if (workspace === undefined) {
-            throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", `workspace ${workspaceSlug} 未登记`);
-          }
-          assertWorkspaceAllowed(principal, workspace.workspaceId);
-        }
-        // OC-08 模型解析：
-        // - 已有同 key 回执 → 重试。不重新解析（防「此刻默认值/会话当前选择」漂移），
-        //   只透传显式值，由 scheduler 对照原 run 的持久化选择判冲突；
-        // - 新请求 → 显式（格式 + 允许列表）> 会话上次已受理选择 > default。
-        const explicitModel = typeof payload["model"] === "string" ? (payload["model"] as string) : undefined;
-        const hasReceipt =
-          store.findReceiptByClientRequest(principal.principalId, "agent_start", payload["clientRequestId"] as string) !== null;
-        // OC-09 backend：重试不重新解析（显式值交 scheduler 对原归属判冲突）；
-        // 新请求显式值原样透传，省略时 scheduler 按会话归属/加载的默认后端解析。
-        const explicitBackend = typeof payload["backend"] === "string" ? (payload["backend"] as BackendId) : undefined;
-        const backend = explicitBackend;
-        const profile = payload["profile"] as WorkspaceProfile | undefined;
-        // 已有会话显式换后端必须在模型解析前拒绝：否则会先按另一后端的
-        // 允许列表报模型错误，掩盖规格要求的 backend_session_mismatch。
-        if (!hasReceipt && sessionId !== undefined && explicitBackend !== undefined) {
-          const session = store.sessions.get(sessionId);
-          if (session !== null && session.backendId !== explicitBackend) {
-            throw new ZBridgeError("INVALID_ARGUMENT", "session 固定归属另一后端；跨 CLI 不复用会话", {
-              details: { reason: "backend_session_mismatch", sessionBackend: session.backendId, requested: explicitBackend },
-            });
-          }
-        }
-        if (!hasReceipt && (sessionId === undefined ? backend ?? this.options.config.defaultBackend
-          : store.sessions.require(sessionId).backendId) === "opencode") await this.ensureOpencodeProtocol();
-        if (!hasReceipt && sessionId !== undefined) this.assertOpencodeSessionProtocol(store.sessions.require(sessionId));
-        const model = hasReceipt ? explicitModel : this.resolveModelForNewRequest(explicitModel, sessionId, backend);
-        const contextArtifactIds = payload["contextArtifactIds"] as readonly ArtifactId[] | undefined;
-        let contextPrompt: string | undefined;
-        if (!hasReceipt && contextArtifactIds?.length) {
-          const selectedBackend = sessionId === undefined
-            ? backend ?? this.options.config.defaultBackend
-            : store.sessions.require(sessionId).backendId;
-          if (selectedBackend === "qoder") throw new ZBridgeError("INVALID_ARGUMENT", "附加文本工件支持 OpenCode 和 CodeBuddy");
-          contextPrompt = this.loadContextPrompt(contextArtifactIds, payload["prompt"] as string, principal);
-        }
-        const outcome = scheduler.submit({
-          prompt: payload["prompt"] as string,
-          clientRequestId: payload["clientRequestId"] as string,
-          ...(sessionId !== undefined ? { sessionId } : {}),
-          ...(workspaceSlug !== undefined ? { workspaceSlug } : {}),
-          ...(typeof payload["serviceEpoch"] === "number" ? { serviceEpoch: payload["serviceEpoch"] as number } : {}),
-          ...(model !== undefined ? { model } : {}),
-          ...(backend !== undefined ? { backend } : {}),
-          ...(profile !== undefined ? { profile } : {}),
-          ...(payload["automaticOperations"] === undefined ? {} : { automaticOperations: payload["automaticOperations"] as AutomaticOperations }),
-          ...(contextArtifactIds?.length ? { contextArtifactIds } : {}),
-          ...(contextPrompt === undefined ? {} : { contextPrompt }),
-        });
+        const workspaceSlug = typeof payload["workspaceSlug"] === "string" ? payload["workspaceSlug"] : undefined;
+        const outcome = await this.submitRun(payload, workspaceSlug);
         const waitMs = typeof payload["waitMs"] === "number" ? (payload["waitMs"] as number) : 0;
         if (waitMs > 0) {
           const state = await scheduler.waitForCompletion(outcome.runId, waitMs);

@@ -12,7 +12,7 @@ Bridge local AI coding CLIs to MCP clients using your own accounts.
 
 ## 当前范围
 
-- 本机 stdio MCP 与后台 daemon，14 个 MCP 工具，外部契约 v9。
+- 本机 stdio MCP 与后台 daemon，14 个 MCP 工具，外部契约 v10。
 - 三个固定后端、按后端配置模型允许列表；同一会话固定后端，可选择允许的模型。
 - SQLite 保存任务、回执和会话，支持断连后找回、重启后续接。
 - 默认同时执行 1 个任务，可配置为 1 至 4 个。不同工作副本可以并行，同一副本独占执行。

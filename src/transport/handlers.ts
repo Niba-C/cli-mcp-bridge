@@ -13,7 +13,9 @@
  * - 查询类工具不会触发任何 worker 启动或模型调用。
  */
 import { z } from "zod";
+import { isIsoTimestamp } from "../contracts/common.ts";
 import { toMcpToolError, ZBridgeError } from "../contracts/errors.ts";
+import { isId } from "../contracts/ids.ts";
 import {
   agentAnswerInput,
   agentCapabilitiesInput,
@@ -43,6 +45,7 @@ import { CONTRACT_VERSION, PRODUCT_VERSION, type BackendId } from "../contracts/
 import type { ToolName } from "../contracts/tools.ts";
 import type { ControlChannelIsolationStatus } from "../contracts/backend.ts";
 import type { WorkspaceProfile } from "../contracts/workspace.ts";
+import { daemonContractMismatch } from "../daemon/protocol.ts";
 export interface IpcCallOptions {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -391,53 +394,30 @@ export async function handleArtifactRead(args: Args<z.infer<typeof artifactReadI
 // ---------------------------------------------------------------- 变更类
 
 export async function handleAgentStart(args: Args<z.infer<typeof agentStartInput>>, client: DaemonClient): Promise<ToolOutcome> {
-  const status = await client.call<DaemonStatus>("ping", {});
-  // OC-09 §4.4：新 gateway 面对旧 daemon（无版本字段或版本不同）必须在派发前拒绝，
-  // 不能把本轮静默当成 OpenCode 执行。
-  if (status.contractVersion !== CONTRACT_VERSION) {
-    throw new ZBridgeError(
-      "BACKEND_PROTOCOL_MISMATCH",
-      "daemon 契约版本与当前 gateway 不一致；请重启 daemon 并重载宿主后重试",
-      {
-        details: {
-          reason: "daemon_contract_upgrade_required",
-          daemonContractVersion: status.contractVersion ?? null,
-          requiredContractVersion: CONTRACT_VERSION,
-        },
-      },
+  try {
+    const outcome = await client.call<Record<string, unknown>>(
+      "run.startByWorkspaceId",
+      { ...args, contractVersion: CONTRACT_VERSION },
+      { timeoutMs: 30_000 },
     );
+    const version = outcome?.["contractVersion"];
+    if (version !== CONTRACT_VERSION) throw daemonContractMismatch(typeof version === "string" ? version : null);
+    if (!isId("run", outcome["runId"]) || outcome["clientRequestId"] !== args.clientRequestId || !isIsoTimestamp(outcome["deadlineAt"])) {
+      throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "daemon 返回的任务受理回执缺少有效的标识或期限", {
+        details: { reason: "run_start_receipt_invalid" },
+      });
+    }
+    return ok(outcome);
+  } catch (error) {
+    // 旧 daemon 在 allowlist 或 schema 阶段拒绝新 kind。只读确认版本，不重发任务。
+    if (error instanceof ZBridgeError && (error.code === "UNAUTHORIZED" || error.code === "INVALID_ARGUMENT")) {
+      const status = await client.call<Pick<DaemonStatus, "contractVersion"> | null>("ping", {}).catch(() => null);
+      if (status !== null && typeof status === "object" && !Array.isArray(status) && status.contractVersion !== CONTRACT_VERSION) {
+        throw daemonContractMismatch(typeof status.contractVersion === "string" ? status.contractVersion : null);
+      }
+    }
+    throw error;
   }
-  if (args.timeoutMs !== undefined && args.timeoutMs !== status.limits.runTimeoutMs) {
-    throw new ZBridgeError("INVALID_ARGUMENT", "timeoutMs 只接受服务端配置的 run 期限；期限在首次受理时固定，重试不重新计算", {
-      details: { requested: args.timeoutMs, configured: status.limits.runTimeoutMs },
-    });
-  }
-  // workspaceId 是登记 ID（ws_*）；daemon 侧按 slug 定位，这里先解析。
-  const workspaces = await client.call<{ workspaces: Array<{ workspaceId: string; name: string }> }>("workspace.list", {});
-  const workspace = workspaces.workspaces.find((candidate) => candidate.workspaceId === args.workspaceId);
-  if (workspace === undefined) {
-    throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "workspace 未登记或不属于当前主体");
-  }
-  const outcome = await client.call<Record<string, unknown>>(
-    "run.start",
-    {
-      prompt: args.prompt,
-      clientRequestId: args.clientRequestId,
-      serviceEpoch: args.serviceEpoch,
-      workspaceSlug: workspace.name,
-      ...(args.sessionId === undefined ? {} : { sessionId: args.sessionId }),
-      ...(args.profile === undefined ? {} : { profile: args.profile }),
-      // OC-08：显式模型选择。格式/允许列表/继承语义由 daemon 受理路径统一裁决，
-      // 这里不做第二次解释，保证错误码与幂等行为与 IPC 面一致。
-      ...(args.model === undefined ? {} : { model: args.model }),
-      // OC-09：显式后端选择。归属/继承/冲突语义同样在 daemon 受理路径裁决。
-      ...(args.backend === undefined ? {} : { backend: args.backend }),
-      ...(args.automaticOperations === undefined ? {} : { automaticOperations: args.automaticOperations }),
-      ...(args.contextArtifactIds?.length ? { contextArtifactIds: args.contextArtifactIds } : {}),
-    },
-    { timeoutMs: 30_000 },
-  );
-  return ok(outcome);
 }
 
 export async function handleAgentInterrupt(args: Args<z.infer<typeof agentInterruptInput>>, client: DaemonClient): Promise<ToolOutcome> {

@@ -41,7 +41,9 @@
 
 从所选后端的 `models.allowed` 读取模型允许列表。OpenCode 使用 `providerID/modelID`，CodeBuddy 和 Qoder 使用原生模型 ID。顶层 `models` 和 `editEnabled` 用于兼容。新会话省略后端或模型时使用配置默认值。续接时传原 `sessionId`，省略 `backend` 或 `model` 时沿用已绑定后端或最近选择。
 
-同一 `clientRequestId` 和相同参数重试返回原任务；改变参数会冲突。同一会话忙碌时应使用 `agent_steer` 处理当前轮次。断连后查询原 runId，不自动重建任务。
+同一 `clientRequestId` 和相同参数重试返回原任务与期限，改参数会冲突。受理响应超时或断连时，用原请求重试。同一会话忙碌时可用 `agent_steer` 处理当前轮次。
+
+契约 v10 使用一次 IPC 受理 `agent_start`。收到 `BACKEND_PROTOCOL_MISMATCH` 且原因为 `daemon_contract_upgrade_required` 时，加载同版本的后台和 MCP gateway。升级后，旧回执仍可用原请求重放。终端 CLI 继续支持按工作区 slug 提交。
 
 ## 等待与分页
 

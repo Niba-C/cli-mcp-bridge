@@ -9,11 +9,23 @@
 import { z } from "zod";
 import { approvalRuleInput } from "../contracts/approval-rule.ts";
 import { ZBridgeError, type ErrorCode } from "../contracts/errors.ts";
-import { agentAnswerInput, agentSteerInput, automaticOperationsInput, contextArtifactIdsInput } from "../contracts/tools.ts";
+import { agentAnswerInput, agentStartInput, agentSteerInput, automaticOperationsInput, contextArtifactIdsInput } from "../contracts/tools.ts";
+import { CONTRACT_VERSION } from "../contracts/version.ts";
 import { WORKSPACE_PROFILES } from "../contracts/workspace.ts";
 
 export const MAX_FRAME_BYTES = 1024 * 1024;
 export const IPC_PROTOCOL_VERSION = 1;
+
+export function daemonContractMismatch(daemonContractVersion: string | null, requestedContractVersion?: string): ZBridgeError {
+  return new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "daemon 与客户端的任务受理契约版本不一致，请加载同一版本", {
+    details: {
+      reason: "daemon_contract_upgrade_required",
+      daemonContractVersion,
+      requiredContractVersion: CONTRACT_VERSION,
+      ...(requestedContractVersion === undefined ? {} : { requestedContractVersion }),
+    },
+  });
+}
 
 export const SESSION_ID_RE = /^ses_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const RUN_ID_RE = /^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -53,6 +65,9 @@ const runStartPayload = z
   .refine((value) => value.sessionId !== undefined || value.workspaceSlug !== undefined, {
     message: "sessionId 与 workspaceSlug 至少提供一个",
   });
+
+// 版本先按字符串解析，让 daemon 能在受理前返回结构化的混跑错误。
+const runStartByWorkspaceIdPayload = agentStartInput.safeExtend({ contractVersion: z.string().min(1).max(32) });
 
 /** MCP agent_wait 的受控等待：最多 8 run、25 秒；超时只结束等待，不停止 run。 */
 const runWaitPayload = z.strictObject({
@@ -103,6 +118,7 @@ export const CLIENT_KINDS = [
   "session.list",
   "session.close",
   "run.start",
+  "run.startByWorkspaceId",
   "run.get",
   "run.wait",
   "run.events",
@@ -166,6 +182,7 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
       backend: z.enum(["opencode", "codebuddy", "qoder"]).optional(),
     }),
     "run.start": runStartPayload,
+    "run.startByWorkspaceId": runStartByWorkspaceIdPayload,
     "run.get": runGetPayload,
     "run.wait": runWaitPayload,
     "run.events": z.strictObject({

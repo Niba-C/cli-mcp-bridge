@@ -10,10 +10,13 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -22,17 +25,22 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { OpenCodeNativeEvidence } from "../../src/backend/opencode/native-evidence.ts";
 import { resetBackendRuntimes } from "../../src/backend/registry.ts";
 import { checkWorkspaceRoot, configTemplate, validateConfigObject, type ProductConfig, type WorkspaceConfig } from "../../src/contracts/config.ts";
-import { ZBridgeError } from "../../src/contracts/errors.ts";
-import { QODER_PINNED_CLI_VERSION } from "../../src/contracts/version.ts";
+import { ZBridgeError, type ErrorCode, type WireError } from "../../src/contracts/errors.ts";
+import { CONTRACT_VERSION, QODER_PINNED_CLI_VERSION } from "../../src/contracts/version.ts";
 import type { ApprovalListItem } from "../../src/daemon/approvals.ts";
 import { Daemon, type BackendStatusSummary, type DaemonStatus } from "../../src/daemon/daemon.ts";
-import { IpcServer, ipcCall } from "../../src/daemon/ipc.ts";
+import { ipcCall } from "../../src/daemon/ipc.ts";
 import { resolveDaemonPaths } from "../../src/daemon/layout.ts";
+import { CLIENT_KINDS, encodeResponse, parseRequestFrame, PAYLOAD_SCHEMAS } from "../../src/daemon/protocol.ts";
+import { dispatchTool, IpcDaemonClient } from "../../src/transport/gateway.ts";
+import type { DaemonClient } from "../../src/transport/handlers.ts";
 import { cleanupHarness, CLI_MAIN, startDaemon } from "../helpers/oc04-harness.ts";
 
 const CB_FAKE = fileURLToPath(new URL("../fixtures/codebuddy-fake-sdk.mjs", import.meta.url));
 const QD_FAKE = fileURLToPath(new URL("../fixtures/qoder-fake-sdk.mjs", import.meta.url));
 const NODE = process.execPath;
+const START_BY_ID = "run.startByWorkspaceId";
+const UNKNOWN_WORKSPACE_ID = "ws_11111111-1111-4111-8111-111111111111";
 
 interface McpCallResult {
   readonly content: Array<{ type: "text"; text: string }>;
@@ -44,6 +52,14 @@ interface Gateway {
   readonly client: Client;
   call(name: string, args: Record<string, unknown>): Promise<McpCallResult>;
   close(): Promise<void>;
+}
+
+function expectError(reply: McpCallResult, code: ErrorCode): WireError {
+  assert.equal(reply.isError, true, JSON.stringify(reply.structuredContent));
+  const error = reply.structuredContent?.["error"] as WireError | undefined;
+  assert.ok(error);
+  assert.equal(error.code, code, JSON.stringify(reply.structuredContent));
+  return error;
 }
 
 async function connectGateway(dataRoot: string, label: string): Promise<Gateway> {
@@ -299,7 +315,7 @@ test("OC-09-05：能力表与三后端查询经 gateway 返回稳定归属，run
   const caps = await gateway.call("agent_capabilities", {});
   assert.notEqual(caps.isError, true, JSON.stringify(caps.structuredContent));
   const capsPayload = caps.structuredContent as Record<string, unknown>;
-  assert.equal(capsPayload["contractVersion"], "9");
+  assert.equal(capsPayload["contractVersion"], CONTRACT_VERSION);
   assert.equal(capsPayload["defaultBackend"], "codebuddy");
   // 顶层 models 必须保持 OpenCode 兼容视图，不随 defaultBackend 改变。
   const opencodeModels = capsPayload["models"] as { default: string; allowed: string[] } | null;
@@ -585,17 +601,29 @@ test("OC-09-05 / B16：旧 daemon 契约缺失或过期时，新 gateway 在派�
   mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
   const paths = resolveDaemonPaths(dataRoot);
   mkdirSync(paths.daemonDir, { recursive: true, mode: 0o700 });
-  const calls: string[] = [];
+  const frames: string[] = [];
+  const handlerCalls: string[] = [];
   let legacyContractVersion: string | undefined;
-  const workspaceId = "ws_11111111-1111-4111-8111-111111111111";
-  const server = new IpcServer({
-    path: paths.clientSocket,
-    source: "client",
-    handler: ({ envelope }) => {
-      calls.push(envelope.kind);
-      if (envelope.kind === "ping") {
-        // 旧 daemon 可以没有契约版本，也可以带上一版契约。
-        return {
+  let rejectInAllowlist = true;
+  const legacyKinds = new Set<string>(CLIENT_KINDS.filter((kind) => kind !== START_BY_ID));
+  const legacySchemas = new Map(Object.entries(PAYLOAD_SCHEMAS).filter(([kind]) => kind !== START_BY_ID));
+  const server = createServer((socket) => {
+    // 保持真实 socket 帧与校验顺序。旧白名单或缺少 schema 的拒绝都早于 handler。
+    const lines = createInterface({ input: socket });
+    lines.once("line", (line) => {
+      const { id, kind, payload } = parseRequestFrame(line);
+      frames.push(kind);
+      try {
+        if (rejectInAllowlist && !legacyKinds.has(kind)) {
+          throw new ZBridgeError("UNAUTHORIZED", `当前通道不允许调用 ${kind}`);
+        }
+        const schema = legacySchemas.get(kind);
+        if (schema === undefined || !schema.safeParse(payload).success) {
+          throw new ZBridgeError("INVALID_ARGUMENT", `未知请求类型或参数错误 ${kind}`);
+        }
+        handlerCalls.push(kind);
+        if (kind !== "ping") throw new ZBridgeError("INVALID_ARGUMENT", "旧 daemon 夹具的业务 handler 只实现版本查询");
+        const result = {
           ...(legacyContractVersion === undefined ? {} : { contractVersion: legacyContractVersion }),
           pid: 4242,
           serviceEpoch: 7,
@@ -611,18 +639,19 @@ test("OC-09-05 / B16：旧 daemon 契约缺失或过期时，新 gateway 在派�
             artifactMaxBytes: 10 * 1024 * 1024,
           },
         };
+        socket.end(encodeResponse({ v: 1, id, ok: true, result }));
+      } catch (error) {
+        if (!(error instanceof ZBridgeError)) throw error;
+        socket.end(encodeResponse({ v: 1, id, ok: false, error: error.toWire() }));
       }
-      if (envelope.kind === "workspace.list") {
-        return { workspaces: [{ workspaceId, name: "main", profiles: ["review"], generation: 1 }] };
-      }
-      throw new Error(`旧 daemon 不应收到 ${envelope.kind}`);
-    },
+    });
   });
-  await server.start();
+  server.listen(paths.clientSocket);
+  await once(server, "listening");
   const gateway = await connectGateway(dataRoot, "oc09-old-daemon");
   t.after(async () => {
     await gateway.close();
-    await server.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -634,33 +663,176 @@ test("OC-09-05 / B16：旧 daemon 契约缺失或过期时，新 gateway 在派�
   assert.equal(capsPayload["models"], null);
   assert.match(String(capsPayload["unsupportedExtra"]), /重启 daemon/);
 
-  const started = await gateway.call("agent_start", {
-    workspaceId,
-    prompt: "hello",
-    clientRequestId: "oc09-old-daemon-1",
-    serviceEpoch: 7,
-  });
-  assert.equal(started.isError, true, JSON.stringify(started.structuredContent));
-  const wire = (started.structuredContent as { error?: { code?: string; details?: Record<string, unknown> } }).error;
-  assert.equal(wire?.code, "BACKEND_PROTOCOL_MISMATCH");
-  assert.equal(wire?.details?.["reason"], "daemon_contract_upgrade_required");
-  assert.equal(wire?.details?.["daemonContractVersion"], null);
+  for (const version of [undefined, "9"]) {
+    legacyContractVersion = version;
+    rejectInAllowlist = version === undefined;
+    const frameOffset = frames.length;
+    const handlerOffset = handlerCalls.length;
+    const reply = await gateway.call("agent_start", {
+      workspaceId: UNKNOWN_WORKSPACE_ID, prompt: "hello", clientRequestId: "oc09-old-daemon-1", serviceEpoch: 7,
+    });
+    const error = expectError(reply, "BACKEND_PROTOCOL_MISMATCH");
+    assert.equal(error.details?.["reason"], "daemon_contract_upgrade_required");
+    assert.equal(error.details?.["daemonContractVersion"], version ?? null);
+    assert.equal(error.details?.["requiredContractVersion"], CONTRACT_VERSION);
+    assert.deepEqual(frames.slice(frameOffset), [START_BY_ID, "ping"]);
+    assert.deepEqual(handlerCalls.slice(handlerOffset), ["ping"]);
+  }
+});
 
-  legacyContractVersion = "6";
-  const preview = await gateway.call("agent_start", {
-    workspaceId,
+test("agent_start 透传参数和受理回执，正常路径只发一条 IPC", async () => {
+  const args = {
+    workspaceId: UNKNOWN_WORKSPACE_ID,
     prompt: "hello",
-    clientRequestId: "oc10-old-daemon-preview",
+    clientRequestId: "single-ipc-start",
     serviceEpoch: 7,
-    profile: "edit",
+    timeoutMs: 30_000,
+    profile: "review",
+    model: "glm-5.3",
+    backend: "codebuddy",
+    contextArtifactIds: ["art_11111111-1111-4111-8111-111111111111"],
+    automaticOperations: { patch: true },
+  };
+  const receipt = {
+    contractVersion: CONTRACT_VERSION,
+    clientRequestId: args.clientRequestId,
+    runId: "run_11111111-1111-4111-8111-111111111111",
+    deadlineAt: "2026-12-11T02:00:00.000Z",
+    queued: false,
+    reused: false,
+    state: "queued",
+    queuePosition: null,
+    backendId: args.backend,
+    selectedModel: args.model,
+  };
+  const calls: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+  const client: DaemonClient = {
+    async call<T>(kind: string, payload: Record<string, unknown>): Promise<T> {
+      calls.push({ kind, payload });
+      return receipt as T;
+    },
+  };
+  for (const sessionId of [undefined, "ses_11111111-1111-4111-8111-111111111111"]) {
+    const input = { ...args, ...(sessionId === undefined ? {} : { sessionId }) };
+    const reply = await dispatchTool("agent_start", input, client, undefined);
+    assert.notEqual(reply.isError, true, JSON.stringify(reply.structuredContent));
+    assert.deepEqual(reply.structuredContent, receipt);
+    assert.deepEqual(calls.splice(0), [{ kind: START_BY_ID, payload: { ...input, contractVersion: CONTRACT_VERSION } }]);
+  }
+});
+
+test("agent_start 保留同版拒绝，无法确认受理结果时不重投", async () => {
+  const args = { workspaceId: UNKNOWN_WORKSPACE_ID, prompt: "hello", clientRequestId: "single-ipc-error", serviceEpoch: 7 };
+  const unauthorized = new ZBridgeError("UNAUTHORIZED", "真实的权限拒绝", { details: { reason: "denied_by_policy" } });
+  const cases = [
+    { failure: unauthorized, ping: true, code: "UNAUTHORIZED" },
+    { failure: new ZBridgeError("INVALID_ARGUMENT", "真实的参数拒绝"), ping: true, code: "INVALID_ARGUMENT" },
+    { failure: new ZBridgeError("DAEMON_UNAVAILABLE", "IPC 请求超时"), ping: false, code: "DAEMON_UNAVAILABLE" },
+    { failure: new ZBridgeError("DAEMON_UNAVAILABLE", "IPC 连接断开"), ping: false, code: "DAEMON_UNAVAILABLE" },
+    { failure: null, ping: false, code: "BACKEND_PROTOCOL_MISMATCH", version: "9", reason: "daemon_contract_upgrade_required" },
+    { failure: null, ping: false, code: "BACKEND_PROTOCOL_MISMATCH", version: CONTRACT_VERSION, reason: "run_start_receipt_invalid" },
+  ] as const;
+  for (const scenario of cases) {
+    const { failure, ping, code } = scenario;
+    const calls: string[] = [];
+    const client: DaemonClient = {
+      async call<T>(kind: string): Promise<T> {
+        calls.push(kind);
+        if (kind === "ping") return { contractVersion: CONTRACT_VERSION } as T;
+        if (failure !== null) throw failure;
+        return { contractVersion: scenario.version } as T;
+      },
+    };
+    const error = expectError(await dispatchTool("agent_start", args, client, undefined), code);
+    if (failure !== null) assert.deepEqual(error, failure.toWire());
+    else assert.equal(error.details?.["reason"], scenario.reason);
+    assert.deepEqual(calls, ping ? [START_BY_ID, "ping"] : [START_BY_ID]);
+  }
+});
+
+test("新版 daemon 校验工作区与版本，重启后重放 slug 和丢失响应的受理回执", async (t) => {
+  const timeoutMs = 30_000;
+  const harness = await startDaemon({
+    scenario: "text-happy", defaultBackend: "codebuddy", runTimeoutMs: timeoutMs,
+    sdkBackends: { codebuddy: { executable: NODE, model: "glm-5.3", fakeModule: CB_FAKE } },
   });
-  assert.equal(preview.isError, true, JSON.stringify(preview.structuredContent));
-  const previewError = (preview.structuredContent as { error?: { code?: string; details?: Record<string, unknown> } }).error;
-  assert.equal(previewError?.code, "BACKEND_PROTOCOL_MISMATCH");
-  assert.equal(previewError?.details?.["daemonContractVersion"], "6");
-  assert.equal(
-    calls.includes("run.start"),
-    false,
-    "版本混跑必须在模型/后端派发前拒绝，不能先调用 run.start",
-  );
+  const gateway = await connectGateway(harness.dataRoot, "start-by-workspace");
+  t.after(async () => {
+    await gateway.close();
+    await harness.shutdown();
+    cleanupHarness(harness);
+  });
+  const { workspaces } = await harness.client<{ workspaces: Array<{ workspaceId: string; name: string }> }>("workspace.list");
+  const workspaceId = workspaces.find(({ name }) => name === "main")?.workspaceId;
+  const altWorkspaceId = workspaces.find(({ name }) => name === "alt")?.workspaceId;
+  assert.ok(workspaceId && altWorkspaceId);
+  const serviceEpoch = Number((await harness.status())["serviceEpoch"]);
+  const prompt = "SCENARIO:text";
+  const historical = { prompt, clientRequestId: "legacy-start-replay", serviceEpoch };
+  const counts = () => {
+    const db = new DatabaseSync(join(harness.dataRoot, "data", "opencode-bridge.sqlite"), { readOnly: true });
+    try {
+      return (["runs", "sessions", "request_receipts", "dispatch_intents"] as const).map((table) =>
+        Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.["n"]));
+    } finally {
+      db.close();
+    }
+  };
+  await assert.rejects(harness.client(START_BY_ID, {
+    ...historical, workspaceId: UNKNOWN_WORKSPACE_ID, contractVersion: "9", timeoutMs: timeoutMs + 1_000,
+  }), (error: unknown) => error instanceof ZBridgeError && error.code === "BACKEND_PROTOCOL_MISMATCH" &&
+    error.details?.["reason"] === "daemon_contract_upgrade_required" &&
+    error.details?.["daemonContractVersion"] === CONTRACT_VERSION);
+  expectError(await gateway.call("agent_start", { ...historical, workspaceId, timeoutMs: timeoutMs + 1_000 }), "INVALID_ARGUMENT");
+  expectError(await gateway.call("agent_start", { ...historical, workspaceId: UNKNOWN_WORKSPACE_ID }), "WORKSPACE_NOT_ALLOWED");
+  assert.deepEqual(counts(), [0, 0, 0, 0], "版本、期限和工作区校验先于受理");
+
+  const legacyReceipt = await harness.client<{ runId: string; deadlineAt: string; state: string }>("run.start", {
+    ...historical, workspaceSlug: "main", waitMs: 15_000,
+  }, 20_000);
+  assert.equal(legacyReceipt.state, "completed", "slug 入口继续支持 waitMs");
+  const { sessionId } = await harness.client<{ sessionId: string }>("run.get", { runId: legacyReceipt.runId });
+  const continuation = { workspaceId, sessionId, serviceEpoch, timeoutMs, prompt, clientRequestId: "start-reply-lost" };
+  expectError(await gateway.call("agent_start", { ...continuation, workspaceId: altWorkspaceId }), "INVALID_ARGUMENT");
+  assert.deepEqual(counts(), [1, 1, 1, 1], "工作区与会话冲突没有副作用");
+
+  const realClient = new IpcDaemonClient(harness.paths.clientSocket);
+  const attempts: string[] = [];
+  const dropReply: DaemonClient = {
+    async call<T>(kind: string, payload: Record<string, unknown>): Promise<T> {
+      attempts.push(kind);
+      await realClient.call(kind, payload);
+      throw new ZBridgeError("DAEMON_UNAVAILABLE", "IPC 连接断开");
+    },
+  };
+  expectError(await dispatchTool("agent_start", continuation, dropReply, undefined), "DAEMON_UNAVAILABLE");
+  assert.deepEqual(attempts, [START_BY_ID]);
+  const accepted = await harness.client<{ runId: string; deadlineAt: string; sessionId: string }>("run.get", {
+    clientRequestId: continuation.clientRequestId,
+  });
+  assert.match(accepted.runId, /^run_/);
+  assert.equal(accepted.sessionId, sessionId);
+  const done = await gateway.call("agent_wait", { runs: [{ runId: accepted.runId }], returnWhen: "all_terminal", timeoutMs: 15_000 });
+  assert.equal(done.structuredContent?.["waitTimedOut"], false);
+  const finished = await harness.client<{ state: string }>("run.get", { runId: accepted.runId });
+  assert.equal(finished.state, "completed");
+
+  await harness.shutdown();
+  const config = JSON.parse(readFileSync(harness.configPath, "utf8")) as { workspaces: Array<{ id: string }> };
+  config.workspaces = config.workspaces.filter(({ id }) => id !== "alt");
+  writeFileSync(harness.configPath, JSON.stringify(config));
+  await harness.respawn();
+  assert.notEqual((await harness.status())["serviceEpoch"], serviceEpoch);
+  for (const [input, original] of [[{ ...historical, workspaceId }, legacyReceipt], [continuation, accepted]] as const) {
+    const reply = await gateway.call("agent_start", input);
+    assert.notEqual(reply.isError, true, JSON.stringify(reply.structuredContent));
+    assert.equal(reply.structuredContent?.["contractVersion"], CONTRACT_VERSION);
+    assert.equal(reply.structuredContent?.["reused"], true);
+    assert.equal(reply.structuredContent?.["runId"], original.runId);
+    assert.equal(reply.structuredContent?.["deadlineAt"], original.deadlineAt);
+  }
+  expectError(await gateway.call("agent_start", { ...continuation, prompt: "changed prompt" }), "IDEMPOTENCY_CONFLICT");
+  expectError(await gateway.call("agent_start", { ...continuation, clientRequestId: "stale-epoch-start" }), "EPOCH_MISMATCH");
+  expectError(await gateway.call("agent_start", { ...historical, workspaceId: altWorkspaceId }), "WORKSPACE_NOT_ALLOWED");
+  assert.deepEqual(counts(), [2, 1, 2, 2], "重启、重放和拒绝不新增任务、会话、回执或派发");
 });
