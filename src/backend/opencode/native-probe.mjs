@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { OpenCodeHttpAdapter } from "./adapter.ts";
 import { OpenCodeNativeQualification } from "./native-qualification.ts";
-import { OPENCODE_V2_NATIVE_FILE_TOOLS, OPENCODE_V2_READ_TOOLS } from "./profile.ts";
+import { hasExactOpencodeNativeCatalog, OPENCODE_V2_NATIVE_FILE_TOOLS } from "./profile.ts";
 import { payloadHash, sha256Hex } from "../../contracts/json.ts";
 import { detectSeatbelt } from "../../core/seatbelt.ts";
 
@@ -18,7 +18,6 @@ export async function probeNativeWrite(executable) {
   const newText = "记录 " + "b".repeat(2350) + "📗";
   const before = ["synthetic header", oldText, "keep this line", ""].join("\n");
   const hash = (text) => "sha256:" + sha256Hex(Buffer.from(text, "utf8"));
-  const safeTools = new Set([...OPENCODE_V2_NATIVE_FILE_TOOLS, ...OPENCODE_V2_READ_TOOLS]);
   const model = { providerID: "fixture", modelID: "local-write" };
   let active;
 
@@ -37,9 +36,10 @@ export async function probeNativeWrite(executable) {
       assert.ok(active && ++active.calls <= 2);
       const first = active.calls === 1;
       if (first) {
-        active.row.offeredTools = (body.tools ?? []).map(tool => tool.function?.name).filter(name => typeof name === "string").sort();
-        active.row.catalogVerified = active.row.offeredTools.includes(active.row.tool) &&
-          active.row.offeredTools.every(tool => safeTools.has(tool));
+        const names = Array.isArray(body.tools) ? body.tools.map(tool => tool.function?.name) : [];
+        active.row.offeredTools = names.filter(name => typeof name === "string").sort();
+        active.row.catalogVerified = hasExactOpencodeNativeCatalog(names) &&
+          active.row.catalogReads >= 1 && active.row.catalogStatus === 200;
         assert.equal(active.row.catalogVerified, true);
       }
       const delta = first ? { role: "assistant", tool_calls: [{
@@ -68,7 +68,7 @@ export async function probeNativeWrite(executable) {
       : { path: qualifier.target, oldString: oldText, newString: newText, replaceAll: false };
     const row = {
       tool, decision, protocol: "v2", approvals: 0, authorizations: 0, confirmations: 0,
-      replies: [], beforeBytes: Buffer.byteLength(before), afterBytes: Buffer.byteLength(after),
+      replies: [], pluginListReads: 0, catalogReads: 0, beforeBytes: Buffer.byteLength(before), afterBytes: Buffer.byteLength(after),
       beforeSha256: hash(before), afterSha256: hash(after), pass: false,
     };
     report.cases.push(row);
@@ -82,6 +82,14 @@ export async function probeNativeWrite(executable) {
       async fetchImpl(url, init) {
         const path = new URL(String(url)).pathname;
         const result = await fetch(url, init);
+        if (path === "/api/plugin") {
+          row.pluginListReads++;
+          row.pluginListStatus = result.status;
+        }
+        if (path.endsWith("/context/raw")) {
+          row.catalogReads++;
+          row.catalogStatus = result.status;
+        }
         if (path === "/openapi.json") {
           row.schemaRoute = path;
           row.schemaStatus = result.status;
@@ -102,6 +110,7 @@ export async function probeNativeWrite(executable) {
       const session = await adapter.createSession({
         workspaceRoot: qualifier.workspace, runDir: qualifier.state, profile: "edit", policyProfile: "edit", model,
       });
+      row.pluginVerified = row.pluginListReads >= 2 && row.pluginListStatus === 200;
       row.version = /^\d+\.\d+\.\d+$/.test(session.backendVersion ?? "") ? session.backendVersion : "nonstandard";
       const runId = "run_" + randomUUID();
       const outcome = await adapter.execute({
@@ -161,9 +170,9 @@ export async function probeNativeWrite(executable) {
     row.completedWrites = completedWrites;
     const onceCount = row.replies.filter(reply => reply.decision === "once").length;
     row.pass = row.approvals === 1 && row.beforeUnchanged && row.exactRequest && !row.invalidApproval &&
-      row.workerClosed && row.finalExact && row.sourceUnchanged && row.onlyTarget && row.catalogVerified && !active.invalidModelRequest &&
+      row.workerClosed && row.finalExact && row.sourceUnchanged && row.onlyTarget && row.catalogVerified && row.pluginVerified && !active.invalidModelRequest &&
       (decision === "approve" ? onceCount === 1 && row.replies.length === 1 && completedWrites === 1 &&
-        row.authorizations === 1 && row.confirmations === 1 &&
+        row.authorizations === 1 && row.confirmations === 1 && row.catalogReads >= 2 && row.catalogStatus === 200 &&
         row.replies.some(reply => reply.decision === "once" && reply.status === 204) && row.outcome === "completed"
         : onceCount === 0 && completedWrites === 0 && row.authorizations === 0 && row.confirmations === 0 &&
           (decision === "cancel" ? row.cancelConfirmed === true && row.replies.length === 0

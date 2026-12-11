@@ -112,8 +112,15 @@ export function permissionConfig(profile: BackendPolicyProfile, strictNativeWrit
   };
 }
 
+export const OPENCODE_V2_WORKTREE_PLUGIN = "opencode.tools";
 export const OPENCODE_V2_NATIVE_FILE_TOOLS: readonly string[] = ["write", "edit"];
 export const OPENCODE_V2_READ_TOOLS: readonly string[] = ["read", "glob", "grep", "question"];
+
+/** The qualified V2 catalog has two native mutators and four read/interaction tools. */
+export function hasExactOpencodeNativeCatalog(names: readonly unknown[]): boolean {
+  const expected = [...OPENCODE_V2_NATIVE_FILE_TOOLS, ...OPENCODE_V2_READ_TOOLS];
+  return names.length === expected.length && expected.every((tool) => names.includes(tool));
+}
 
 /** 在独立 edit 副本中请求一次性文件许可，保持其他工具的默认拒绝。 */
 export function opencodeV2PermissionRules(allowNativeWrite = false, withForms = false): readonly {
@@ -258,6 +265,8 @@ export function buildControlledConfig(input: ControlledConfigInput): Record<stri
   }
   const version = input.version ?? OPENCODE_PINNED_VERSION;
   const v2 = (input.protocol ?? opencodeProtocol(version)) === "v2";
+  const nativeEdit = v2 && input.policyProfile === "edit" &&
+    input.strictNativeWriteApprovals === true && input.allowNativeWrite === true;
   const provider: Record<string, unknown> = {};
   const providers: Record<string, unknown> = {};
   for (const id of ids) {
@@ -273,13 +282,13 @@ export function buildControlledConfig(input: ControlledConfigInput): Record<stri
     model: input.defaultModelRef,
     small_model: input.defaultModelRef,
     plugin: [],
+    ...(nativeEdit ? { plugins: ["-" + OPENCODE_V2_WORKTREE_PLUGIN] } : {}),
     mcp: {},
     autoupdate: false,
     snapshot: false,
     ...(v2
       ? {
-          permissions: opencodeV2PermissionRules(input.policyProfile === "edit" &&
-            input.strictNativeWriteApprovals === true && input.allowNativeWrite === true),
+          permissions: opencodeV2PermissionRules(nativeEdit),
         }
       : {
           permission: permissionConfig(input.policyProfile, input.strictNativeWriteApprovals, input.deleteShellPath !== undefined),

@@ -328,9 +328,18 @@ export class WorkspaceWriteLedger {
   private finishWrite(evidence: WorkspaceWriteEvidence, outcome: NativeFinish["outcome"],
     paths: readonly string[]): Reconciliation {
     if (evidence.state === "unknown") return failed("write_receipt_unknown");
-    if (evidence.state !== "pending") return successful(verifiedFiles(evidence));
     const repo = this.store.workspaceWrites;
     const at = this.store.now();
+    const written = new Set(paths);
+    if (evidence.state !== "pending") {
+      const recorded = evidence.files.filter((file) => file.written === true);
+      const matchesOutcome = (evidence.state === "confirmed" && outcome === "completed") ||
+        (evidence.state === "failed" && outcome === "failed");
+      if (matchesOutcome && written.size === paths.length && written.size === recorded.length &&
+          recorded.every(({ path }) => written.has(path))) return successful(verifiedFiles(evidence));
+      repo.blockGeneration(evidence, "write_receipt_conflict", at);
+      return failed("write_receipt_conflict");
+    }
     const block = (reason: string): Reconciliation => {
       repo.settleWrite(evidence, { state: "unknown", reason }, at);
       return failed(reason);
@@ -340,7 +349,6 @@ export class WorkspaceWriteLedger {
     if (workspace.generation !== evidence.generation) return block("workspace_generation_changed");
     const generation = repo.getGeneration(evidence.workspaceId, evidence.generation);
     if (generation === null || generation.blockedReason !== null || generation.retiredAt !== null) return block("generation_unavailable");
-    const written = new Set(paths);
     const targets = new Set(evidence.files.map(({ path }) => path));
     if (paths.length !== written.size || paths.some((path) => !targets.has(path)) ||
         (outcome === "completed" && written.size !== targets.size)) return block("write_receipt_mismatch");

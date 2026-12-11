@@ -86,7 +86,8 @@ export class OpenCodeNativeEvidence {
       if (result.blocker || result.cases.length !== cases.length ||
           !cases.every(({ tool, decision }, index) => {
             const actual = result.cases[index];
-            return actual?.tool === tool && actual.decision === decision && actual.pass === true;
+            return actual?.tool === tool && actual.decision === decision && actual.pass === true &&
+              actual.pluginVerified === true && actual.catalogVerified === true;
           })) {
         return { ...evidence, qualified: false };
       }

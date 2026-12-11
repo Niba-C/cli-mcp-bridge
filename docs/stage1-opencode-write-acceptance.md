@@ -2,7 +2,45 @@
 
 2026-12-11 UTC。工作树 `zcode-bridge-stage1`，分支 `codex/stage1-opencode-write`。基线 `2cf2a1c8439a8543c170898e6534af45dd46250b` 来自独立提交目录 `cli-mcp-bridge`，包含 `a28ac99` 的能力与等待回执，以及 `2cf2a1c` 的 v10 单次受理。发布候选 `c516d06` 是其祖先。原开发树 `zcode-bridge` 的 HEAD 为 `94ec1dc`，保留其未提交改动。本阶段从已提交基线取得依赖代码，未转移开发树差异。
 
-## 本次结果
+## 最终集成验收
+
+2026-12-11 UTC。实际运行 OpenCode 2.4.6／HTTP v2、Node 24.18.0、CLI MCP Bridge 0.2.0／契约 v10，macOS 27.2.1 arm64，Seatbelt 为 `enforced`。桥接在隔离原生编辑 worker 的配置里写入官方 `plugins: ["-opencode.tools"]`。worker 检查 `GET /api/plugin`，发送提示前核对当前会话和模型的 `live` 工具目录，发送 `once` 前重取插件、目录、待批 permission 和所属工具调用。实际模型三次收到的目录均为 `edit`、`glob`、`grep`、`question`、`read`、`write`。未能核实插件状态、实时目录或审批绑定时拒绝放行。 [插件控制](https://opencode.ai/docs/plugins/#control) · [v2.4.6 实时上下文实现](https://github.com/anomalyco/opencode/blob/v2.4.6/packages/core/src/session/context-usage.ts#L141-L246)
+
+```sh
+ZB_STAGE1_DAEMON_LIVE=1 node tests/live/stage1-opencode-daemon.mjs --opencode /opt/homebrew/bin/opencode
+```
+
+| 路径 | 实测 |
+| --- | --- |
+| daemon 资格入口内的真实 adapter 探针 | 8/8，`/openapi.json`、插件列表和实时目录均为 HTTP 200。Write、Edit 各四例，每例一笔审批。每种工具批准时各有一次 `once`／HTTP 204、一次确认写入。拒绝时各有一次 `reject`／HTTP 204，取消与过期均无权限回复，三种情形均无写入。 |
+| 正式 daemon 的 v10 `run.startByWorkspaceId` 与 operator 审批 | 资格前返回 `PROFILE_NOT_ALLOWED`。本次 daemon 取得资格后，代际 1 的同一个 run 完成同文件 Write 和 Edit。两笔审批、两次决定、两个完成事件。超 2,000 字符的输入预览分别为 231 和 234 字符。公开事件通过原始内容和内部校验字段检查。 |
+| SQLite 写入审计 | 两条顺序记录关联工作区、代际、run、attempt、tool call 和审批。两笔均为 `confirmed`，实际读取哈希等于各自预期结果，第二笔基线等于第一笔实测结果。 |
+| 工件与本机回写 | `workspace-patch` 2,791 字节，分页读回 SHA-256 为 `527dd21e1696b0d2200dd5426b8825cc4406c037938a57251790b2a928ab1c48`，文件清单仅含 `fixture.txt`。普通客户端的交付请求被拒。操作员通过 `artifact.handoffTarget` 取得交付目标，`run apply --check` 和实际应用均退出 0。源冲突退出 1 并保留冲突字节。成功后源与副本逐字节一致，无关文件保持原样。换至代际 2 后旧工件交付被拒。 |
+| 收尾 | 脚本退出 0，正式 worker 记录为 `stopped`，合成临时目录均清理。 |
+
+| 代际 1 文件状态 | UTF-8 字节 | SHA-256 |
+| --- | ---: | --- |
+| 初始 | 32 | `e0680d53ecce01ea4524951b40e8cb6198258b7bb7d8851cac014f3f38b699b2` |
+| Write 后 | 2,345 | `b06c24a5bf180b455d77517f5bdef08f44a89a19ad6b7010f50c970f8a155e72` |
+| Edit 后 | 2,495 | `3d1caeb1dc0590e029dd1621d612ebcf8506bb2e9e735354f1a19e6a7f697c64` |
+
+CLI SHA-256 为 `d70e06a81dd8649f8b7fec89a3064d1f4690b05f356b10df7f0beec3ce6a250f`。资格实现 SHA-256 为 `5b9701205dfb984ef92894d26404fb99760a935521d92ce1b6021a06525b3852`。完整记录在 `.local/stage1-evidence/daemon-final-audit.json`，配套文件为 `daemon-final-audit.exit`、`daemon-final-audit.stderr` 和 `daemon-integration-commit.txt`。
+
+最终定向复跑共 139 项。87 项单元、49 项集成、1 项源隔离及 2 项受控命令均退出 0。故障覆盖包括 SQLite 重开、部分写入、正常写入后回执丢失、模拟传输断开及迟到回执。恢复证据来自合成持久状态，真实进程强退和真实供应商未在本轮验证。真机脚本通过直接构造 daemon 为单个合成模型开放一个回环端口，仍使用实际 Seatbelt、正常 worker、资格门禁和正式 IPC。此夹具端口没有 CLI、配置或 IPC 开关。已安装 CLI、全局配置和 App 保留原状。
+
+```sh
+npm run typecheck
+npm run lint
+git diff --check
+node --test tests/unit/{approval-rules,oc10-opencode-native-write,opencode-v2-client,opencode-worker-versions,opencode-native-evidence,workspace-write-ledger,storage-migrations,oc04-workspace-copy,oc10-isolation-profile,oc10-patch-apply,workspace-patch}.test.ts
+node --test --test-concurrency=3 tests/integration/{stage1-workspace-generation,oc04-daemon,oc05-gateway,opencode-v2-startup,oc10-operations-flow,workspace-patch-handoff}.test.ts
+node --test tests/security/stage1-source-isolation.test.ts
+node --test --test-name-pattern='未登记命令时|登记命令由 operator 核对完整参数' tests/integration/oc10-controlled-command-flow.test.ts
+```
+
+定向命令的输出与退出码保存在 `.local/stage1-evidence/daemon-final-*.log` 与对应 `.exit`。阶段二可从本分支最终提交接续。
+
+## 初始候选与上游复核历史
 
 源目录及登记过的其他源根进入同一份隔离视图。原生请求采用绑定权限、会话、消息、调用、完整输入、文件及父目录身份和字节哈希的结构化证据。预览最多 2,000 字符，复核直接使用校验后的数值。SQLite 先记一次性放行，再按回执和独立读盘核对每笔结果。台账与实测文件清单一致时才绑定补丁工件的 SHA-256。源回写由本机 `run apply` 重核登记根、代际和旧文件哈希。
 

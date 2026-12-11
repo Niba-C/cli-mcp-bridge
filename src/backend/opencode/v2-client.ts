@@ -2,6 +2,8 @@
  * OpenCode 2.x HTTP routes and transcript projection. The loopback service
  * belongs to the bridge, which submits one foreground turn per session.
  */
+import type { ModelSelection } from "../../contracts/backend.ts";
+import type { NativeWriteValidation } from "../../contracts/native-write.ts";
 import { isAnswerRepresentable, type QuestionOption, type QuestionSchema } from "../../contracts/input.ts";
 import {
   OpenCodeApi,
@@ -19,7 +21,7 @@ import {
   type VoidResult,
 } from "./client.ts";
 import type { HttpFailure, HttpResult, HttpSuccess, OpencodeHttpClient } from "./http.ts";
-import { opencodeV2PermissionRules } from "./profile.ts";
+import { hasExactOpencodeNativeCatalog, OPENCODE_V2_WORKTREE_PLUGIN, opencodeV2PermissionRules } from "./profile.ts";
 import { isBackendMessageId, parsePermissionList, type OpencodeMessage, type OpencodePart } from "./protocol.ts";
 import type { NativeQuestionRequest } from "./questions.ts";
 
@@ -242,13 +244,15 @@ export class OpenCodeV2Api extends OpenCodeApi {
   readonly #version: string;
   readonly #allowNativeWrite: boolean;
   readonly #pid: number | undefined;
+  readonly #workspaceRoot: string | undefined;
   readonly #pendingForms = new Map<string, PendingForm>();
 
-  constructor(http: OpencodeHttpClient, version: string, allowNativeWrite = false, pid?: number) {
+  constructor(http: OpencodeHttpClient, version: string, allowNativeWrite = false, pid?: number, workspaceRoot?: string) {
     super(http);
     this.#version = version;
     this.#allowNativeWrite = allowNativeWrite;
     this.#pid = pid;
+    this.#workspaceRoot = workspaceRoot;
   }
 
   override async health(): Promise<HealthResult> {
@@ -265,6 +269,62 @@ export class OpenCodeV2Api extends OpenCodeApi {
         (route !== "/api/health" || body["healthy"] === true)
       ? { ok: true, version: this.#version, healthy: true, route }
       : badResponse(result, "OpenCode 2.x 健康检查未确认原 worker 的版本及身份");
+  }
+
+  async nativeToolPluginDisabled(): Promise<boolean> {
+    const query = this.#workspaceRoot === undefined ? "" :
+      "?" + new URLSearchParams({ "location[directory]": this.#workspaceRoot }).toString();
+    const result = await this.client.requestJson("/api/plugin" + query, { timeoutMs: 5_000 });
+    if (!result.ok || result.status !== 200) return false;
+    const plugins = dataOf(result.body);
+    if (!Array.isArray(plugins) || plugins.length === 0) return false;
+    const seen = new Set<string>();
+    for (const item of plugins) {
+      const plugin = record(item);
+      const id = string(plugin?.["id"]);
+      const status = string(record(plugin?.["state"])?.["status"]);
+      if (id === null || id.length === 0 || seen.has(id) || status === null ||
+          (id === OPENCODE_V2_WORKTREE_PLUGIN && status !== "disabled")) return false;
+      seen.add(id);
+    }
+    return true;
+  }
+
+  /** Inspect the version's own live context compiler for the selected model and current call. */
+  async hasNativeToolCatalog(
+    sessionId: string, model: ModelSelection, call?: Pick<NativeWriteValidation, "messageId" | "toolCallId" | "tool">,
+  ): Promise<boolean> {
+    const route = "/api/experimental/session/" + encodeURIComponent(sessionId) + "/context/raw?includePrompt=true";
+    const result = await this.client.requestJson(route, { timeoutMs: 5_000 });
+    if (!result.ok || result.status !== 200) return false;
+    const data = record(dataOf(result.body));
+    const selected = record(data?.["model"]);
+    const variant = selected?.["variant"];
+    const parts = data?.["parts"];
+    const throughSeq = number(data?.["throughSeq"]);
+    if (data?.["sessionID"] !== sessionId || data["source"] !== "live" ||
+        selected?.["id"] !== model.modelID || selected["providerID"] !== model.providerID || (variant !== undefined && variant !== "default") ||
+        throughSeq === null || !Number.isSafeInteger(throughSeq) || throughSeq < 0 || !Array.isArray(parts)) return false;
+
+    const rows = parts.map(record);
+    if (rows.some((part) => part === null || (part["slot"] !== "system" && part["slot"] !== "tools" && part["slot"] !== "messages"))) return false;
+    const toolParts = rows.filter((part) => part?.["slot"] === "tools");
+    const toolPart = toolParts[0];
+    if (toolParts.length !== 1 || toolPart?.["role"] !== "tools" || toolPart["wire"] !== "tools.definitions[]" ||
+        typeof toolPart["text"] !== "string") return false;
+    try {
+      const definitions: unknown = JSON.parse(toolPart["text"]);
+      if (!Array.isArray(definitions) || !hasExactOpencodeNativeCatalog(definitions.map((item: unknown) => record(item)?.["name"]))) return false;
+    } catch {
+      return false;
+    }
+    if (call === undefined) return true;
+    return throughSeq > 0 && rows.filter((part) => {
+      const ref = record(part?.["ref"]);
+      return part?.["slot"] === "messages" && part["role"] === "assistant" &&
+        ref?.["kind"] === "part" && ref["messageID"] === call.messageId &&
+        ref["partID"] === call.toolCallId && ref["toolName"] === call.tool;
+    }).length === 1;
   }
 
   override async providers(): Promise<ProviderResult> {
@@ -308,6 +368,9 @@ export class OpenCodeV2Api extends OpenCodeApi {
     // response or answer still has to pass the session and call-ID checks.
     const description = await this.client.requestJson(OPENAPI_ROUTE, { timeoutMs: 1500 });
     const schema = description.ok ? openApiDocument(description.body) : null;
+    if (this.#allowNativeWrite && !await this.nativeToolPluginDisabled()) {
+      return notSent("OpenCode 未能确认原生编辑的内置工具插件已停用");
+    }
     if (this.#allowNativeWrite && permissionReplyField(schema) === null) {
       return notSent("OpenCode 原生验收缺少明确的权限回复 schema");
     }
@@ -344,6 +407,12 @@ export class OpenCodeV2Api extends OpenCodeApi {
   }
 
   private async submit(sessionId: string, input: PromptInput, resume: boolean, timeoutMs?: number): Promise<PromptResult> {
+    if (this.#allowNativeWrite && !await this.nativeToolPluginDisabled()) {
+      return notSent("OpenCode 原生编辑的内置工具插件状态未确认，未提交消息");
+    }
+    if (this.#allowNativeWrite && !await this.hasNativeToolCatalog(sessionId, input)) {
+      return notSent("OpenCode 当前模型的原生编辑工具目录未确认，未提交消息");
+    }
     const result = await this.client.requestJson(`${pathFor(sessionId)}/prompt`, {
       method: "POST",
       write: true,
@@ -468,6 +537,7 @@ export class OpenCodeV2Api extends OpenCodeApi {
     if (field === null) return notSent("OpenCode 未提供可确认的权限回复 schema；应停止轮次");
     if (reply === "once") {
       try {
+        if (!await this.nativeToolPluginDisabled()) return notSent("OpenCode 原生编辑的内置工具插件状态未确认");
         const commit = await prepareOnce?.();
         if (commit?.() !== true) return notSent("OpenCode 原生写入未通过发放前复核");
       } catch {

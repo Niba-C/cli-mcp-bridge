@@ -44,6 +44,7 @@ export interface ApprovalContext {
     readonly steeringIds?: ReadonlySet<string>;
     readonly isStopping: () => boolean;
     readonly hasQualifiedRuntime?: () => boolean;
+    readonly verifyNativeToolCatalog: (validation: NativeWriteValidation) => Promise<boolean>;
   };
 }
 
@@ -296,8 +297,10 @@ export class ApprovalCoordinator {
       prepareOnce = async () => {
         if (strict.isStopping() || now() >= expiresAtMs || sink.authorizeNativeWrite === undefined ||
             sink.confirmNativeWrite === undefined) return null;
-        const [messages, permissions] = await Promise.all([api.messages(context.sessionId), api.permissions()]);
-        if (strict.isStopping() || now() >= expiresAtMs) return null;
+        const [messages, permissions, catalog] = await Promise.all([
+          api.messages(context.sessionId), api.permissions(), strict.verifyNativeToolCatalog(native.nativeWrite),
+        ]);
+        if (catalog !== true || strict.isStopping() || now() >= expiresAtMs) return null;
         const candidates = permissions.ok ? permissions.value.requests.filter((item) => item.id === request.id) : [];
         const latest = candidates[0];
         if (!messages.ok || candidates.length !== 1 || latest === undefined || latest.sessionId !== request.sessionId ||

@@ -19,6 +19,7 @@ import { join } from "node:path";
 import type { ProductLimits } from "../contracts/config.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
 import type { ArtifactId, OperationId, PrincipalId, RunId, WorkspaceId } from "../contracts/ids.ts";
+import { assertRelativeTargetPath } from "../contracts/operation.ts";
 import { sliceByCodePoints, type TextPage } from "../contracts/paging.ts";
 import type { Artifact, ArtifactMeta } from "../contracts/artifacts.ts";
 import type { Principal } from "../contracts/common.ts";
@@ -31,6 +32,7 @@ import {
 } from "../core/workspace-patch.ts";
 import { WorkspaceWriteLedger } from "./workspace-write-ledger.ts";
 import { canonicalCopyRoot } from "./workspace-write-manifest.ts";
+import { isWorkspaceCopySkippedDirectory, isWorkspaceCopySkippedFile } from "./workspacemgr.ts";
 
 const MAX_WALK_FILES = 10_000;
 const MAX_WALK_BYTES = 256 * 1024 * 1024;
@@ -97,6 +99,19 @@ function walkFiles(root: string, rootIdentity: string, textBudget: number, basel
         return;
       }
       const relative = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
+      const protectedEntry = entry.isDirectory()
+        ? isWorkspaceCopySkippedDirectory(entry.name)
+        : isWorkspaceCopySkippedFile(entry.name);
+      if (protectedEntry) {
+        otherEntries.set(relative, "special");
+        continue;
+      }
+      try {
+        assertRelativeTargetPath(relative);
+      } catch {
+        otherEntries.set(relative, "special");
+        continue;
+      }
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         otherEntries.set(relative, "directory");
@@ -437,7 +452,8 @@ export class ArtifactManager {
     }
     const baseline = captured.snapshot;
     const current = walkFiles(
-      captured.root, captured.rootIdentity, state === "completed" ? this.limits.artifactBytesPerRun : 0, baseline,
+      captured.root, captured.rootIdentity,
+      state === "completed" && verified.ok ? this.limits.artifactBytesPerRun : 0, baseline,
     );
     const added: string[] = [];
     const modified: string[] = [];
@@ -458,7 +474,8 @@ export class ArtifactManager {
     for (const path of [...added].sort()) lines.push(`A ${path}`);
     for (const path of [...modified].sort()) lines.push(`M ${path}`);
     for (const path of [...removed].sort()) lines.push(`D ${path}`);
-    if (added.length === 0 && modified.length === 0 && removed.length === 0) {
+    if (verified.ok && !baseline.truncated && !current.truncated &&
+        added.length === 0 && modified.length === 0 && removed.length === 0) {
       lines.push("no file changes");
     }
     let patch: { readonly content: string; readonly files: readonly WorkspacePatchTarget[] } | null = null;

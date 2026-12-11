@@ -124,6 +124,9 @@ test("OpenCode 2.x once is bound to the exact file diff, call and current baseli
     baseUrl: "http://fake-opencode.invalid", authorization: "offline-test",
     fetchImpl: async (url, init) => {
       const endpoint = new URL(String(url)).pathname;
+      if (endpoint === "/api/plugin") {
+        return Response.json({ data: [{ id: "fixture.provider", state: { status: "active" } }] });
+      }
       if (endpoint === "/openapi.json") {
         const path = "/api/session/{sessionID}/permission/{requestID}/reply";
         return Response.json({ openapi: "3.1.0", paths: { [path]: { post: {
@@ -154,6 +157,7 @@ test("OpenCode 2.x once is bound to the exact file diff, call and current baseli
   const strict = {
     protocol: "v2" as const, allowNativeWrite: true, attemptId: "att_test", serverEpoch: 1, workspaceRoot: root,
     assistants: transcript.value.messages, userMessageId: USER, isStopping: () => false,
+    verifyNativeToolCatalog: async () => true,
   };
   const context: ApprovalContext = {
     runId: newId("run", "00000000-0000-4000-8000-0000000000a1"),

@@ -199,5 +199,67 @@ test("HTTP 200 HTML does not start a native-write session", async () => {
     { headers: { "content-type": "text/html" } }), "fixture", true);
   const result = await api.createSession({ title: "fixture", permission: [], providerID: "fixture", modelID: "local-write" });
   assert.equal(result.ok, false);
-  assert.deepEqual(requests, [{ method: "GET", path: "/openapi.json", body: null }]);
+  assert.ok(requests.some(({ method, path }) => method === "GET" && path === "/openapi.json"));
+  assert.ok(requests.every(({ method }) => method === "GET"));
+});
+
+const nativeContextRoute = "/api/experimental/session/ses_fixture/context/raw?includePrompt=true";
+const permittedToolNames = ["edit", "glob", "grep", "question", "read", "write"];
+const nativeCall = { messageId: "msg_current", toolCallId: "call_current", tool: "write" } as const;
+
+function catalog(names: readonly string[] = permittedToolNames): object {
+  return {
+    slot: "tools", role: "tools", wire: "tools.definitions[]",
+    text: JSON.stringify(names.map((name) => ({ name, description: "fixture", inputSchema: {} }))),
+  };
+}
+
+test("V2 native prompt requires a disabled tool plugin and an exact live catalog for the selected model", async () => {
+  const currentContext = { sessionID: sessionId, source: "live", throughSeq: 0, model, parts: [catalog()] };
+  const variants = [
+    {},
+    { context: { ...currentContext, source: "estimated" } },
+    { context: { ...currentContext, sessionID: "ses_other" } },
+    { context: { ...currentContext, model: { ...model, id: "different-model" } } },
+    { context: { ...currentContext, model: { ...model, variant: "different-variant" } } },
+    { context: { ...currentContext, parts: [catalog(), null] } },
+    { context: { ...currentContext, parts: [catalog(["edit", "glob", "grep", "question", "read", "patch"])] } },
+    { context: { ...currentContext, parts: [catalog([...permittedToolNames, "opencode_worktree_remove"])] } },
+    { context: { ...currentContext, parts: [catalog([...permittedToolNames.slice(0, -1), "read"])] } },
+    { plugin: "opencode.tools" },
+    { context: null },
+  ];
+  for (const [index, variant] of variants.entries()) {
+    const { api, requests } = setup(({ path }) => {
+      if (path.endsWith("/model")) return noContent();
+      if (path === "/api/plugin") return json({ data: [{ id: variant.plugin ?? "fixture.provider", state: { status: "active" } }] });
+      if (path === nativeContextRoute) return variant.context === null ? new Response(null, { status: 404 }) :
+        json({ data: variant.context ?? currentContext });
+      return json({ data: {
+        id: prompt.messageID, sessionID: sessionId, type: "user", delivery: "steer", payload: { text: prompt.text },
+      } });
+    }, "2.4.6", true);
+    const result = await api.promptAsync(sessionId, prompt);
+    assert.equal(result.ok, index === 0);
+    if (!result.ok) assert.equal(result.kind, "not_sent");
+    const promptPosts = requests.filter(({ method, path }) => method === "POST" && path.endsWith("/prompt"));
+    assert.equal(promptPosts.length, index === 0 ? 1 : 0);
+    if (index === 0) assert.deepEqual(requests.map(({ path }) => path), [
+      sessionPath + "/model", "/api/plugin", nativeContextRoute, sessionPath + "/prompt",
+    ]);
+  }
+});
+
+test("V2 catalog proof for permission once includes the exact live assistant tool call", async () => {
+  const part = { slot: "messages", role: "assistant",
+    ref: { kind: "part", messageID: nativeCall.messageId, partID: nativeCall.toolCallId, toolName: nativeCall.tool } };
+  const data = { sessionID: sessionId, source: "live", throughSeq: 5, model: { ...model, variant: "default" }, parts: [catalog(), part] };
+  const { api } = setup(({ path }) => {
+    assert.equal(path, nativeContextRoute);
+    return json({ data });
+  }, "2.4.6", true);
+  assert.equal(await api.hasNativeToolCatalog(sessionId, prompt, nativeCall), true);
+  assert.equal(await api.hasNativeToolCatalog(sessionId, prompt, { ...nativeCall, messageId: "msg_old" }), false);
+  assert.equal(await api.hasNativeToolCatalog(sessionId, prompt, { ...nativeCall, toolCallId: "call_old" }), false);
+  assert.equal(await api.hasNativeToolCatalog(sessionId, prompt, { ...nativeCall, tool: "edit" }), false);
 });

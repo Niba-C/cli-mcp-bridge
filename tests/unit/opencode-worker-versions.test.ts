@@ -64,6 +64,7 @@ test("OpenCode V2 只在明确开启受控 edit 时请求单次文件审批", ()
     version: "2.4.3",
   } as const;
   const enabled = buildControlledConfig({ ...common, strictNativeWriteApprovals: true, allowNativeWrite: true });
+  assert.deepEqual(enabled["plugins"], ["-opencode.tools"]);
   const rules = enabled["permissions"] as Array<{ action: string; resource: string; effect: string }>;
   assert.deepEqual(rules.filter(({ effect }) => effect === "ask"), [
     { action: "edit", resource: "*", effect: "ask" },
@@ -74,7 +75,9 @@ test("OpenCode V2 只在明确开启受控 edit 时请求单次文件审批", ()
     { ...common, allowNativeWrite: true },
     { ...common, policyProfile: "review", strictNativeWriteApprovals: true, allowNativeWrite: true },
   ] as const) {
-    assert.ok(!(buildControlledConfig(input)["permissions"] as typeof rules).some(({ effect }) => effect === "ask"));
+    const disabled = buildControlledConfig(input);
+    assert.equal(disabled["plugins"], undefined);
+    assert.ok(!(disabled["permissions"] as typeof rules).some(({ effect }) => effect === "ask"));
   }
 });
 

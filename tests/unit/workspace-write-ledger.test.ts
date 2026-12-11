@@ -104,6 +104,8 @@ test("ordered receipts link two writes to one file and a separate added file", (
   assert.equal(fx.store.workspaceWrites.getNative(run.attemptId, first.toolCallId)?.state, "pending");
   writeFileSync(join(fx.copy, "seed.txt"), AFTER);
   assert.equal(fx.ledger.finishNative({ ...first, outcome: "completed" }).ok, true);
+  assert.equal(fx.ledger.finishNative({ ...first, outcome: "completed" }).ok, true);
+  assert.equal(fx.store.workspaceWrites.listWrites(run.runId).length, 1);
 
   const final = AFTER + "最后一行\n";
   const second = fx.native(run, "call-2", { path: "seed.txt", before: hash(AFTER), after: hash(final) });
@@ -220,8 +222,19 @@ for (const state of ["before-grant", "pending-with-unchanged-bytes", "partial", 
       if (actual !== SEED) writeFileSync(join(fx.copy, "seed.txt"), actual);
     }
 
+    const stillPending = fx.store.createApproval({
+      runId: run.runId, attemptId: run.attemptId, serverEpoch: fx.serverEpoch, requestKind: "sandbox_write",
+      toolName: "write", toolCallId: "decision-before-restart", argumentsText: "bounded summary",
+      targetPaths: ["seed.txt"], payloadHash: hash("pending-approval"), policyVersion: "test-write-v1", expiresAt: DEADLINE,
+    });
     fx.reopen();
     fx.store.recoverPendingRuns();
+    fx.store.cancelPendingApprovalsOnRestart();
+    assert.equal(fx.store.runs.require(run.runId).state, "unknown");
+    assert.equal(fx.store.workspaces.require(fx.workspace.workspaceId).generation, fx.workspace.generation);
+    assert.equal(fx.store.approvals.require(stillPending.approvalId).state, "cancelled");
+    assert.throws(() => fx.store.recordLocalApprovalDecision(stillPending.approvalId, "allow_once"),
+      (error) => error instanceof ZBridgeError && error.code === "APPROVAL_EXPIRED");
     fx.ledger.recoverPending(false);
     assert.equal(fx.store.workspaceWrites.getRun(run.runId)?.settledAt, null);
     const pending = fx.store.workspaceWrites.getNative(run.attemptId, input.toolCallId);
@@ -236,10 +249,60 @@ for (const state of ["before-grant", "pending-with-unchanged-bytes", "partial", 
     } else {
       assert.deepEqual(fx.ledger.finishRun(run.runId), { ok: false, reason: "write_receipt_missing" });
       assert.throws(() => fx.ledger.assertReady(fx.workspace), blocked("write_receipt_lost"));
+      assert.deepEqual(fx.ledger.finishNative({ ...input, outcome: "completed" }), { ok: false, reason: "write_receipt_unknown" });
+      const next = fx.start({ capture: false, dispatch: false });
+      assert.throws(() => fx.ledger.beginRun(next.runId), blocked("write_receipt_lost"));
+      assert.equal(fx.store.dispatches.findByRun(next.runId), null);
       assert.equal(fx.store.workspaceWrites.listWrites(run.runId).length, 1);
     }
   });
 }
+
+test("transport loss holds a durable permission and rejects queued writes, late completion and prior handoff", (t) => {
+  const fx = caseFixture(t);
+  const previousRun = fx.start();
+  const previousChange = { path: "previous.txt", before: null, after: hash("previous\n") };
+  const previousInput = fx.native(previousRun, "previous", previousChange);
+  fx.ledger.beginNative(previousInput);
+  writeFileSync(join(fx.copy, "previous.txt"), "previous\n");
+  assert.equal(fx.ledger.finishNative({ ...previousInput, outcome: "completed" }).ok, true);
+  assert.deepEqual(fx.complete(previousRun.runId), { ok: true, files: [previousChange] });
+  const artifact = fx.store.addArtifact({
+    runId: previousRun.runId, ownerId: PRINCIPAL_ID, sha256: sha256Hex("previous patch"), bytes: 14,
+    mediaType: "text/plain; charset=utf-8", internalPath: "previous.txt", provenance: "daemon_capture", label: "workspace-patch",
+  });
+  fx.ledger.bindArtifact(artifact, [previousChange]);
+  assert.deepEqual(fx.ledger.handoff(artifact).files, [previousChange]);
+
+  const run = fx.start();
+  const change = { path: "seed.txt", before: hash(SEED), after: hash(AFTER) };
+  const allowed = fx.native(run, "authorized", change);
+  fx.ledger.beginNative(allowed);
+  const queued = fx.native(run, "queued", { path: "queued.txt", before: null, after: hash("queued\n") });
+  assert.throws(() => fx.ledger.beginNative(queued), blocked("write_receipt_pending"));
+  writeFileSync(join(fx.copy, "seed.txt"), AFTER);
+  assert.deepEqual(fx.ledger.finishNative({ ...allowed, outcome: "unknown" }), { ok: false, reason: "write_receipt_unknown" });
+  fx.store.recordDispatchUnknown(run.attemptId);
+  assert.deepEqual(fx.ledger.finishRun(run.runId), { ok: false, reason: "write_receipt_missing" });
+  assert.throws(() => fx.ledger.handoff(artifact), blocked("write_receipt_unknown"));
+  assert.deepEqual(fx.ledger.finishNative({ ...allowed, outcome: "completed" }), { ok: false, reason: "write_receipt_unknown" });
+  assert.equal(fx.store.workspaceWrites.listWrites(run.runId).length, 1);
+  assert.equal(readFileSync(join(fx.copy, "seed.txt"), "utf8"), AFTER);
+  assert.equal(readFileSync(join(fx.source, "seed.txt"), "utf8"), SEED);
+});
+
+test("a completed receipt cannot supersede an already verified unsuccessful call", (t) => {
+  const fx = caseFixture(t);
+  const run = fx.start();
+  const input = fx.native(run, "contradictory", { path: "seed.txt", before: hash(SEED), after: hash(AFTER) });
+  fx.ledger.beginNative(input);
+  assert.deepEqual(fx.ledger.finishNative({ ...input, outcome: "failed" }), { ok: true, files: [] });
+  assert.deepEqual(fx.ledger.finishNative({ ...input, outcome: "failed" }), { ok: true, files: [] });
+  assert.deepEqual(fx.ledger.finishNative({ ...input, outcome: "completed" }), { ok: false, reason: "write_receipt_conflict" });
+  assert.equal(fx.store.workspaceWrites.getNative(run.attemptId, input.toolCallId)?.state, "failed");
+  assert.deepEqual(fx.complete(run.runId), { ok: false, reason: "write_receipt_conflict" });
+  assert.throws(() => fx.ledger.assertReady(fx.workspace), blocked("write_receipt_conflict"));
+});
 
 test("legacy baseline requires an unchanged copy and no historical possible write", (t) => {
   const clean = caseFixture(t, true);

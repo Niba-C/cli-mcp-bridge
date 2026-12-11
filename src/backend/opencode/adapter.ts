@@ -320,11 +320,16 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
     });
     this.worker = worker;
     this.api = this.protocol === "v2"
-      ? new OpenCodeV2Api(httpClient, started.version, this.options.allowNativeWrite === true, started.pid)
+      ? new OpenCodeV2Api(httpClient, started.version, this.options.allowNativeWrite === true, started.pid, this.options.workspaceRoot)
       : new OpenCodeApi(httpClient);
     this.serverEpoch = epoch;
     try {
       await this.verifyRegisteredProviders();
+      if (this.options.allowNativeWrite === true &&
+          (!(this.api instanceof OpenCodeV2Api) || !await this.api.nativeToolPluginDisabled())) {
+        throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode 未能确认原生编辑的内置工具插件已停用",
+          { details: { reason: "opencode_native_tool_plugin_unverified" } });
+      }
       this.options.onServerStarted?.(started);
     } catch (error) {
       // 启动校验失败也必须清理自身资源，不能留下一个「看起来就绪」的 worker。
@@ -847,7 +852,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
           await this.abortAndReclaim(sessionId, "dispatch accepted but persistence failed");
           throw postSendFailure("受理后无法持久化发送证据", error);
         }
-      } else if (prompt.kind === "rejected") {
+      } else if (prompt.kind === "rejected" || prompt.kind === "not_sent") {
         requestOutcome = "rejected";
         try {
           await spec.onDispatch?.onRejected?.();
@@ -1120,6 +1125,8 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
                       steeringIds: active.steeringIds,
                       isStopping: () => active.stopping,
                       hasQualifiedRuntime: () => this.qualifiedNativeRuntime(),
+                      verifyNativeToolCatalog: (validation) => api instanceof OpenCodeV2Api
+                        ? api.hasNativeToolCatalog(sessionId, model, validation) : Promise.resolve(false),
                     },
                   }
                 : {}),

@@ -112,6 +112,8 @@ export interface DaemonOptions {
   readonly providerConfig?: unknown;
   /** **仅供离线测试**：用模拟服务子进程代替真实 `opencode serve`。 */
   readonly testBackendCommand?: { readonly fixturePath: string; readonly scenario: string };
+  /** 本机验收夹具的 loopback 模型端口。仅供直接构造的合成测试 daemon。 */
+  readonly testOpenCodeModelPort?: number;
   /**
    * **仅供离线测试**：SDK 后端（codebuddy/qoder）的 worker 注入 fake SDK 模块。
    * 生产路径未提供时对应后端不可选择（assertBackendSelectable 拒绝）。
@@ -1380,6 +1382,26 @@ export class Daemon {
     return handle;
   }
 
+  private openCodeFixtureModelPort(): number | undefined {
+    const port = this.options.testOpenCodeModelPort;
+    if (port === undefined) return undefined;
+    const config = this.opencodeConfig;
+    const providers = this.registeredProviderConfigs();
+    const fixture = providers["fixture"] as {
+      readonly npm?: unknown;
+      readonly options?: { readonly baseURL?: unknown; readonly apiKey?: unknown };
+    } | undefined;
+    if (!Number.isInteger(port) || port < 1024 || port > 65_535 || !this.isolation.enforced ||
+        this.options.testBackendCommand !== undefined || config?.protocol !== "v2" ||
+        this.options.config.workspaces.length !== 1 ||
+        this.modelGate?.defaultRef !== "fixture/local-stage1" || this.modelGate.allowed.length !== 1 ||
+        Object.keys(providers).length !== 1 || fixture?.npm !== "@ai-sdk/openai-compatible" ||
+        fixture.options?.baseURL !== `http://127.0.0.1:${port}/v1` || fixture.options.apiKey !== "fixture-only") {
+      throw new ZBridgeError("INVALID_ARGUMENT", "验收模型只允许隔离 OpenCode v2 和固定的本机合成供应商");
+    }
+    return port;
+  }
+
   private async ensureOpencodeRuntime(workspaceId: WorkspaceId, workspaceGeneration: number, editSessionId?: SessionId): Promise<RuntimeHandle> {
     const store = this.requireStore();
     const opencodeConfig = this.opencodeConfig;
@@ -1421,7 +1443,14 @@ export class Daemon {
     const allowNativeWrite = this.usesOpencodeV2 && editSessionId !== undefined &&
       sandboxProfile !== null && workspaceConfig?.nativeWritePreview === true;
     let sandboxReady = false;
-    if (allowNativeWrite) mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    if (allowNativeWrite) {
+      mkdirSync(runDir, { recursive: true, mode: 0o700 });
+      const fixturePort = this.openCodeFixtureModelPort();
+      if (sandboxProfile !== null && fixturePort !== undefined) {
+        // Replace the fixture worker's general outbound policy with its single synthetic model destination.
+        appendFileSync(sandboxProfile, `(deny network-outbound)\n(allow network-outbound (remote ip "localhost:${fixturePort}"))\n`);
+      }
+    }
     const nativeQualification = allowNativeWrite && sandboxProfile !== null
       ? OpenCodeNativeQualification.forRuntime(executable, workspace.copyRoot, runDir, sandboxProfile, this.opencodeNativeEvidence)
       : undefined;
