@@ -24,7 +24,7 @@ import type {
   TurnSpec,
 } from "../../contracts/backend.ts";
 import type { SessionSpec } from "../../contracts/backend.ts";
-import { CODEBUDDY_SDK_VERSION } from "../../contracts/version.ts";
+import { resolveCodebuddySystemSdk } from "./system-sdk.ts";
 import { isProcessAlive, ownedProcesses, processIdentity, readProcessTable } from "../../core/proc.ts";
 import { wrapWithSandbox } from "../../core/seatbelt.ts";
 import { sandboxTempDir, scrubWorkerEnv } from "../sdk-env.ts";
@@ -70,10 +70,13 @@ export interface CodebuddyAdapterOptions {
   readonly sandboxProfile?: string | null;
   /** 严格原生文本写入试验入口，仅供隔离的 edit 会话使用。 */
   readonly strictNativeWriteApprovals?: boolean;
+  /** Live qualification only. No configuration or daemon path enables this candidate. */
+  readonly nativeWriteContractProbe?: boolean;
   readonly allowNativeWrite?: boolean;
   readonly allowNativeDelete?: boolean;
   readonly allowAutomaticApproval?: boolean;
   readonly manageReviewReads?: () => boolean;
+  readonly controlledPatch?: boolean;
   readonly serverEpoch: number;
   /** 测试注入：worker 的 --sdk-module（默认真实 SDK 包名）。 */
   readonly sdkModuleId?: string;
@@ -129,9 +132,19 @@ export class CodebuddyAdapter implements ManagedAdapter {
   private readonly policy: CbPolicyWire;
 
   constructor(options: CodebuddyAdapterOptions) {
+    if (options.controlledPatch === true && (!options.sandboxProfile?.trim() ||
+      (options.approvalMode ?? "operator") !== "operator" || options.strictNativeWriteApprovals === true ||
+      options.allowNativeWrite === true || options.allowNativeDelete === true)) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 受控补丁要求独立隔离、operator 和只读工具");
+    }
     if (options.strictNativeWriteApprovals === true &&
       (!options.sandboxProfile?.trim() || (options.approvalMode ?? "operator") !== "operator")) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生写入预览要求执行隔离及 operator 审批");
+    }
+    if (options.nativeWriteContractProbe === true &&
+        (options.strictNativeWriteApprovals !== true || options.allowNativeWrite !== true ||
+         options.allowNativeDelete === true || options.sdkModuleId === undefined)) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 新版原生写入验收要求严格写入策略及显式 SDK");
     }
     this.options = options;
     if (options.allowNativeDelete === true && options.strictNativeWriteApprovals !== true) {
@@ -176,7 +189,8 @@ export class CodebuddyAdapter implements ManagedAdapter {
       policyProfile: this.options.strictNativeWriteApprovals === true ? "edit" : "review",
       runDirRef: "codebuddy-sdk-worker",
       versions: {
-        adapter: { support: "supported", verifiedAt: null, evidenceRef: null, version: CODEBUDDY_SDK_VERSION },
+        adapter: { support: "supported", verifiedAt: null, evidenceRef: null,
+          version: null },
         backendServer: { support: "unknown", verifiedAt: null, evidenceRef: null, version: this.cliVersionObserved },
         apiSchema: { support: "unknown", verifiedAt: null, evidenceRef: null, version: null, sourceRef: null },
       },
@@ -202,6 +216,9 @@ export class CodebuddyAdapter implements ManagedAdapter {
   }
 
   async createSession(spec: SessionSpec): Promise<BackendSessionRef> {
+    if (this.options.controlledPatch === true && (spec.profile !== "review" || spec.policyProfile !== "review")) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 受控补丁使用 review 会话");
+    }
     if (this.options.strictNativeWriteApprovals === true && (spec.profile !== "edit" || spec.policyProfile !== "edit")) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生写入预览仅支持 edit 会话");
     }
@@ -363,6 +380,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
   }
 
   private startWorker(): Promise<void> {
+    const sdkModule = this.options.sdkModuleId ?? resolveCodebuddySystemSdk(this.options.executable);
     const workerArgs = [
       WORKER_ENTRY,
       "--executable",
@@ -374,9 +392,11 @@ export class CodebuddyAdapter implements ManagedAdapter {
       "--cwd",
       this.options.workspaceRoot,
       ...(this.options.strictNativeWriteApprovals === true ? ["--strict-native-write-approvals"] : []),
-      ...(this.options.allowNativeWrite === false ? ["--no-native-write"] : []),
+      ...(this.options.controlledPatch === true ? ["--controlled-patch"] : []),
+      ...(this.options.nativeWriteContractProbe === true ? ["--native-write-contract-probe"] : []),
+      ...(this.options.controlledPatch === true || this.options.allowNativeWrite === false ? ["--no-native-write"] : []),
       ...(this.options.allowNativeDelete === true ? ["--native-delete-preview"] : []),
-      ...(this.options.sdkModuleId === undefined ? [] : ["--sdk-module", this.options.sdkModuleId]),
+      "--sdk-module", sdkModule,
     ];
     // OC-10-05：有 profile 就把整棵 worker 树（worker → CLI → 工具子进程）包进 Seatbelt。
     const target =
@@ -395,7 +415,6 @@ export class CodebuddyAdapter implements ManagedAdapter {
         // 交给 worker → CLI → 工具子进程；只剔除敏感命名，不做白名单（会漏项）。
         env: {
           ...scrubWorkerEnv(process.env),
-          QODER_SKIP_DOWNLOAD: "1",
           // 沙箱内 TMPDIR 必须是本会话可写根（全局 TMPDIR 已不放行）。
           ...(this.options.sandboxProfile === undefined || this.options.sandboxProfile === null
             ? {}

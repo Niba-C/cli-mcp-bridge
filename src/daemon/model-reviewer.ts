@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveCodebuddySystemSdk } from "../backend/codebuddy/system-sdk.ts";
 import { sandboxTempDir, scrubWorkerEnv } from "../backend/sdk-env.ts";
 import type { ReviewDescriptor, ReviewResult } from "../contracts/model-review.ts";
 import { buildWorkerIsolationPolicy, wrapWithSandbox, writeIsolationProfile } from "../core/seatbelt.ts";
@@ -18,6 +19,7 @@ interface ReviewerOptions {
   readonly timeoutMs: number;
   readonly dataRoot: string;
   readonly protectedRoots: readonly string[];
+  readonly sdkModule?: string | undefined;
   readonly testSdkModule?: string;
 }
 
@@ -67,7 +69,7 @@ export class CodebuddyApprovalReviewer implements ApprovalReviewer {
       const command = wrapWithSandbox(profile, {
         executable: process.execPath,
         args: [WORKER, this.options.executable, this.model, state,
-          ...(this.options.testSdkModule === undefined ? [] : [this.options.testSdkModule])],
+          this.options.testSdkModule ?? resolveCodebuddySystemSdk(this.options.executable, this.options.sdkModule)],
       });
       const child = spawn(command.executable, command.args, { cwd, env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
       return await new Promise<ReviewResult>((resolve) => {

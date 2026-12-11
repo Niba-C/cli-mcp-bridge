@@ -1,3 +1,4 @@
+import type { OpenCodeNativeQualification } from "./native-qualification.ts";
 /**
  * OpenCode 1.18.32 HTTP adapter（技术规格 §5～§7）。
  *
@@ -54,7 +55,6 @@ import {
   opencodeToolKey,
   lastAssistantFields,
   newUserMessageId,
-  opencodeV2HasForms,
   type Attribution,
   type OpencodeMessage,
   type SessionStatusKind,
@@ -64,7 +64,7 @@ import { TextTracker } from "./text-tracker.ts";
 import { collectAnswers, type NativeQuestionRequest } from "./questions.ts";
 import {
   OpenCodeWorker,
-  serveCommandForVersion,
+  serveCommandForProtocol,
   type ProcessTableRead,
   type WorkerCommand,
   type WorkerSpawnInfo,
@@ -85,6 +85,7 @@ export interface OpenCodeAdapterOptions {
   /** OC-10-06：原生文件工具必须经单次审批。 */
   readonly strictNativeWriteApprovals?: boolean;
   readonly allowNativeWrite?: boolean;
+  readonly nativeQualification?: OpenCodeNativeQualification;
   /** Single text file deletion through apply_patch or the restricted Bash executor. */
   readonly allowNativeDelete?: boolean;
   /** 已过滤到登记供应商的配置（providerID → OpenCode 配置对象）；不读取用户全局配置。 */
@@ -93,6 +94,7 @@ export interface OpenCodeAdapterOptions {
   readonly modelProfiles: Readonly<Record<string, ModelSelection>>;
   readonly policyProfile: BackendPolicyProfile;
   readonly pinnedVersion?: string;
+  readonly protocol?: "v1" | "v2";
   /** worker 代际；由 store 的 beginServerInstance 分配，离线测试可省略。 */
   readonly serverEpoch?: number;
   readonly startupTimeoutMs?: number;
@@ -198,7 +200,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
   private readonly warnings: string[] = [];
   private worker: OpenCodeWorker | null = null;
   private api: OpenCodeApi | null = null;
-  private startPromise: Promise<void> | null = null;
+  private startPromise: Promise<WorkerStartResult> | null = null;
   private serverEpoch: number | null = null;
   private active: ActiveTurn | null = null;
   /** 启动时观测到的供应商摘要；每轮派发前用它核对选定模型的可用性。 */
@@ -209,7 +211,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
 
   constructor(options: OpenCodeAdapterOptions) {
     this.version = options.pinnedVersion ?? OPENCODE_PINNED_VERSION;
-    const protocol = opencodeProtocol(this.version);
+    const protocol = options.protocol ?? opencodeProtocol(this.version);
     if (protocol === null) throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "OpenCode 配置版本不受支持");
     this.protocol = protocol;
     if (protocol === "v2" && options.allowNativeDelete === true) {
@@ -261,10 +263,10 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
 
   private command(): WorkerCommand {
     if (this.options.testCommand !== undefined) return this.options.testCommand;
-    return serveCommandForVersion(this.options.executable, this.version);
+    return serveCommandForProtocol(this.options.executable, this.protocol);
   }
 
-  private async startWorker(epoch: number): Promise<void> {
+  private async startWorker(epoch: number): Promise<WorkerStartResult> {
     const worker = new OpenCodeWorker({
       command: this.command(),
       runDir: this.options.runDir,
@@ -275,8 +277,11 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
       policyProfile: this.options.policyProfile,
       strictNativeWriteApprovals: this.options.strictNativeWriteApprovals ?? false,
       allowNativeWrite: this.options.allowNativeWrite === true,
+      ...(this.options.nativeQualification ? { nativeQualification: this.options.nativeQualification } : {}),
       deleteShell: this.deleteShell,
       pinnedVersion: this.version,
+      ...(this.options.protocol === undefined ? {} : { protocol: this.options.protocol }),
+      ...(this.options.fetchImpl === undefined ? {} : { fetchImpl: this.options.fetchImpl }),
       ...(this.options.sandboxProfile === undefined ? {} : { sandboxProfile: this.options.sandboxProfile }),
       ...(this.options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: this.options.startupTimeoutMs }),
       ...(this.options.stopGraceMs === undefined ? {} : { stopGraceMs: this.options.stopGraceMs }),
@@ -302,11 +307,12 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
     });
     this.worker = worker;
     this.api = this.protocol === "v2"
-      ? new OpenCodeV2Api(httpClient, this.version, this.options.allowNativeWrite === true)
+      ? new OpenCodeV2Api(httpClient, started.version, this.options.allowNativeWrite === true, started.pid)
       : new OpenCodeApi(httpClient);
     this.serverEpoch = epoch;
     try {
       await this.verifyRegisteredProviders();
+      this.options.onServerStarted?.(started);
     } catch (error) {
       // 启动校验失败也必须清理自身资源，不能留下一个「看起来就绪」的 worker。
       await worker.stop("SIGKILL", 2_000).catch(() => undefined);
@@ -317,8 +323,8 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
     // 「就绪」= 前端起来 + 供应商集合核对通过。放在校验之后，避免把
     // 「刚起来就被自己回滚」的启动当成隔离证据（OC-10-05 状态口径）。
     this.observedVersion = started.version;
-    this.options.onServerStarted?.(started);
     this.log(`worker ready epoch=${epoch} pid=${started.pid}`);
+    return started;
   }
 
   /**
@@ -334,8 +340,8 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
     for (;;) {
       const providers = await api.providers();
       if (!providers.ok) {
-        throw new ZBridgeError("BACKEND_UNAVAILABLE", "无法读取供应商列表，不能证明只启用了登记供应商", {
-          details: { reason: providers.message },
+        throw new ZBridgeError(providers.status === 200 ? "BACKEND_PROTOCOL_MISMATCH" : "BACKEND_UNAVAILABLE", "无法读取供应商列表，不能证明只启用了登记供应商", {
+          details: { reason: providers.message, status: providers.status },
         });
       }
       const foreignConnected = providers.value.connected.filter((id) => !registered.has(id));
@@ -392,16 +398,16 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
 
   private async ensureStarted(): Promise<void> {
     if (this.closed) throw new ZBridgeError("BACKEND_UNAVAILABLE", "adapter 已关闭");
+    if (this.startPromise !== null) {
+      await this.startPromise;
+      return;
+    }
     if (this.worker !== null) {
       if (this.worker.hasExited) {
         throw new ZBridgeError("EPOCH_MISMATCH", "worker 已退出；必须用新的 serverEpoch 重启，不能复用旧代际", {
           details: { serverEpoch: this.serverEpoch },
         });
       }
-      return;
-    }
-    if (this.startPromise !== null) {
-      await this.startPromise;
       return;
     }
     const epoch = this.serverEpoch;
@@ -436,14 +442,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
     }
     this.worker = null;
     this.api = null;
-    await this.startWorker(epoch);
-    const worker = this.worker as OpenCodeWorker | null;
-    return {
-      baseUrl: worker?.url ?? "",
-      pid: worker?.pid ?? 0,
-      processGroupId: worker?.pid ?? 0,
-      version: this.version,
-    };
+    return this.startWorker(epoch);
   }
 
   private requireApi(): OpenCodeApi {
@@ -481,7 +480,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
     const health = await api.health();
     const version = health.ok ? health.version : null;
     const probedAt = new Date(this.now()).toISOString();
-    const healthPath = this.protocol === "v1" ? "/global/health" : this.version.startsWith("2.0.") ? "/api/health" : "/api/info";
+    const healthPath = health.ok ? health.route ?? "/global/health" : null;
     const observed = { support: "supported" as const, verifiedAt: probedAt, evidenceRef: `opencode:GET ${healthPath}` };
     /** 有实现、但本次未逐项验证：不带任何证据。 */
     const declared = (limitation: string) => ({
@@ -515,12 +514,12 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
           evidenceRef: null,
           version: this.protocol === "v1" ? "1.0.0" : null,
           sourceRef: this.protocol === "v1" ? "evidence/opencode/2026-10-23/live-2026-10-23T06-40-37-773Z/openapi.json"
-            : `https://github.com/anomalyco/opencode/tree/v${this.version}/packages/protocol`,
+            : `https://github.com/anomalyco/opencode/tree/v${this.observedVersion}/packages/protocol`,
         },
       },
       methods: {
         // 只有健康检查是本次真正调用过的。
-        health: observed,
+        health: health.ok ? observed : unknown(health.message),
         createSession: declared("实现存在；probe 不创建会话，未验证"),
         loadSession: declared("实现存在；probe 不读取会话，未验证"),
         execute: declared("实现存在；probe 不发起 turn，未验证"),
@@ -576,7 +575,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
       modelID: model.modelID,
     });
     if (!created.ok) {
-      throw new ZBridgeError("BACKEND_UNAVAILABLE", "创建后端会话失败", {
+      throw new ZBridgeError(created.status === 200 ? "BACKEND_PROTOCOL_MISMATCH" : "BACKEND_UNAVAILABLE", "创建后端会话失败", {
         details: { reason: created.message, status: created.status },
       });
     }
@@ -590,12 +589,13 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
     return {
       backendSessionId: created.sessionId,
       serverEpoch: epoch,
-      backendVersion: this.version,
+      backendVersion: this.observedVersion,
+      backendProtocol: this.protocol,
     };
   }
 
   async loadSession(ref: BackendSessionRef): Promise<BackendSessionRef> {
-    if (ref.backendVersion !== null && opencodeProtocol(ref.backendVersion) !== this.protocol) {
+    if (ref.backendProtocol !== this.protocol) {
       throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "OpenCode 会话所属协议与当前运行时不一致");
     }
     this.assertEpoch(ref.serverEpoch);
@@ -607,7 +607,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
         details: { reason: loaded.message, status: loaded.status },
       });
     }
-    return { ...ref, backendVersion: this.version };
+    return { ...ref, backendVersion: this.observedVersion, backendProtocol: this.protocol };
   }
 
   // ------------------------------------------------------------------ 执行
@@ -1067,7 +1067,20 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
             for (const request of permissions.value.requests) {
               if (request.sessionId !== sessionId) continue;
               const reply = await api.replyPermission(request.id, "reject", sessionId);
-              if (!reply.ok) warnings.push(`OpenCode V2 权限拒绝未确认：${reply.message}`);
+              if (!reply.ok) {
+                const stopped = await this.abortAndReclaim(sessionId, "unconfirmed native permission refusal");
+                mapped = { result: "refused", terminal: true, kind: "failed", stopReason: "refusal",
+                  rawFinish: fields.finish, errorName: fields.errorName };
+                return this.buildResult({
+                  active, mapped, requestOutcome, httpStatus, messageConfirmed: attribution.confirmed,
+                  stopCause: null, stopIntent: null, deadlineExpired: false, attribution, tracker, stream,
+                  warnings, progressEvents, sessionStatus, firstTextMs: tracker.firstTextMs, startedAtMs,
+                  errorOverride: stopped.workerExited
+                    ? { code: "BACKEND_PROTOCOL_MISMATCH", message: "OpenCode 权限回复协议未确认，已停止轮次" }
+                    : { code: "STOP_UNCONFIRMED", message: "OpenCode 权限回复未确认，且无法确认后端停止" },
+                  snapshotOk: true, forcedKind: stopped.workerExited ? "failed" : "unknown",
+                });
+              }
             }
           } else if (permissions.ok) {
             const context: ApprovalContext = {
@@ -1084,6 +1097,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
                       protocol: this.protocol,
                       workspaceRoot: this.options.workspaceRoot,
                       allowNativeWrite: this.options.allowNativeWrite,
+                      nativeWriteOnly: this.options.nativeQualification?.writeOnly === true,
                       allowNativeDelete: this.options.allowNativeDelete === true && opencodeModelUsesApplyPatch(model.modelID),
                       allowNativeCommandDelete: this.deleteShell && !opencodeModelUsesApplyPatch(model.modelID),
                       assistants: messages.ok ? attribution.assistants : [],
@@ -1630,7 +1644,6 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
     const hasText = attribution.assistants.some((message) => message.parts.some((part) =>
       part.type === "text" && part.text !== null && part.text.trim().length > 0 && !part.ignored && !part.synthetic));
     const finish = fields.finish === "stop" && !hasText ? null : fields.finish;
-    if (!opencodeV2HasForms(this.version)) return { ...fields, finish };
     const user = attribution.steering?.at(-1) ?? attribution.user;
     const idle = user?.v2IdleOutcome;
     if (idle === "failed") return { ...fields, errorName: fields.errorName ?? "BackendError", messageCompleted: true };

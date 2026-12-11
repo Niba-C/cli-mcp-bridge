@@ -19,7 +19,7 @@ test("OpenCode 版本选择保留 V1 命令并让 V2 使用独占 stdio 服务",
   }
 });
 
-test("OpenCode V2 用原生权限格式，保留读取与已支持的原生提问", () => {
+test("OpenCode V2 用原生权限格式，先保留已知读取工具", () => {
   const common = {
     providers: { deepseek: { options: { apiKey: "{env:DEEPSEEK_API_KEY}" } } },
     defaultModelRef: "deepseek/deepseek-chat",
@@ -32,14 +32,13 @@ test("OpenCode V2 用原生权限格式，保留读取与已支持的原生提�
     { action: "read", resource: "*", effect: "allow" },
     { action: "glob", resource: "*", effect: "allow" },
     { action: "grep", resource: "*", effect: "allow" },
-    { action: "question", resource: "*", effect: "allow" },
   ]);
   assert.equal(v2["permission"], undefined);
   assert.equal(v2["shell"], undefined);
   assert.equal(v2["formatter"], false);
   assert.deepEqual(v2["enabled_providers"], ["deepseek"]);
   const v20 = buildControlledConfig({ ...common, version: "2.0.0" });
-  assert.deepEqual(v20["permissions"], (v2["permissions"] as unknown[]).slice(0, 4));
+  assert.deepEqual(v20["permissions"], v2["permissions"]);
   assert.deepEqual(buildControlledConfig({ ...common, version: "2.0.4" })["permissions"], v2["permissions"]);
 });
 

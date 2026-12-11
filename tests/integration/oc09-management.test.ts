@@ -13,7 +13,6 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -141,7 +140,57 @@ async function stopQuietly(dataRoot: string): Promise<void> {
 
 // ---------------------------------------------------------------- C02/C05/C13/C14
 
-test("OpenCode 版本管理支持显式切换 V1/V2 并校验已锁定版本", async () => {
+test("status 只展示匹配当前 CLI 实际路径的最近探测版本", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "oc09-probe-status-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const current = join(root, "entry");
+  const first = join(root, "cli-a");
+  const second = join(root, "cli-b");
+  writeFileSync(first, "#!/bin/sh\necho 2.4.6\n", { mode: 0o700 });
+  writeFileSync(second, "#!/bin/sh\necho 2.4.7\n", { mode: 0o700 });
+  symlinkSync(first, current);
+  const config = join(root, "config.json");
+  const data = join(root, "data");
+  writeFileSync(config, JSON.stringify({
+    schemaVersion: 3, mode: "personal", defaultBackend: "opencode",
+    backends: { opencode: { adapter: "opencode-http", enabled: true, executable: current,
+      pinnedVersion: "2.4.3", modelProfiles: { default: { providerID: "fixture", modelID: "offline" } } } },
+    workspaces: [],
+  }));
+  const flags = ["--config", config, "--data-dir", data];
+  const backend = async () => {
+    const status = await callJson(["status", ...flags]);
+    assert.equal(status.exitCode, 0, status.output);
+    assert.equal(status.value["state"], "stopped");
+    const entries = status.value["backends"] as Record<string, unknown>[];
+    return entries.find(item => item["id"] === "opencode")!;
+  };
+  assert.equal((await backend())["recentProbeVersion"], undefined);
+  const probe = await callJson(["backends", "probe", "opencode", ...flags]);
+  assert.equal(probe.exitCode, 0, probe.output);
+  const stopped = await backend();
+  assert.equal(stopped["configuredVersion"], "2.4.3");
+  assert.equal(stopped["observedVersion"], null);
+  assert.equal(stopped["recentProbeVersion"], "2.4.6");
+
+  const cache = probe.value["cachePath"] as string;
+  const original = readFileSync(cache, "utf8");
+  const { executableRealpath, ...legacy } = JSON.parse(original);
+  writeFileSync(cache, JSON.stringify(legacy));
+  assert.equal((await backend())["recentProbeVersion"], undefined, "旧缓存无法证明符号链接当时的目标");
+  writeFileSync(cache, JSON.stringify({ ...legacy, executable: executableRealpath }));
+  assert.equal((await backend())["recentProbeVersion"], "2.4.6", "保留旧缓存中的实际路径");
+  writeFileSync(cache, JSON.stringify({ ...JSON.parse(original), backendId: "codebuddy" }));
+  assert.equal((await backend())["recentProbeVersion"], undefined);
+  writeFileSync(cache, original);
+  rmSync(current);
+  symlinkSync(second, current);
+  assert.equal((await backend())["recentProbeVersion"], undefined);
+  assert.equal((await callJson(["backends", "probe", "opencode", ...flags])).exitCode, 0);
+  assert.equal((await backend())["recentProbeVersion"], "2.4.7");
+});
+
+test("OpenCode 保留显式入口，允许同代更新且要求显式跨代切换", async () => {
   const root = mkdtempSync(join(tmpdir(), "oc-version-management-"));
   try {
     const configPath = join(root, "config.json");
@@ -149,8 +198,8 @@ test("OpenCode 版本管理支持显式切换 V1/V2 并校验已锁定版本", a
     const flags = ["--config", configPath, "--data-dir", dataRoot];
     const executable = join(root, "opencode");
     const alias = join(root, "opencode-alias");
-    const setVersion = (version: string) => writeFileSync(
-      executable,
+    const setVersion = (version: string, path = executable) => writeFileSync(
+      path,
       `#!/bin/sh\nprintf '%s\\n' 'opencode v${version}'\n`,
       { mode: 0o700 },
     );
@@ -166,22 +215,31 @@ test("OpenCode 版本管理支持显式切换 V1/V2 并校验已锁定版本", a
     assert.equal(probe.exitCode, 0, probe.output);
     assert.equal(probe.value["configuredVersion"], "2.4.3");
     assert.equal(probe.value["observedVersion"], "2.4.3");
-    assert.equal(probe.value["executable"], realpathSync(executable));
+    assert.equal(probe.value["executable"], alias);
 
     const saved = readFileSync(configPath, "utf8");
-    setVersion("2.4.4");
-    for (const args of [configure, ["backends", "probe", "opencode"], ["start"]]) {
-      const failure = await callJson([...args, ...flags]);
-      assert.equal(failure.exitCode, 4, failure.output);
-      assert.equal((failure.value["error"] as Record<string, unknown>)["code"], "CLI_VERSION_MISMATCH");
-    }
-    setVersion("2.4.3-rc.1+build");
-    const prerelease = await callJson([...configure, "--executable", alias, ...flags]);
-    assert.equal(prerelease.exitCode, 4, prerelease.output);
-    assert.match(prerelease.output, /2\.4\.3-rc\.1\+build/);
+    const replacement = join(root, "opencode-replacement");
+    setVersion("2.4.4", replacement);
+    rmSync(alias);
+    symlinkSync(replacement, alias);
+    const drift = await callJson(["backends", "probe", "opencode", ...flags]);
+    assert.equal(drift.exitCode, 0, drift.output);
+    assert.equal(drift.value["configuredVersion"], "2.4.3");
+    assert.equal(drift.value["observedVersion"], "2.4.4");
+    assert.equal(drift.value["versionMatch"], false);
     assert.equal(readFileSync(configPath, "utf8"), saved);
 
-    setVersion("1.18.32");
+    setVersion("1.18.32", replacement);
+    const legacyProbe = await callJson(["backends", "probe", "opencode", ...flags]);
+    assert.equal(legacyProbe.exitCode, 0, legacyProbe.output);
+    assert.equal(legacyProbe.value["observedVersion"], "1.18.32");
+    assert.equal(readFileSync(configPath, "utf8"), saved);
+    setVersion("2.4.3-rc.1+build", replacement);
+    const prerelease = await callJson([...configure, "--executable", alias, ...flags]);
+    assert.equal(prerelease.exitCode, 0, prerelease.output);
+    assert.equal(prerelease.value["configuredVersion"], "2.4.3-rc.1+build");
+
+    setVersion("1.18.32", replacement);
     const downgrade = await callJson([...configure, "--executable", alias, ...flags]);
     assert.equal(downgrade.exitCode, 0, downgrade.output);
     assert.equal(downgrade.value["configuredVersion"], "1.18.32");
@@ -360,6 +418,72 @@ test("C02/C05/C13/C14：configure 校验、v2→v3 迁移、重复 no-op、probe
 });
 
 // ---------------------------------------------------------------- C01/C03/C04
+
+test("SDK 版本与行为准入 CodeBuddy", async (t) => {
+  const backend = "codebuddy";
+  const env = sdkOnlyEnv(backend);
+  try {
+    const baselineCli = "2.173.0";
+    const baselineSdk = "0.3.291";
+    const model = "opaque:new_model@revision";
+    for (const variant of ["cli-only", "sdk-only", "both", "bad-same-version", "no-version"] as const) {
+      await t.test(variant, async () => {
+        const dir = mkdtempSync(join(env.root, "pair-"));
+        const exe = join(dir, "cli");
+        const sdk = join(dir, "sdk.mjs");
+        const cliVersion = variant === "cli-only" || variant === "both" ? "99.7.1" : baselineCli;
+        const sdkVersion = variant === "sdk-only" || variant === "both" ? "88.4.2" : baselineSdk;
+        const bad = variant === "bad-same-version";
+        const versionOutput = variant === "no-version" ? "exit 1" : `echo "${cliVersion}"`;
+        writeFileSync(exe, `#!/bin/sh
+case "$1" in
+  --version) ${versionOutput} ;;
+  --fixture-catalog) echo '${JSON.stringify(bad ? { invalid: true } : [{ id: model }])}' ;;
+  *) exit 9 ;;
+esac
+`, { mode: 0o700 });
+        writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "catalog-sdk-fixture", version: sdkVersion }));
+        writeFileSync(sdk, `
+import { execFileSync } from "node:child_process";
+function models(path) { return JSON.parse(execFileSync(path, ["--fixture-catalog"], { encoding: "utf8" })); }
+export function qodercliAuth() { return { type: "qodercli" }; }
+export async function startDaemon(options) {
+  return { async getModels() { return models(options.pathToQoderCLIExecutable); }, async stop() {} };
+}
+export function query({ prompt, options }) {
+  if (prompt !== "") throw new Error("catalog must not send a prompt");
+  return { async connect() {}, async supportedModels() { return models(options.pathToCodebuddyCode); }, async cleanup() {} };
+}
+`);
+        const configured = await callJson(["backends", "configure", backend, "--executable", exe, ...flagsOf(env)]);
+        assert.equal(configured.exitCode, 0, configured.output);
+        const before = readFileSync(env.configPath, "utf8");
+        const probe = await callJson(["backends", "probe", backend, "--online", "--test-sdk-module", sdk, ...flagsOf(env)]);
+        if (bad) {
+          assert.notEqual(probe.exitCode, 0, probe.output);
+          assert.equal((probe.value["error"] as Record<string, unknown>)["code"], "CATALOG_PROBE_FAILED");
+        } else {
+          assert.equal(probe.exitCode, 0, probe.output);
+          assert.equal(probe.value["observedVersion"], variant === "no-version" ? null : cliVersion);
+          assert.deepEqual((probe.value["models"] as Record<string, unknown>)["available"], [model]);
+          const capabilities = probe.value["capabilities"] as Record<string, unknown>;
+          const diagnostics = capabilities["sdkApprovalDiagnostics"] as Record<string, Record<string, unknown>>;
+          assert.equal(diagnostics["nativeEdit"]?.["status"], "unverified");
+          assert.equal(diagnostics["platformAuto"]?.["enforcement"], "disabled");
+          assert.equal(diagnostics["approvalReviewer"]?.["enforcement"], "baseline_only");
+        }
+        assert.equal(readFileSync(env.configPath, "utf8"), before);
+        if (variant === "both") {
+          const added = await callJson(["models", "add", model, "--backend", backend, ...flagsOf(env)]);
+          assert.equal(added.exitCode, 0, added.output);
+          assert.ok((added.value["allowedModels"] as string[]).includes(model));
+        }
+      });
+    }
+  } finally {
+    env.cleanup();
+  }
+});
 
 test("C01/C03/C04：SDK 模型 add/default/remove 独立于 OpenCode；默认后端切换不改旧 models 目标", async () => {
   const env = mkTestRoot("oc09models");

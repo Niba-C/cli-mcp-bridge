@@ -37,7 +37,7 @@ const runStartPayload = z
     /** OC-05：MCP agent_start 必须携带；新请求经 admitRun 校验，重试重放回执。 */
     serviceEpoch: z.number().int().min(0).optional(),
     /**
-     * OC-08：完整 `providerID/modelID`（新后端为原生单段 ID）。格式与允许列表
+     * OC-08：完整 `providerID/modelID`（新后端为原生 ID）。格式与允许列表
      * 在服务端受理路径校验（INVALID_ARGUMENT／PROFILE_NOT_ALLOWED）；
      * 省略沿用会话选择或缺省 default。
      */
@@ -138,6 +138,7 @@ export const OPERATOR_KINDS = [
   "session.release",
   "daemon.status",
   "management.status",
+  "opencode.native.qualify",
   "daemon.shutdown",
 ] as const;
 
@@ -238,6 +239,7 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
     "daemon.status": z.strictObject({}),
     // management.status 只对 operator socket 开放，返回加载摘要与配置指纹（不含内容）。
     "management.status": z.strictObject({}),
+    "opencode.native.qualify": z.strictObject({}),
     "daemon.shutdown": z.strictObject({}),
   });
 

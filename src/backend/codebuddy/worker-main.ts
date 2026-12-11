@@ -13,7 +13,6 @@
  * 测试注入：--sdk-module 指向实现了同表面的 fake 模块（真实子进程边界不变）。
  */
 import fs from "node:fs";
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -35,7 +34,9 @@ import {
 } from "./mapping.ts";
 import {
   codebuddyNativeFilePolicy,
-  confirmsCodebuddyNativeWritePolicy,
+  confirmsCodebuddyNativeCandidatePolicy,
+  CODEBUDDY_NATIVE_CANDIDATE_TOOL,
+  CODEBUDDY_CANDIDATE_CLI_DENIALS,
   describeCodebuddyNativeWritePolicy,
   nativeWriteQueryOptions,
   prepareCodebuddyNativeEdit,
@@ -44,7 +45,6 @@ import {
 import { listProcessTable } from "../../core/proc.ts";
 import { reserveLoopbackPort } from "../sdk-env.ts";
 import { POLICY_REASON_MAX_CHARS, type PolicyAuditPhase } from "../../contracts/execution-policy.ts";
-import { CODEBUDDY_PINNED_CLI_VERSION } from "../../contracts/version.ts";
 import { MAX_VISIBLE_NATIVE_ARGUMENTS, nativeReadAllowed } from "../native-write.ts";
 import { codebuddyReviewPath } from "./review-read.ts";
 import { prepareNativeDeleteCommand } from "../native-delete.ts";
@@ -57,15 +57,19 @@ const flag = (name: string): string | null => {
   return i >= 0 && i + 1 < args.length ? (args[i + 1] ?? null) : null;
 };
 
-const sdkModuleId = flag("sdk-module") ?? "@tencent-ai/agent-sdk";
+const sdkModuleId = flag("sdk-module");
 const executable = flag("executable");
 const bindingDir = flag("exe-binding");
 const stateDir = flag("state-dir");
 const cwd = flag("cwd");
 const strictNativeWrite = args.includes("--strict-native-write-approvals");
+const controlledPatch = args.includes("--controlled-patch");
+const nativeWriteContractProbe = args.includes("--native-write-contract-probe");
 const allowNativeWrite = !args.includes("--no-native-write");
 const allowNativeDelete = args.includes("--native-delete-preview");
-const nativeTools = nativeWriteQueryOptions(allowNativeWrite, allowNativeDelete);
+const nativeTools = nativeWriteContractProbe
+  ? { tools: [CODEBUDDY_NATIVE_CANDIDATE_TOOL], strictMcpConfig: true as const }
+  : nativeWriteQueryOptions(allowNativeWrite, allowNativeDelete);
 const nativePolicy = codebuddyNativeFilePolicy(allowNativeDelete);
 
 function prepareNativeChange(tool: unknown, input: unknown) {
@@ -231,11 +235,14 @@ ownedTimer.unref();
 let sdk: SdkModule | null = null;
 
 async function main(): Promise<void> {
-  if (strictNativeWrite && execFileSync(exeBinding, ["--version"], {
-    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 8_000,
-  }).match(/\b\d+\.\d+\.\d+\b/)?.[0] !== CODEBUDDY_PINNED_CLI_VERSION) {
-    fail("CodeBuddy 原生写入要求锁定的 CLI 版本");
+  if (nativeWriteContractProbe && (!strictNativeWrite || !allowNativeWrite || allowNativeDelete ||
+      controlledPatch || flag("sdk-module") === null)) {
+    fail("CodeBuddy 新版原生写入验收缺少严格策略或显式 SDK");
   }
+  if (strictNativeWrite && !nativeWriteContractProbe) {
+    fail("CodeBuddy 原生变更缺少经过验收的工具权限与审批契约");
+  }
+  if (sdkModuleId === null) { fail("CodeBuddy 缺少已解析的系统 SDK 入口"); }
   sdk = (await import(sdkModuleId)) as unknown as SdkModule;
   if (typeof sdk.query !== "function") fail("SDK 模块未导出 query()");
 
@@ -351,12 +358,14 @@ async function requestInput(
 }
 
 async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promise<void> {
-  if (strictNativeWrite && (command.policy?.mode !== "operator" || command.policy.policyVersion !== nativePolicy.policyVersion)) {
+  if ((controlledPatch && (strictNativeWrite || command.policy?.mode !== "operator" || command.policy.auditHooks !== true)) ||
+      (strictNativeWrite && (command.policy?.mode !== "operator" || command.policy.policyVersion !== nativePolicy.policyVersion))) {
     send({ kind: "dispatch", runId: command.runId, accepted: false, messageId: null });
     send({
       kind: "outcome", runId: command.runId, subtype: "error_during_execution", isError: true,
       errors: [], resultText: null, stopReason: "backend_error", usage: null, numTurns: null,
-      failureCode: "PROFILE_NOT_ALLOWED", failureMessage: "CodeBuddy 原生写入缺少受控 operator 策略",
+      failureCode: "PROFILE_NOT_ALLOWED", failureMessage: controlledPatch ? "CodeBuddy 受控补丁缺少 operator 策略"
+        : "CodeBuddy 原生写入缺少受控 operator 策略",
     });
     return;
   }
@@ -377,8 +386,8 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
     policyVersion: "oc10-native-v1:codebuddy:operator",
   };
   const autoMode = policy.mode === "platform_auto";
-  const manageReviewReads = command.manageReviewReads === true && !strictNativeWrite && !autoMode;
-  const reviewTools = ["Read", "Grep", "Glob"];
+  const manageReviewReads = (controlledPatch || command.manageReviewReads === true) && !strictNativeWrite && !autoMode;
+  const reviewTools = controlledPatch ? ["Read"] : ["Read", "Grep", "Glob"];
   const callbackToolUseIds = new Set<string>();
   const nativeWrites = new Map<string, { request: NonNullable<ReturnType<typeof prepareNativeChange>>; expiresAt?: number }>();
   const nativeStopped = (): boolean => abort.signal.aborted || Date.now() >= Date.parse(command.deadlineAt);
@@ -407,6 +416,7 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
   let inputUnsupported = false;
   let answeringQuestions = false;
   let nativePolicyConfirmed = false;
+  let requestedCandidateWrite = false;
   let nativeFailure: { failureCode: string; failureMessage: string } | null = null;
   let resultFields: {
     subtype: string | null;
@@ -419,6 +429,7 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
   } | null = null;
   let messageId: string | null = null;
   let reportedSession = false;
+  let resumeConfirmed = command.resume === null;
   /** SDK 迭代抛出的异常：结构终态证据按 subtype 映射，无证据保持 unknown。 */
   let iterationError: string | null = null;
   let iterationFailure: StructuredFailure | null = null;
@@ -463,6 +474,9 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
     input: Record<string, unknown>,
     options: { toolUseID?: string; signal?: AbortSignal },
   ): Promise<{ behavior: "allow"; updatedInput?: Record<string, unknown> } | { behavior: "deny"; message: string }> => {
+    if (nativeWriteContractProbe && toolName !== CODEBUDDY_NATIVE_CANDIDATE_TOOL) {
+      return { behavior: "deny", message: "原生验收只允许 Write" };
+    }
     if (toolName === "AskUserQuestion") {
       const stopped = (): boolean => interaction.stop.signal.aborted || options.signal?.aborted === true ||
         Date.now() >= interaction.deadline;
@@ -510,6 +524,10 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
         checked.request.baselineIdentity !== prepared.baselineIdentity) {
         return { behavior: "deny", message: "原生写入要求已核对的文件、正文和调用编号" };
       }
+      if (nativeWriteContractProbe && requestedCandidateWrite) {
+        return { behavior: "deny", message: "本轮原生验收只能请求一次 Write" };
+      }
+      if (nativeWriteContractProbe) requestedCandidateWrite = true;
       const approval = await requestOperatorDecision({
         kind: "approval_requested", runId: command.runId, approvalId: `cba_${command.runId}_${toolUseId}`,
         toolName, toolCallId: toolUseId, attemptId: command.attemptId, argumentsText: prepared.argumentsText,
@@ -538,6 +556,7 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
       checked.expiresAt = expiry;
       return { behavior: "allow", updatedInput: prepared.input };
     }
+    if (controlledPatch && toolName !== "Read") return { behavior: "deny", message: "受控补丁只使用 Read" };
     const managedRead = manageReviewReads && reviewTools.includes(toolName);
     const reviewPath = managedRead ? codebuddyReviewPath(toolName, input, cwd!) : null;
     if (managedRead && (reviewPath === null || options.toolUseID === undefined ||
@@ -598,9 +617,14 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
 
   if (sdk === null) fail("worker 尚未完成 SDK 初始化");
   // 每轮一个空闲端口；取不到就不传（CLI 用自己的默认），不因此让本轮失败。
-  const cliPort = await reserveLoopbackPort();
+  const fixturePort = nativeWriteContractProbe ? process.env["SERVER__PORT"] : undefined;
+  if (fixturePort !== undefined && (!/^\d+$/.test(fixturePort) || Number(fixturePort) < 1 || Number(fixturePort) > 65535)) {
+    fail("CodeBuddy 验收 IPC 端口无效");
+  }
+  const cliPort = fixturePort === undefined ? await reserveLoopbackPort() : Number(fixturePort);
   const extraArgs = {
     ...(cliPort === null ? {} : { port: String(cliPort) }),
+    ...(nativeWriteContractProbe ? { "tool-mode": "cli" } : {}),
     // 锁定 SDK 0.3.291 不会下发 options.settings；CLI 的 --settings 由 extraArgs 透传。
     ...(strictNativeWrite || manageReviewReads ? { settings: JSON.stringify({ permissions: {
       ask: strictNativeWrite ? nativeTools.tools.filter((tool) => tool !== "Read") : reviewTools,
@@ -608,6 +632,16 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
   };
   const beforeTool = async (input: Record<string, unknown>, fallbackId?: string): Promise<Record<string, unknown>> => {
     await auditHook("pre_tool")(input, fallbackId);
+    if (nativeWriteContractProbe && input["tool_name"] !== CODEBUDDY_NATIVE_CANDIDATE_TOOL) {
+      return { hookSpecificOutput: {
+        hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "原生验收只允许 Write",
+      } };
+    }
+    if (controlledPatch && input["tool_name"] !== "Read") {
+      return { hookSpecificOutput: {
+        hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "受控补丁只使用 Read",
+      } };
+    }
     if (input["tool_name"] === "AskUserQuestion" && !autoMode &&
       (!strictNativeWrite || nativePolicyConfirmed) && !interaction.stop.signal.aborted) {
       return { hookSpecificOutput: {
@@ -647,49 +681,62 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
       hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "原生预览只访问副本内经核对的文本文件",
     } };
   };
-  const query = sdk.query({
-    prompt: command.prompt,
-    options: {
-      pathToCodebuddyCode: exeBinding,
-      cwd,
-      settingSources: [],
-      env: { CODEBUDDY_CONFIG_DIR: stateDir },
-      // OC-10-04：模式由已验证配置驱动；缺省仍是 default（行为与 OC-09 一致）。
-      permissionMode: autoMode ? "auto" : "default",
-      includePartialMessages: false,
-      model: command.model,
-      ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
-      ...(command.sessionId !== null ? { sessionId: command.sessionId } : {}),
-      ...(command.resume !== null ? { resume: command.resume } : {}),
-      // OC-10-04：这里曾经是空数组——一旦切到 auto，canUseTool 不再被调用，
-      // review 语义就没有任何一层在生效。现在恒下发非空清单。
-      disallowedTools: [...policy.disallowedTools],
-      ...(strictNativeWrite ? { ...nativeTools, tools: [...nativeTools.tools, "AskUserQuestion"] } : {}),
-      canUseTool,
-      ...(policy.auditHooks
-        ? {
-            hooks: {
-              PreToolUse: [{ hooks: [beforeTool] }],
-              PostToolUse: [{ hooks: [auditHook("post_tool")] }],
-              PostToolUseFailure: [{ hooks: [auditHook("post_tool_failure")] }],
-              PermissionRequest: [{ hooks: [auditHook("permission_request")] }],
-              PermissionDenied: [{ hooks: [auditHook("permission_denied")] }],
-            },
-          }
-        : {}),
-      abortController: abort,
-      stderr: (data: string) => {
-        send({ kind: "event", runId: command.runId, type: "stderr", text: data.slice(-2_000) });
-      },
+  const options = {
+    pathToCodebuddyCode: exeBinding,
+    cwd,
+    settingSources: [],
+    strictMcpConfig: true,
+    mcpServers: {},
+    env: { CODEBUDDY_CONFIG_DIR: stateDir },
+    // OC-10-04：模式由已验证配置驱动；缺省仍是 default（行为与 OC-09 一致）。
+    permissionMode: autoMode ? "auto" : "default",
+    includePartialMessages: false,
+    model: command.model,
+    ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
+    ...(command.sessionId !== null ? { sessionId: command.sessionId } : {}),
+    ...(command.resume !== null ? { resume: command.resume } : {}),
+    // OC-10-04：这里曾经是空数组——一旦切到 auto，canUseTool 不再被调用，
+    // review 语义就没有任何一层在生效。现在恒下发非空清单。
+    disallowedTools: [...(nativeWriteContractProbe ? CODEBUDDY_CANDIDATE_CLI_DENIALS : policy.disallowedTools)],
+    ...(strictNativeWrite ? { ...nativeTools, tools: nativeWriteContractProbe
+      ? nativeTools.tools : [...nativeTools.tools, "AskUserQuestion"] } : {}),
+    ...(controlledPatch ? { tools: reviewTools, plugins: [] } : {}),
+    canUseTool,
+    ...(policy.auditHooks
+      ? {
+          hooks: {
+            PreToolUse: [
+              { hooks: [beforeTool] },
+              ...(nativeWriteContractProbe ? [{ matcher: "Edit", hooks: [() => ({
+                hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",
+                  permissionDecisionReason: "原生写入验收禁止 Edit" },
+              })] }] : []),
+            ],
+            PostToolUse: [{ hooks: [auditHook("post_tool")] }],
+            PostToolUseFailure: [{ hooks: [auditHook("post_tool_failure")] }],
+            PermissionRequest: [{ hooks: [auditHook("permission_request")] }],
+            PermissionDenied: [{ hooks: [auditHook("permission_denied")] }],
+          },
+        }
+      : {}),
+    abortController: abort,
+    stderr: (data: string) => {
+      send({ kind: "event", runId: command.runId, type: "stderr", text: data.slice(-2_000) });
     },
-  });
-  activeQuery = query;
-
+  };
+  let query: SdkQuery;
   try {
+    query = sdk.query({ prompt: command.prompt, options });
+    if (typeof query?.connect !== "function" || typeof query[Symbol.asyncIterator] !== "function" ||
+        typeof query.interrupt !== "function") {
+      throw new TypeError("CodeBuddy SDK query 接口不兼容");
+    }
+    activeQuery = query;
     await query.connect();
     send({ kind: "dispatch", runId: command.runId, messageId: null, accepted: true });
   } catch (error) {
     clearTimeout(deadlineTimer);
+    abort.abort();
     interaction.stop.abort();
     activeInteraction = null;
     activeQuery = null;
@@ -726,9 +773,20 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
         send({ kind: "worker_error", message: `CLI 错误: ${cliError}`, fatal: false });
         break;
       }
+      if (command.resume !== null && (type === "result" || (type === "system" && message["subtype"] === "init"))) {
+        const reportedId = message["session_id"];
+        if (typeof reportedId === "string" && reportedId.length > 0) {
+          if (reportedId !== command.resume) {
+            nativeFailure = { failureCode: "BACKEND_PROTOCOL_MISMATCH", failureMessage: "CodeBuddy 续接返回了不同的原生会话 ID" };
+            abort.abort();
+            break;
+          }
+          resumeConfirmed = true;
+        }
+      }
       if (type === "system" && message["subtype"] === "init") {
         if (strictNativeWrite) {
-          nativePolicyConfirmed = confirmsCodebuddyNativeWritePolicy(message, nativeTools.tools);
+          nativePolicyConfirmed = confirmsCodebuddyNativeCandidatePolicy(message);
           if (!nativePolicyConfirmed) {
             nativeFailure = {
               failureCode: "PROFILE_NOT_ALLOWED",
@@ -863,6 +921,9 @@ async function runTurn(command: Extract<WorkerCommand, { kind: "run" }>): Promis
         : cliError !== null && outcome.kind === "failed"
           ? "error_during_execution"
           : "unknown";
+  if (outcome.kind === "completed" && !resumeConfirmed) {
+    nativeFailure ??= { failureCode: "BACKEND_PROTOCOL_MISMATCH", failureMessage: "CodeBuddy 未确认原生会话续接" };
+  }
   if (strictNativeWrite && outcome.kind === "completed" && !nativePolicyConfirmed) {
     nativeFailure ??= { failureCode: "PROFILE_NOT_ALLOWED", failureMessage: "CodeBuddy 未报告原生写入策略" };
   }

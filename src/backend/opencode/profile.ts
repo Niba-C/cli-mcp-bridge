@@ -13,7 +13,6 @@ import type { BackendPolicyProfile, ModelSelection } from "../../contracts/backe
 import { ZBridgeError } from "../../contracts/errors.ts";
 import { OPENCODE_PINNED_VERSION, opencodeProtocol } from "../../contracts/version.ts";
 import { LEGACY_MODEL_ID, LEGACY_MODEL_REF, LEGACY_PROVIDER_ID } from "../../contracts/run.ts";
-import { opencodeV2HasForms } from "./protocol.ts";
 
 /** 迁移前固定实现的模型标识（定义在 contracts/run.ts，存储层解释历史行时共用）；只用于解释历史，不是当前产品限制。 */
 export { LEGACY_MODEL_ID, LEGACY_MODEL_REF, LEGACY_PROVIDER_ID };
@@ -114,13 +113,13 @@ export function permissionConfig(profile: BackendPolicyProfile, strictNativeWrit
 }
 
 /** 在独立 edit 副本中请求一次性文件许可，保持其他工具的默认拒绝。 */
-export function opencodeV2PermissionRules(version: string, allowNativeWrite = false): readonly {
+export function opencodeV2PermissionRules(allowNativeWrite = false, withForms = false): readonly {
   readonly action: string;
   readonly resource: "*";
   readonly effect: "allow" | "deny" | "ask";
 }[] {
   const readActions = ["read", "glob", "grep"];
-  if (opencodeV2HasForms(version)) readActions.push("question");
+  if (withForms) readActions.push("question");
   return [
     { action: "*", resource: "*", effect: "deny" },
     ...readActions.map((action) => ({ action, resource: "*" as const, effect: "allow" as const })),
@@ -128,7 +127,7 @@ export function opencodeV2PermissionRules(version: string, allowNativeWrite = fa
   ];
 }
 
-/** 启动时观察到的版本必须与配置中的精确版本一致。 */
+/** V1 精确基线与配置值格式校验。 */
 export function assertPinnedVersion(version: string | null, expected = OPENCODE_PINNED_VERSION): string {
   if (version !== expected || opencodeProtocol(expected) === null) {
     throw new ZBridgeError(
@@ -231,6 +230,7 @@ export interface ControlledConfigInput {
   readonly allowNativeWrite?: boolean;
   readonly deleteShellPath?: string;
   readonly version?: string;
+  readonly protocol?: "v1" | "v2";
 }
 
 /**
@@ -251,7 +251,7 @@ export function buildControlledConfig(input: ControlledConfigInput): Record<stri
     });
   }
   const version = input.version ?? OPENCODE_PINNED_VERSION;
-  const v2 = opencodeProtocol(version) === "v2";
+  const v2 = (input.protocol ?? opencodeProtocol(version)) === "v2";
   const provider: Record<string, unknown> = {};
   const providers: Record<string, unknown> = {};
   for (const id of ids) {
@@ -272,7 +272,7 @@ export function buildControlledConfig(input: ControlledConfigInput): Record<stri
     snapshot: false,
     ...(v2
       ? {
-          permissions: opencodeV2PermissionRules(version, input.policyProfile === "edit" &&
+          permissions: opencodeV2PermissionRules(input.policyProfile === "edit" &&
             input.strictNativeWriteApprovals === true && input.allowNativeWrite === true),
         }
       : {

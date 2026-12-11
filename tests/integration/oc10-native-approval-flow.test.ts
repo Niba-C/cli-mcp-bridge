@@ -12,13 +12,18 @@
  * OC-10-01B 的实测报告为准。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { CodebuddyAdapter } from "../../src/backend/codebuddy/adapter.ts";
 import { QoderAdapter } from "../../src/backend/qoder/adapter.ts";
+import { decodeQoderReport, type QoderWorkerCommand } from "../../src/backend/qoder/protocol.ts";
 import { SdkRunCoordinator, type ManagedAdapter } from "../../src/backend/registry.ts";
 import type {
   ApprovalAnswer,
@@ -32,6 +37,7 @@ import { BridgeStore } from "../../src/storage/index.ts";
 import type { RunId } from "../../src/contracts/ids.ts";
 import { DEADLINE, T0, T1, admit, bootstrap, type Fixture } from "../helpers/storage-fixture.ts";
 
+const QODER_CLI = fileURLToPath(new URL("../fixtures/oc09-fake-qoder-cli.mjs", import.meta.url));
 const QODER_FAKE = fileURLToPath(new URL("../fixtures/qoder-fake-sdk.mjs", import.meta.url));
 const CODEBUDDY_FAKE = fileURLToPath(new URL("../fixtures/codebuddy-fake-sdk.mjs", import.meta.url));
 
@@ -105,7 +111,7 @@ test("Qoder platform_auto：模式下发为 auto、静态禁用非空、平台�
   const root = mkdtempSync(join(tmpdir(), "oc10-qd-auto-"));
   const stateRoot = join(root, "state");
   const adapter = new QoderAdapter({
-    executable: process.execPath,
+    executable: QODER_CLI,
     stateRoot,
     workspaceRoot: root,
     serverEpoch: 1,
@@ -151,11 +157,157 @@ test("Qoder platform_auto：模式下发为 auto、静态禁用非空、平台�
   }
 });
 
+test("Qoder 未验证运行时的 platform_auto 在 SDK query 前关闭", async () => {
+  const root = mkdtempSync(join(tmpdir(), "oc10-qd-unverified-auto-"));
+  const stateRoot = join(root, "state");
+  const adapter = new QoderAdapter({
+    executable: process.execPath, stateRoot, workspaceRoot: root, serverEpoch: 1, authFile: null,
+    authMode: "cli-login", sdkModuleId: QODER_FAKE, approvalMode: "platform_auto",
+  });
+  const { sink, collected } = sinkWith();
+  try {
+    const outcome = await adapter.execute(qoderSpec("SCENARIO:policy-auto"), sink);
+    assert.equal(outcome.error?.code, "PROFILE_NOT_ALLOWED");
+    assert.equal(existsSync(join(stateRoot, "fake-qoder-sdk.json")), false);
+    assert.deepEqual(collected.approvals, []);
+  } finally {
+    await adapter.close();
+    cleanup(root);
+  }
+});
+
+for (const backend of ["codebuddy", "qoder"] as const) {
+  test(`相同 SDK 版本缺失中断接口时 ${backend} 拒绝任务`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "oc09-sdk-interface-"));
+    const sdkModuleId = join(root, "sdk.mjs");
+    const marker = join(root, "sdk-started");
+    const authFile = join(root, "auth.json");
+    writeFileSync(authFile, JSON.stringify({ accessToken: "offline-fixture" }), { mode: 0o600 });
+    writeFileSync(join(root, "package.json"), JSON.stringify({
+      name: "sdk-fixture", version: backend === "codebuddy" ? "0.3.291" : "1.0.56",
+    }));
+    writeFileSync(sdkModuleId, `
+import { writeFileSync } from "node:fs";
+const start = () => writeFileSync(${JSON.stringify(marker)}, "started");
+export function accessToken() { return {}; }
+export function query() { return { async connect() { start(); }, async *[Symbol.asyncIterator]() { start(); } }; }
+`);
+    const options = { executable: backend === "codebuddy"
+      ? fileURLToPath(new URL("../fixtures/oc09-fake-codebuddy-cli.mjs", import.meta.url)) : QODER_CLI,
+    workspaceRoot: root, stateRoot: join(root, "state"), serverEpoch: 1, sdkModuleId };
+    const adapter = backend === "codebuddy" ? new CodebuddyAdapter(options) : new QoderAdapter({ ...options, authFile });
+    const { sink, collected } = sinkWith();
+    try {
+      const spec = backend === "codebuddy" ? codebuddySpec("offline") : qoderSpec("offline");
+      const outcome = await adapter.execute(spec, sink);
+      assert.notEqual(outcome.kind, "completed");
+      assert.equal(existsSync(marker), false);
+      assert.deepEqual(collected.approvals, []);
+    } finally {
+      await adapter.close();
+      cleanup(root);
+    }
+  });
+}
+
+test("CodeBuddy 未验证版本的独立复核在加载 SDK 前退回人工", () => {
+  const root = mkdtempSync(join(tmpdir(), "oc10-review-unverified-"));
+  try {
+    const marker = join(root, "sdk-loaded");
+    const sdk = join(root, "sdk.mjs");
+    writeFileSync(sdk, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "loaded");`);
+    const worker = fileURLToPath(new URL("../../src/backend/codebuddy/review-worker.ts", import.meta.url));
+    const run = spawnSync(process.execPath, [worker, process.execPath, "model", root, sdk], {
+      cwd: root, encoding: "utf8", timeout: 3_000,
+      input: JSON.stringify({ ticket: randomUUID(), operation: {
+        operation: "edit", area: "source", beforeBytes: 10, addedBytes: 5, removedBytes: 5, replacements: 1,
+      } }),
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), { verdict: "defer", reason: "unavailable" });
+    assert.equal(existsSync(marker), false);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("Qoder 原生 Edit 离线协议：只在批准后写入", async (t) => {
+  for (const scenario of ["bad-init", "deny", "allow_once", "cancel"] as const) {
+    const badInit = scenario === "bad-init";
+    await t.test(scenario, { timeout: 10_000 }, async () => {
+      const root = mkdtempSync(join(tmpdir(), "oc10-qd-native-protocol-"));
+      const target = join(root, "status.txt");
+      const content = "status=draft\n";
+      writeFileSync(target, content);
+      const sdk = join(root, "sdk.mjs");
+      writeFileSync(sdk, `
+import * as fixture from ${JSON.stringify(pathToFileURL(QODER_FAKE).href)};
+export { startDaemon, qodercliAuth, accessToken } from ${JSON.stringify(pathToFileURL(QODER_FAKE).href)};
+export function query(args) {
+  const query = fixture.query(args);
+  if (${badInit}) {
+    const messages = query[Symbol.asyncIterator].bind(query);
+    query[Symbol.asyncIterator] = async function* () {
+      for await (const message of { [Symbol.asyncIterator]: messages }) {
+        yield message.subtype === "init" ? { ...message, tools: ["Read"] } : message;
+      }
+    };
+  }
+  return query;
+}
+`);
+      const worker = fileURLToPath(new URL("../../src/backend/qoder/worker-main.ts", import.meta.url));
+      const child = spawn(process.execPath, [worker, "--executable", QODER_CLI, "--cwd", root,
+        "--state-dir", join(root, "state"), "--sdk-module", sdk, "--auth-mode", "cli-login", "--native-write-preview"],
+      { stdio: ["pipe", "pipe", "ignore"] });
+      const stopped = once(child, "close");
+      const channel = createInterface({ input: child.stdout });
+      const send = (frame: QoderWorkerCommand) => child.stdin.write(JSON.stringify(frame) + "\n");
+      let approvals = 0;
+      let failureCode: string | undefined;
+      const deadline = setTimeout(() => child.kill("SIGKILL"), 8_000);
+      try {
+        for await (const line of channel) {
+          const report = decodeQoderReport(line);
+          if (report?.kind === "ready") send({
+            kind: "run", runId: "fixture-run", attemptId: "fixture-attempt", resume: null, authFile: null,
+            deadlineAt: new Date(Date.now() + 5_000).toISOString(), model: "qoder-max", prompt: "SCENARIO:native-edit-approved",
+          });
+          if (report?.kind === "approval_requested") {
+            approvals += 1;
+            assert.equal(report.toolName, "Edit");
+            assert.deepEqual(report.targetPaths, ["status.txt"]);
+            assert.equal(readFileSync(target, "utf8"), content);
+            if (scenario === "cancel") send({ kind: "cancel", runId: "fixture-run" });
+            send({ kind: "approval_decision", approvalId: report.approvalId,
+              decision: scenario === "deny" ? "deny" : "allow_once", expiresAt: new Date(Date.now() + 3_000).toISOString() });
+          }
+          if (report?.kind === "outcome") {
+            failureCode = report.failureCode;
+            send({ kind: "shutdown" });
+            break;
+          }
+        }
+        const expectedFailure = { "bad-init": "PROFILE_NOT_ALLOWED", deny: "APPROVAL_DENIED", allow_once: undefined, cancel: "APPROVAL_EXPIRED" };
+        assert.equal(failureCode, expectedFailure[scenario]);
+        assert.equal(approvals, badInit ? 0 : 1);
+        assert.equal(readFileSync(target, "utf8"), scenario === "allow_once" ? "status=ready\n" : content);
+      } finally {
+        channel.close();
+        child.stdin.end();
+        await stopped;
+        clearTimeout(deadline);
+        cleanup(root);
+      }
+    });
+  }
+});
+
 test("Qoder 策略降级：配了 auto 仍在回调 → 告警并按 operator 处理，审批路径保留", async () => {
   const root = mkdtempSync(join(tmpdir(), "oc10-qd-fallback-"));
   const stateRoot = join(root, "state");
   const adapter = new QoderAdapter({
-    executable: process.execPath,
+    executable: QODER_CLI,
     stateRoot,
     workspaceRoot: root,
     serverEpoch: 1,
@@ -190,7 +342,7 @@ test("Qoder 平台拒绝：PermissionDenied 文案原样进审计，不合成 ve
   const root = mkdtempSync(join(tmpdir(), "oc10-qd-denied-"));
   const stateRoot = join(root, "state");
   const adapter = new QoderAdapter({
-    executable: process.execPath,
+    executable: QODER_CLI,
     stateRoot,
     workspaceRoot: root,
     serverEpoch: 1,
@@ -226,10 +378,13 @@ test("CodeBuddy operator 基线：静态禁用清单不再为空，模式仍是 
   });
   const { sink, collected } = sinkWith();
   try {
-    const outcome = await adapter.execute(codebuddySpec("SCENARIO:text"), sink);
+    const spec = codebuddySpec("SCENARIO:text");
+    const modelRef = "vendor/model:CB@revision";
+    const outcome = await adapter.execute({ ...spec, model: { ...spec.model, modelRef } }, sink);
     assert.equal(outcome.kind, "completed");
 
     const log = readLog(join(stateRoot, "fake-sdk.json"));
+    assert.equal(log["model"], modelRef);
     assert.equal(log["permissionMode"], "default", "默认模式不能被 04 顺手改成 auto");
     const disallowed = log["disallowedTools"];
     assert.ok(Array.isArray(disallowed) && disallowed.length > 0, "曾经是空数组，切 auto 就没有执行前限制了");
@@ -276,7 +431,11 @@ test("Qoder PermissionRequest：input 没有 tool_use_id 时用 hook 第二参�
   });
   const { sink, collected } = sinkWith();
   try {
-    await adapter.execute(qoderSpec("SCENARIO:policy-permission"), sink);
+    const spec = qoderSpec("SCENARIO:policy-permission");
+    const modelRef = "vendor/model:QD@revision";
+    const outcome = await adapter.execute({ ...spec, model: { ...spec.model, modelRef } }, sink);
+    assert.equal(outcome.kind, "completed");
+    assert.equal(readLog(join(stateRoot, "fake-qoder-sdk.json"))["model"], modelRef);
     const request = policyEvents(collected.events).find((event) => event.audit.phase === "permission_request");
     assert.ok(request !== undefined, "PermissionRequest 必须留下审计");
     // 回归点：PermissionRequest 的 input 里没有 tool_use_id，编号只能来自 hook 第二参数。
@@ -293,7 +452,7 @@ test("Qoder PostToolUseFailure：错误原文与 is_interrupt 透传到审计", 
   const root = mkdtempSync(join(tmpdir(), "oc10-qd-failure-"));
   const stateRoot = join(root, "state");
   const adapter = new QoderAdapter({
-    executable: process.execPath,
+    executable: QODER_CLI,
     stateRoot,
     workspaceRoot: root,
     serverEpoch: 1,

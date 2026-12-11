@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -145,6 +145,9 @@ test("工作进程策略：控制面不可读，可写范围只到本会话，�
     "/data/daemon",
     "/data/data",
     "/data/operator",
+    ...[".ssh", ".aws", ".gnupg", ".codex", ".claude", ".gemini", ".qoder", ".config/gh", ".local/share/opencode"].map(
+      (dir) => join(homedir(), dir),
+    ),
     "/etc/zbridge/config.json",
     "/home/u/.config/providers.json",
   ].sort();

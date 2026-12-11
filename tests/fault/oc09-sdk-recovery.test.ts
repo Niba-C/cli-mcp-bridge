@@ -90,8 +90,11 @@ test("B13：CodeBuddy 派发后 daemon 强退→unknown、回收 worker、禁重
     db.close();
   }
   assert.ok(workerPids.length >= 1, "派发后应有 active worker 记录");
-  const cliPid = Number(fakeLog(harness)?.["cliChildPid"] ?? 0);
+  const dispatched = fakeLog(harness);
+  const cliPid = Number(dispatched?.["cliChildPid"] ?? 0);
+  const requestedNativeId = dispatched?.["sessionId"];
   assert.ok(cliPid > 0, "fake CLI 子进程应已启动");
+  assert.ok(typeof requestedNativeId === "string" && requestedNativeId.length > 0);
 
   harness.daemon.kill("SIGKILL");
   await harness.waitExit(15_000);
@@ -139,6 +142,7 @@ test("B13：CodeBuddy 派发后 daemon 强退→unknown、回收 worker、禁重
   assert.notEqual(followup["runId"], runId);
 
   const captured = fakeLog(harness);
+  assert.equal(captured?.["resume"], requestedNativeId, "恢复后必须续接首次派发的原生 ID");
   assert.equal(captured?.["prompt"], dispatchPrompt("SCENARIO:text 恢复后"), "重启后不得重放旧 hang prompt");
 
   const dispatch = new DatabaseSync(join(harness.dataRoot, "data", "opencode-bridge.sqlite"), { readOnly: true });

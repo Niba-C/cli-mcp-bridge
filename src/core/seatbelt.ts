@@ -19,6 +19,7 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ControlChannelIsolationStatus } from "../contracts/backend.ts";
 
@@ -195,6 +196,9 @@ export function buildWorkerIsolationPolicy(context: WorkerIsolationContext): Sea
     join(context.dataRoot, "operator"),
     join(context.dataRoot, "config"),
     // 位置不固定的控制面文件：配置本体与供应商文件（后者含密钥）。
+    ...[".ssh", ".aws", ".gnupg", ".codex", ".claude", ".gemini", ".qoder", ".config/gh", ".local/share/opencode"].map(
+      (relative) => join(homedir(), relative),
+    ),
     ...(context.configFiles ?? []),
     ...(context.extraDenyRead ?? []),
   ];

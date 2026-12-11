@@ -1,0 +1,80 @@
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { ZBridgeError } from "../../contracts/errors.ts";
+
+const implementationFiles = [
+  "./native-evidence.ts", "./native-probe.mjs", "./native-qualification.ts", "./worker.ts",
+  "./adapter.ts", "./approvals.ts", "./coordinator.ts", "./profile.ts", "./protocol.ts",
+  "./discovery.ts", "./v2-client.ts", "./v2-native-edit.ts", "./http.ts", "../native-write.ts",
+  "../../core/seatbelt.ts", "../../core/workspace-patch.ts", "../../daemon/daemon.ts",
+  "../../daemon/scheduler.ts", "../../daemon/approvals.ts", "../../daemon/approval-rules.ts",
+  "../../daemon/protocol.ts",
+];
+
+function implementationDigest(): string {
+  const hash = createHash("sha256");
+  for (const file of implementationFiles) {
+    hash.update(file).update(createHash("sha256").update(readFileSync(new URL(file, import.meta.url))).digest());
+  }
+  return hash.digest("hex");
+}
+
+function executableIdentity(path: string): string {
+  const stat = statSync(path, { bigint: true });
+  if (!stat.isFile()) throw missingEvidence();
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+function missingEvidence(): ZBridgeError {
+  return new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode 单文件原生写入缺少当前 daemon 的有效隔离验收", {
+    details: { reason: "opencode_native_qualification_missing" },
+  });
+}
+
+/** Daemon-local cache. No config, IPC payload or report can populate it. */
+export class OpenCodeNativeEvidence {
+  readonly #implementation = (() => {
+    try { return implementationDigest(); }
+    catch { return null; }
+  })();
+  #verified: { executable: string; identity: string; sha256: string } | null = null;
+  #checking = false;
+
+  require(executable: string, protocol: string | null): string {
+    try {
+      const result = this.#verified;
+      if (!this.#checking && result && protocol === "v2" && realpathSync(executable) === result.executable &&
+          executableIdentity(result.executable) === result.identity && implementationDigest() === this.#implementation) {
+        return result.executable;
+      }
+    } catch { /* Missing files also invalidate the observation. */ }
+    this.#verified = null;
+    throw missingEvidence();
+  }
+
+  async qualify(executable: string, protocol: string | null) {
+    if (this.#checking) throw missingEvidence();
+    this.#verified = null;
+    if (protocol !== "v2" || implementationDigest() !== this.#implementation) throw missingEvidence();
+    this.#checking = true;
+    try {
+      const path = realpathSync(executable);
+      const identity = executableIdentity(path);
+      const sha256 = () => createHash("sha256").update(readFileSync(path)).digest("hex");
+      const before = sha256();
+      const { probeNativeWrite } = await import("./native-probe.mjs");
+      const result = await probeNativeWrite(path);
+      if (result.blocker || result.cases.length !== 3 ||
+          !["deny", "cancel", "approve"].every((decision, index) =>
+            result.cases[index]?.decision === decision && result.cases[index]?.pass === true)) {
+        return { ...result, qualified: false };
+      }
+      if (realpathSync(executable) !== path || executableIdentity(path) !== identity || sha256() !== before ||
+          implementationDigest() !== this.#implementation) throw missingEvidence();
+      this.#verified = { executable: path, identity, sha256: before };
+      return { ...result, qualified: true, binarySha256: before };
+    } finally {
+      this.#checking = false;
+    }
+  }
+}

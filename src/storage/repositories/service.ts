@@ -34,6 +34,7 @@ function mapServer(row: SqlRow): ServerInstance {
     pid: nullableNum(row, "pid"),
     runDir: nullableStr(row, "run_dir"),
     backendVersion: nullableStr(row, "backend_version"),
+    backendProtocol: nullableStr(row, "backend_protocol") as ServerInstance["backendProtocol"],
     startedAt: str(row, "started_at"),
     endedAt: nullableStr(row, "ended_at"),
     createdAt: str(row, "created_at"),
@@ -126,6 +127,13 @@ export class ServiceRepository {
         );
       return this.requireServer(serverEpoch);
     });
+  }
+
+  recordOpencodeServerVersion(serverEpoch: number, version: string, protocol: "v1" | "v2"): void {
+    const result = this.db.raw.prepare(
+      "UPDATE server_instances SET backend_version = ?, backend_protocol = ? WHERE server_epoch = ? AND backend_id = 'opencode' AND status = 'active'",
+    ).run(version, protocol, serverEpoch);
+    if (Number(result.changes) !== 1) throw new ZBridgeError("EPOCH_MISMATCH", "无法记录 OpenCode worker 实测版本");
   }
 
   stopServer(serverEpoch: number, at: IsoTimestamp, status: "stopped" | "crashed" = "stopped"): ServerInstance {

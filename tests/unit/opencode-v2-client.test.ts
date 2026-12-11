@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { OpencodeHttpClient } from "../../src/backend/opencode/http.ts";
-import { attributeRun, collectTools, opencodeV2HasForms } from "../../src/backend/opencode/protocol.ts";
+import { attributeRun, collectTools } from "../../src/backend/opencode/protocol.ts";
 import { OpenCodeV2Api } from "../../src/backend/opencode/v2-client.ts";
 
 const sessionId = "ses_fixture";
@@ -15,7 +15,7 @@ interface RecordedRequest {
   body: unknown;
 }
 
-function setup(handler: (request: RecordedRequest) => Response, version = "2.4.3") {
+function setup(handler: (request: RecordedRequest) => Response, version = "2.4.3", allowNativeWrite = false) {
   const requests: RecordedRequest[] = [];
   const api = new OpenCodeV2Api(new OpencodeHttpClient({
     baseUrl: "http://127.0.0.1:12345",
@@ -29,7 +29,7 @@ function setup(handler: (request: RecordedRequest) => Response, version = "2.4.3
       requests.push(request);
       return handler(request);
     },
-  }), version);
+  }), version, allowNativeWrite);
   return { api, requests };
 }
 
@@ -164,9 +164,40 @@ test("V2 reply converts native form selections to field values for a correlated 
 test("V2.0 early protocol falls back to health and omits unsupported forms", async () => {
   const { api, requests } = setup(({ path }) => path === "/api/info"
     ? new Response("<html></html>")
-    : json({ version: "2.0.3", pid: 123 }), "2.0.3");
-  assert.deepEqual(await api.health(), { ok: true, healthy: true, version: "2.0.3" });
+    : path === "/api/health" ? json({ version: "2.0.3", pid: 123, healthy: true }) : new Response(null, { status: 404 }), "2.0.3");
+  assert.deepEqual(await api.health(), { ok: true, healthy: true, version: "2.0.3", route: "/api/health" });
   assert.deepEqual(await api.questions(sessionId), { ok: true, value: [] });
-  assert.deepEqual(requests.map(({ path }) => path), ["/api/info", "/api/health"]);
-  assert.equal(opencodeV2HasForms("2.0.4"), true);
+  assert.deepEqual(requests.map(({ path }) => path), ["/api/info", "/api/health", `${sessionPath}/form`]);
+});
+
+test("V2 permission refusal uses the live OpenAPI component, never a speculative POST", async () => {
+  const path = "/api/session/{sessionID}/permission/{requestID}/reply";
+  for (const field of ["reply", "decision", "missing", "html", "remote"] as const) {
+    const { api, requests } = setup(req => {
+      if (req.path !== "/openapi.json") return noContent();
+      if (field === "missing") return new Response(null, { status: 404 });
+      if (field === "html") return new Response("<html></html>", { headers: { "content-type": "text/html" } });
+      const property = field === "remote" ? "decision" : field;
+      const schema = { type: "object", required: [property], properties: {
+        [property]: { "$ref": field === "remote" ? "https://example.test/schema" : "#/components/schemas/Permission.Reply" },
+        message: { type: "string" },
+      } };
+      return json({ openapi: "3.1.0", paths: { [path]: { post: {
+        operationId: "session.permission.reply", responses: { "204": { description: "No Content" } },
+        requestBody: { content: { "application/json": { schema } } },
+      } } }, components: { schemas: { "Permission.Reply": { type: "string", enum: ["once", "always", "reject"] } } } });
+    }, "2.88.19");
+    const known = field === "decision" || field === "reply";
+    assert.equal((await api.replyPermission("per_fixture", "reject", sessionId)).ok, known);
+    assert.deepEqual(requests.filter(request => request.method === "POST").map(request => request.body),
+      known ? [{ [field]: "reject" }] : []);
+  }
+});
+
+test("HTTP 200 HTML does not start a native-write session", async () => {
+  const { api, requests } = setup(() => new Response("<html>documentation</html>",
+    { headers: { "content-type": "text/html" } }), "fixture", true);
+  const result = await api.createSession({ title: "fixture", permission: [], providerID: "fixture", modelID: "local-write" });
+  assert.equal(result.ok, false);
+  assert.deepEqual(requests, [{ method: "GET", path: "/openapi.json", body: null }]);
 });

@@ -6,7 +6,7 @@
  * 本轮不改那份断言），前者是本阶段要建立的能力。
  *
  * 为什么必须真跑：Seatbelt 的语义不能靠读文档确定。本机实测（见
- * `docs/COMPATIBILITY.md#审批与协作`）纠正了两处想当然：
+ * `evidence/oc10/2026-11-20/05-isolation/探针记录.md`）纠正了两处想当然：
  * ① `connect()` 不受 `file-read` 拒绝约束，socket 必须按路径单独拒绝；
  * ② profile 里的路径必须是规范化路径，否则 allow/deny 会双双落空。
  *
@@ -462,4 +462,40 @@ test("A09：daemon 实际加载的配置文件（可不在 dataRoot 下）在沙
   } finally {
     fixture.close();
   }
+});
+
+
+test("A09：默认策略拒绝合成主目录中的凭证，允许所需 CodeBuddy 配置", { skip }, async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "oc10-read-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  const dirs = [".ssh", ".aws", ".gnupg", ".codex", ".claude", ".gemini", ".qoder", ".config/gh", ".local/share/opencode"];
+  for (const dir of [...dirs, ".codebuddy"]) {
+    mkdirSync(join(home, dir), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, dir, "marker"), "synthetic", { mode: 0o600 });
+  }
+
+  const originalHome = process.env.HOME;
+  let profile: string;
+  try {
+    process.env.HOME = home;
+    profile = writeIsolationProfile(join(root, "sandbox.sb"), buildWorkerIsolationPolicy({
+      dataRoot: join(root, "data"), workspaceRoot: join(root, "work"), stateRoot: join(root, "state"),
+    }));
+  } finally {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+  }
+  const reader = 'try { process.stdout.write(require("node:fs").readFileSync(process.argv[1])) } catch (e) { process.stderr.write(e.code); process.exitCode = 1 }';
+  for (const dir of dirs) {
+    const marker = join(home, dir, "marker");
+    assert.equal(readFileSync(marker, "utf8"), "synthetic");
+    const read = await runCommand(SANDBOX_EXEC, ["-f", profile, process.execPath, "-e", reader, marker]);
+    assert.equal(read.status, 1, dir);
+    assert.match(read.stderr, /^(EACCES|EPERM)$/, dir);
+    assert.equal(read.stdout, "", dir);
+  }
+  const allowed = await runCommand(SANDBOX_EXEC, ["-f", profile, process.execPath, "-e", reader, join(home, ".codebuddy", "marker")]);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(allowed.stdout, "synthetic");
 });

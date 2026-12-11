@@ -1,24 +1,30 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
 import { BridgeStore } from "../../src/storage/index.ts";
 import { resolveDaemonPaths } from "../../src/daemon/layout.ts";
 import { WorkspaceManager } from "../../src/daemon/workspacemgr.ts";
 import { ZBridgeError } from "../../src/contracts/errors.ts";
 
-/**
- * 登记规则拒绝 $TMPDIR 下的 root，因此源工作区放在 home 专用前缀下；
- * 测试结束清理自己创建的目录。
- */
+// 源工作区与仿真的 TMPDIR 互为兄弟目录，二者均位于系统临时目录。
+const originalTmp = process.env.TMPDIR;
+let fixtureRoot: string;
+before(() => {
+  fixtureRoot = mkdtempSync(join(tmpdir(), "oc04-copy-"));
+  const simulatedTmp = join(fixtureRoot, "tmp");
+  mkdirSync(simulatedTmp, { mode: 0o700 });
+  process.env.TMPDIR = simulatedTmp;
+});
+after(() => {
+  if (originalTmp === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = originalTmp;
+  rmSync(fixtureRoot, { recursive: true, force: true });
+});
+
 function makeSourceDir(label: string): string {
-  const base = join(homedir(), ".opencode-bridge-oc04-tests");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  const dir = join(base, `wscopy-${label.slice(0, 20)}-${randomBytes(5).toString("hex")}`);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return dir;
+  return mkdtempSync(join(fixtureRoot, `ws-${label}-`));
 }
 
 interface Fixture {

@@ -92,7 +92,11 @@ cli-mcp-bridge operator decide --data-dir /absolute/private/data \
 | CodeBuddy | `codebuddyWritePreview` | `codebuddyNativeDeletePreview` |
 | Qoder | `qoderWritePreview` | `qoderNativeDeletePreview` |
 
-CodeBuddy 和 Qoder 预览要求 `auth.mode="cli-login"` 及 `approvals.mode="operator"`。OpenCode 的写入预览使用模型提供的 `write` 工具，删除按模型使用 `apply_patch` 或受控的单文件 `bash` 删除。Qoder 默认按轮新建会话，`qoderLiveSessionPreview` 可在同一运行的 daemon 中保留写入会话。
+CodeBuddy 默认从系统 CLI 安装解析 SDK，可用 `backends configure codebuddy --sdk-file /absolute/path/to/sdk-entry.js` 指定受信任的入口。受控补丁代写可通过 `--controlled-patch true` 启用，要求 `isolation.mode=auto`、`operator` 审批和 `cli-login`。生产原生 Write 保持关闭。
+
+启用 OpenCode v2 的原生写入预览前，对当前 daemon 执行 `cli-mcp-bridge operator qualify-opencode-native --data-dir <d>`。资格验证绑定当前运行条件，缺少通过记录时拒绝开启预览。
+
+Qoder 预览要求 `auth.mode="cli-login"` 及 `approvals.mode="operator"`。OpenCode 的写入预览使用模型提供的 `write` 工具，删除按模型使用 `apply_patch` 或受控的单文件 `bash` 删除。Qoder 默认按轮新建会话，`qoderLiveSessionPreview` 可在同一运行的 daemon 中保留写入会话。
 
 ### 分层自动审批
 

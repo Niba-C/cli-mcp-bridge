@@ -100,6 +100,7 @@ export class OpenCodeRunCoordinator {
   private readonly adapter: OpenCodeHttpAdapter;
   private readonly options: CoordinatorOptions;
   private readonly approvalsByRequest = new Map<string, ApprovalId>();
+  private readonly pendingStops = new Map<RunId, Promise<StopOutcome>>();
 
   constructor(store: BridgeStore, adapter: OpenCodeHttpAdapter, options: CoordinatorOptions = {}) {
     this.store = store;
@@ -447,7 +448,14 @@ export class OpenCodeRunCoordinator {
         this.warn(`observed_model_write_failed: ${error instanceof ZBridgeError ? error.code : "unknown"}`);
       }
     }
-    const finalState = this.finalize(run.runId, turn, requestOutcome);
+    // A channel can close before the process-tree stop proof arrives. Let an
+    // explicit stop settle its own state before recording an ambiguous result.
+    const pendingStop = this.pendingStops.get(run.runId);
+    if (turn.outcome.error?.code === "APPROVAL_CHANNEL_LOST" && pendingStop) {
+      await pendingStop.catch(() => undefined);
+    }
+    const stateAfterStop = store.runs.require(run.runId).state;
+    const finalState = isTerminalRunState(stateAfterStop) ? stateAfterStop : this.finalize(run.runId, turn, requestOutcome);
     const snapshot = store.getRunSnapshot(run.runId);
     return this.report(
       run.runId,
@@ -456,7 +464,7 @@ export class OpenCodeRunCoordinator {
       snapshot.resultReady,
       turn.stopCause,
       turn.observations.warnings,
-      turn.outcome.error,
+      finalState === "cancelled" ? null : turn.outcome.error,
       requestOutcome,
       turn.dispatch.messageConfirmed,
     );
@@ -600,18 +608,24 @@ export class OpenCodeRunCoordinator {
       intent: input.intent,
       graceMs: input.graceMs,
     });
+    const settled = stopping.then(outcome => {
+      if (outcome.confirmed) {
+        const target: RunState = input.intent === "interrupt" ? "interrupted" : "cancelled";
+        this.driveTo(run.runId, target, { stopMethod: outcome.method });
+      } else {
+        this.store.transitionRun(run.runId, "unknown", {
+          payload: { reason: "STOP_UNCONFIRMED", stopMethod: outcome.method },
+          at: this.now(),
+        });
+      }
+      return outcome;
+    });
+    this.pendingStops.set(run.runId, settled);
     this.options.cancelInput?.(input.runId);
-    const outcome = await stopping;
-    if (outcome.confirmed) {
-      const target: RunState = input.intent === "interrupt" ? "interrupted" : "cancelled";
-      this.driveTo(run.runId, target, { stopMethod: outcome.method });
-    } else {
-      this.store.transitionRun(run.runId, "unknown", {
-        payload: { reason: "STOP_UNCONFIRMED", stopMethod: outcome.method },
-        at: this.now(),
-      });
+    try { return await settled; }
+    finally {
+      if (this.pendingStops.get(run.runId) === settled) this.pendingStops.delete(run.runId);
     }
-    return outcome;
   }
 
   /** 供上层读取当前主体可见的快照（这里只用于离线测试与报告）。 */

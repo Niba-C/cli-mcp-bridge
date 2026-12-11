@@ -41,6 +41,7 @@ export interface ServerInstance {
   readonly pid: number | null;
   readonly runDir: string | null;
   readonly backendVersion: string | null;
+  readonly backendProtocol: "v1" | "v2" | null;
   readonly startedAt: IsoTimestamp;
   readonly endedAt: IsoTimestamp | null;
   readonly createdAt: IsoTimestamp;

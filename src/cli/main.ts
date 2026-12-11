@@ -17,6 +17,7 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
   start / restart [--config <p>] [--provider-config <p>] [--opencode <abs>]
   backends list|show <id>|configure <id>|enable|disable|default|probe
                                             管理固定后端 opencode/codebuddy/qoder
+  CodeBuddy 的 config init / backends configure 支持 --controlled-patch true|false
   models list [--backend <id>] [--available] [--from <json/jsonc>] [--json]
                                             查看允许列表或本地供应商声明的模型
   models add provider/model [--backend <id>] [--from <json/jsonc>] [--default]
@@ -47,6 +48,7 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
            [--opencode <abs>]               前台运行 daemon（内部/调试入口）
   daemon stop --data-dir <d>                通过 operator 通道关停 daemon
   daemon status --data-dir <d> [--json]     查询 daemon 状态
+  operator qualify-opencode-native --data-dir <d>  在隔离环境验收本 daemon 的实际 OpenCode CLI
   operator approvals --data-dir <d> [--json]      列出待批审批（operator 通道）
   operator decide --data-dir <d> --approval-id <id> --decision allow_once|allow_always|deny
            --payload-hash <h> --server-epoch <n> --attempt-id <a> [--json]

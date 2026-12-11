@@ -84,6 +84,17 @@ function query(params) {
   captured.steeringRequests = [];
 
   const prompt = String(params.prompt ?? "");
+  let sessionId = "cb-fake-session";
+  // A hanging first turn can materialize the requested session before reporting init.
+  if (logPath !== null) {
+    const binding = `${logPath}.session`;
+    if (typeof options.sessionId === "string" && prompt.includes("SCENARIO:hang")) {
+      sessionId = options.sessionId;
+      fs.writeFileSync(binding, sessionId);
+    } else if (typeof options.resume === "string" && fs.existsSync(binding)) {
+      sessionId = fs.readFileSync(binding, "utf8");
+    }
+  }
   const proposedOperations = prompt.includes("SCENARIO:oc10-auto-operation-examples") ? [
     "<<<ZBRIDGE_PATCH", "*** Begin Patch", "*** Update File: seed.txt", "+changed", "*** End Patch", "ZBRIDGE_PATCH>>>",
     "<<<ZBRIDGE_COMMAND", "smoke", "ZBRIDGE_COMMAND>>>",
@@ -116,8 +127,8 @@ function query(params) {
       async sendControlRequest(request) {
         captured.steeringRequests.push(request);
         persist();
-        return { session_id: "cb-fake-session", steered: request.subtype === "steer" &&
-          request.session_id === "cb-fake-session" && prompt.includes("SCENARIO:question") };
+        return { session_id: sessionId, steered: request.subtype === "steer" &&
+          request.session_id === sessionId && prompt.includes("SCENARIO:question") };
       },
     },
     async connect() {
@@ -186,7 +197,7 @@ function query(params) {
               subtype: "error_during_execution",
               is_error: true,
               errors: ["interrupted"],
-              session_id: "cb-fake-session",
+              session_id: sessionId,
               usage: { input_tokens: 1, output_tokens: 1 },
               num_turns: 1,
             });
@@ -200,7 +211,7 @@ function query(params) {
         yield {
           type: "system",
           subtype: "init",
-          session_id: "cb-fake-session",
+          session_id: sessionId,
           model: captured.model ?? "fake-model",
           codebuddy_code_version: "2.173.0-fake",
           tools: ["Read", "Write", "Bash"],
@@ -321,7 +332,7 @@ function query(params) {
         yield {
           type: "assistant",
           uuid: "as_1",
-          session_id: "cb-fake-session",
+          session_id: sessionId,
           message: {
             id: "msg_1",
             role: "assistant",
@@ -338,7 +349,7 @@ function query(params) {
             subtype: "error_during_execution",
             is_error: true,
             errors: ["fake 执行错误"],
-            session_id: "cb-fake-session",
+            session_id: sessionId,
             usage: { input_tokens: 3, output_tokens: 5 },
             num_turns: 1,
           };
@@ -349,7 +360,7 @@ function query(params) {
           subtype: "success",
           is_error: false,
           result: proposedOperations ?? (prompt.includes("SCENARIO:long-result") ? "结果🙂".repeat(7_000) : "FAKE 结果"),
-          session_id: "cb-fake-session",
+          session_id: sessionId,
           usage: { input_tokens: 3, output_tokens: 5 },
           num_turns: 1,
         };

@@ -509,3 +509,19 @@ test("OC-09 复核 P1：超时后 worker 连 shutdown 都卡死时，仍由进�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+test("CodeBuddy 拒绝将错误的原生会话当作续接", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sdk-resume-mismatch-"));
+  const adapter = makeAdapter(root);
+  const original = "requested-native-session";
+  try {
+    await adapter.loadSession({ backendSessionId: original, serverEpoch: 1, backendVersion: null });
+    const outcome = await adapter.execute(spec("SCENARIO:text"), denySink());
+    assert.equal(outcome.error?.code, "BACKEND_PROTOCOL_MISMATCH");
+    assert.equal(adapter.backendSessionId, original);
+  } finally {
+    await adapter.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

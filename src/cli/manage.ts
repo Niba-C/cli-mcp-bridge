@@ -1,3 +1,5 @@
+import { codebuddyControlledPatchEnabled } from "../contracts/config.ts";
+import { ZBridgeError } from "../contracts/errors.ts";
 /** 本机操作者的便捷入口；复用 daemon 命令，不向 MCP 暴露管理操作。 */
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -39,16 +41,14 @@ import { RECOMMENDED_APPROVAL_MODEL } from "../contracts/model-review.ts";
 import { checkNativeApprovalMode, isNativeApprovalMode } from "../contracts/execution-policy.ts";
 import {
   CODEBUDDY_ADAPTER_ID,
-  CODEBUDDY_PINNED_CLI_VERSION,
   CONFIG_SCHEMA_VERSION,
   OPENCODE_ADAPTER_ID,
-  OPENCODE_PINNED_VERSION,
   QODER_ADAPTER_ID,
   QODER_PINNED_CLI_VERSION,
   isBackendId,
-  isSupportedOpencodeVersion,
   type BackendId,
 } from "../contracts/version.ts";
+import { resolveCodebuddySystemSdk } from "../backend/codebuddy/system-sdk.ts";
 import { backendEntryFingerprint, privateFileDigest, providerEntriesDigest } from "../core/config-fingerprint.ts";
 import { defaultDataRoot, resolveDataPaths } from "../core/paths.ts";
 import { ipcCall } from "../daemon/ipc.ts";
@@ -74,7 +74,6 @@ const EXIT = {
 const PATH_FLAGS = ["config", "data-dir", "provider-config"];
 const BACKEND_KEYS = ["opencode", "codebuddy", "qoder"] as const;
 const SDK_PINNED_VERSION = {
-  codebuddy: CODEBUDDY_PINNED_CLI_VERSION,
   qoder: QODER_PINNED_CLI_VERSION,
 } as const;
 const ADAPTER_ID: Readonly<Record<BackendId, string>> = {
@@ -383,12 +382,13 @@ function requireAbsoluteExecutable(path: string, label: string): string {
 }
 
 /** 只读取版本号，不进入交互；输出里的其它内容一律不打印。 */
-function observedCliVersion(executable: string, env: NodeJS.ProcessEnv = process.env): string {
+function observedCliVersion(executable: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): string {
   const result = spawnSync(executable, ["--version"], {
     encoding: "utf8",
     timeout: 5_000,
     maxBuffer: 64 * 1024,
     env,
+    cwd,
   });
   if (result.error !== undefined) {
     throw new ManagementError(EXIT.precondition, "CLI_VERSION_UNAVAILABLE", `无法运行 ${executable} --version: ${result.error.message}`);
@@ -405,6 +405,12 @@ function observedCliVersion(executable: string, env: NodeJS.ProcessEnv = process
   return observed;
 }
 
+interface CheckedExecutable {
+  readonly path: string;
+  readonly executableRealpath: string;
+  readonly version: string;
+}
+
 function assertCliVersion(executable: string, observed: string, expected: string): void {
   if (observed === expected) return;
   throw new ManagementError(EXIT.precondition, "CLI_VERSION_MISMATCH", `${executable} 版本为 ${observed}，与锁定版本 ${expected} 不符`, {
@@ -413,40 +419,49 @@ function assertCliVersion(executable: string, observed: string, expected: string
   });
 }
 
-interface CheckedExecutable {
-  readonly path: string;
-  readonly version: string;
-}
-
-function checkedExecutable(raw: string, expected: string): CheckedExecutable {
+function checkedExecutable(raw: string, expected: string): { path: string; version: string } {
   const path = requireAbsoluteExecutable(raw, "CLI 可执行文件");
   const version = observedCliVersion(path);
   assertCliVersion(path, version, expected);
   return { path, version };
 }
 
-function checkedOpencodeExecutable(raw: string, expected?: string): CheckedExecutable {
-  const path = requireAbsoluteExecutable(raw, "OpenCode 可执行文件");
+function checkedCodebuddyExecutable(raw: string): { path: string; version: string | null } {
+  const path = requireAbsoluteExecutable(raw, "CodeBuddy CLI");
+  const root = mkdtempSync(join(tmpdir(), "ocbridge-codebuddy-version-"));
+  try {
+    return { path, version: observedCliVersion(path, {
+      PATH: process.env["PATH"], HOME: root, TMPDIR: root, CODEBUDDY_CONFIG_DIR: root,
+      XDG_CONFIG_HOME: root, XDG_CACHE_HOME: root, XDG_DATA_HOME: root, XDG_STATE_HOME: root, DISABLE_AUTOUPDATER: "1",
+    }, root) };
+  } catch (error) {
+    if (!(error instanceof ManagementError)) throw error;
+    return { path, version: null };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function checkedOpencodeExecutable(raw: string): CheckedExecutable {
+  const executable = requireAbsoluteExecutable(raw, "OpenCode 可执行文件");
+  const path = resolve(raw);
   // 新版 CLI 在输出 --version 前也会初始化本地日志。
   const versionRoot = mkdtempSync(join(tmpdir(), "ocbridge-version-"));
   try {
-    const version = observedCliVersion(path, {
-      ...process.env,
+    const version = observedCliVersion(executable, {
+      PATH: process.env["PATH"],
+      HOME: versionRoot,
+      TMPDIR: versionRoot,
       XDG_CONFIG_HOME: versionRoot,
       XDG_CACHE_HOME: versionRoot,
       XDG_DATA_HOME: versionRoot,
       XDG_STATE_HOME: versionRoot,
-    });
-    if (expected !== undefined) {
-      assertCliVersion(path, version, expected);
-    } else if (!isSupportedOpencodeVersion(version)) {
-      throw new ManagementError(
-        EXIT.precondition, "CLI_VERSION_MISMATCH",
-        `${path} 版本为 ${version}，需要 OpenCode ${OPENCODE_PINNED_VERSION} 或 2.x.y 稳定版`,
-        { observed: version },
-      );
-    }
-    return { path, version };
+      OPENCODE_DISABLE_AUTOUPDATE: "1",
+    }, versionRoot);
+    return { path, version, executableRealpath: executable };
+  } catch (error) {
+    if (!(error instanceof ManagementError)) throw error;
+    return { path, version: "unobserved", executableRealpath: executable };
   } finally {
     rmSync(versionRoot, { recursive: true, force: true });
   }
@@ -551,7 +566,7 @@ function assertOpencodeReady(
   if (executableRaw === null || executableRaw === undefined) {
     throw new ManagementError(EXIT.precondition, "OPENCODE_EXECUTABLE_MISSING", "缺少 OpenCode 可执行文件；用 --opencode <绝对路径> 或 backends configure opencode --executable 指定");
   }
-  const executable = checkedOpencodeExecutable(executableRaw, entry.pinnedVersion).path;
+  const executable = checkedOpencodeExecutable(executableRaw).path;
   const providerRaw = optionalString(flags, "provider-config") ?? entry.providerConfigFile;
   if (providerRaw === null || providerRaw === undefined) {
     throw new ManagementError(EXIT.precondition, "PROVIDER_CONFIG_MISSING", "缺少 OpenCode 供应商配置文件；用 --provider-config <绝对路径> 或写入配置后再启动");
@@ -602,7 +617,8 @@ function prepareStart(flags: Flags, paths: ReturnType<typeof managementPaths>): 
       startFlags["provider-config"] = plan.providerPath;
       startFlags["opencode"] = plan.executable;
     } else {
-      checkedExecutable(entry.executable, entry.pinnedVersion);
+      if (entry.adapter === QODER_ADAPTER_ID) checkedExecutable(entry.executable, entry.pinnedVersion);
+      else requireAbsoluteExecutable(entry.executable, "CLI 可执行文件");
       assertAuthUsable(id, entry.auth);
     }
   }
@@ -657,6 +673,7 @@ interface BackendView {
   readonly allowedModels: readonly string[];
   readonly configuredVersion: string | null;
   readonly observedVersion: string | null;
+  readonly recentProbeVersion?: string;
   readonly restartRequired: boolean | null;
   readonly appliesOnNextStart: boolean | null;
   readonly differences: readonly string[];
@@ -767,6 +784,9 @@ function buildSnapshot(
           ? "unknown"
           : "not_started";
     const observedVersion = stringValue(detail?.["observedVersion"]);
+    const currentExecutable = running && stringValue(detail?.["executableSource"]) === "cli_override"
+      ? stringValue(detail?.["executable"]) : entry?.executable ?? null;
+    const recentProbeVersion = entry === undefined ? undefined : matchingRecentProbeVersion(dataDir, id, currentExecutable);
     const defaultModel = (() => {
       if (entry === undefined) return stringValue(detail?.["defaultModel"]);
       if (entry.adapter === OPENCODE_ADAPTER_ID) return buildModelGate(entry.modelProfiles).defaultRef;
@@ -797,6 +817,7 @@ function buildSnapshot(
       allowedModels,
       configuredVersion: entry?.pinnedVersion ?? null,
       observedVersion,
+      ...(recentProbeVersion === undefined ? {} : { recentProbeVersion }),
       restartRequired,
       appliesOnNextStart,
       differences,
@@ -1156,8 +1177,9 @@ interface ProbeCache {
   readonly backendId: string;
   readonly adapter: string;
   readonly executable: string;
+  readonly executableRealpath?: string;
   readonly configuredVersion: string;
-  readonly observedVersion: string;
+  readonly observedVersion: string | null;
   readonly versionMatch: boolean;
   readonly checkedAt: string;
   readonly online: boolean;
@@ -1186,6 +1208,21 @@ function readProbeCache(dataRoot: string, id: BackendId): ObjectValue | null {
     return object(parsed) ? parsed : null;
   } catch {
     return null;
+  }
+}
+
+function matchingRecentProbeVersion(dataRoot: string, id: BackendId, executable: string | null): string | undefined {
+  if (executable === null || !isAbsolute(executable)) return undefined;
+  const probe = readProbeCache(dataRoot, id);
+  if (probe?.["backendId"] !== id) return undefined;
+  const version = stringValue(probe["observedVersion"]);
+  if (version === null || !/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)) return undefined;
+  // A legacy canonical path is usable. A legacy symlink cannot identify its past target.
+  const probedExecutable = probe["executableRealpath"] ?? probe["executable"];
+  try {
+    return probedExecutable === requireAbsoluteExecutable(executable, "CLI 可执行文件") ? version : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -1260,7 +1297,9 @@ async function queryOnlineCatalog(
       backendId: id as "codebuddy" | "qoder",
       executable,
       authFile: entry.auth.mode === "credential-file" ? entry.auth.file : null,
-      ...(testSdkModule === undefined ? {} : { testSdkModuleId: testSdkModule }),
+      ...(entry.adapter === CODEBUDDY_ADAPTER_ID
+        ? { testSdkModuleId: testSdkModule ?? resolveCodebuddySystemSdk(executable, entry.controlledPatchSdkFile ?? entry.sdkFile) }
+        : testSdkModule === undefined ? {} : { testSdkModuleId: testSdkModule }),
     });
   } catch (error) {
     if (error instanceof OnlineCatalogError) {
@@ -1287,10 +1326,32 @@ function declaredCapability(support: "supported" | "unknown" | "unsupported" | "
   };
 }
 
+function sdkApprovalDiagnostics(id: BackendId) {
+  if (id !== "codebuddy") return null;
+  return {
+    nativeEdit: {
+      status: "unverified",
+      enforcement: "disabled",
+      limitation: "当前探测未验证真实文件变更前的拒绝、单次批准和取消",
+    },
+    platformAuto: {
+      status: "unverified",
+      enforcement: "disabled",
+      limitation: "平台 auto 的写入拒绝未验证，使用 operator",
+    },
+    approvalReviewer: {
+      status: "unverified",
+      enforcement: "baseline_only",
+      limitation: "仅使用已有独立审批验收的 CLI/SDK 组合，并逐次验证无工具约束、模型和裁决回执；验证失败时转人工",
+    },
+  };
+}
+
 function localCapabilities(id: BackendId): ObjectValue {
   const sdk = id !== "opencode";
   return {
     adapterId: ADAPTER_ID[id],
+    sdkApprovalDiagnostics: sdkApprovalDiagnostics(id),
     methods: {
       health: declaredCapability("supported"),
       createSession: declaredCapability("supported"),
@@ -1320,6 +1381,15 @@ function requireBackendEntry(loaded: LoadedProduct, id: BackendId): BackendConfi
   return entry;
 }
 
+function controlledPatchFlag(flags: Flags, id: BackendId): boolean | undefined {
+  const value = optionalString(flags, "controlled-patch");
+  if (value === undefined) return undefined;
+  if (id !== "codebuddy" || (value !== "true" && value !== "false")) {
+    throw new UsageError("--controlled-patch true|false 只用于 CodeBuddy");
+  }
+  return value === "true";
+}
+
 function buildConfiguredEntry(
   id: BackendId,
   existing: BackendConfigEntry | undefined,
@@ -1330,6 +1400,13 @@ function buildConfiguredEntry(
   const authFlag = optionalString(flags, "auth");
   const authFileFlag = optionalString(flags, "auth-file");
   const providerFlag = optionalString(flags, "provider-config");
+  const protocol = optionalString(flags, "protocol");
+  if (protocol !== undefined && (id !== "opencode" || (protocol !== "v1" && protocol !== "v2"))) {
+    throw new UsageError("--protocol v1|v2 只用于 OpenCode");
+  }
+  const sdkFile = optionalString(flags, "sdk-file");
+  const controlledPatch = controlledPatchFlag(flags, id);
+  if (sdkFile !== undefined && id !== "codebuddy") throw new UsageError("--sdk-file 只用于 CodeBuddy");
 
   if (id !== "opencode" && providerFlag !== undefined) {
     throw new UsageError("--provider-config 仅用于 OpenCode；不能用它给 CodeBuddy/Qoder 导入 provider");
@@ -1347,7 +1424,8 @@ function buildConfiguredEntry(
     }
     const executableRaw = executableFlag ?? previous?.executable ?? null;
     if (executableRaw === null) throw new UsageError("首次配置 OpenCode 必须提供 --executable <绝对路径>");
-    const executable = checkedOpencodeExecutable(executableRaw, executableFlag === undefined ? previous?.pinnedVersion : undefined);
+    const configuredProtocol = protocol ?? previous?.protocol;
+    const executable = checkedOpencodeExecutable(executableRaw);
     const modelProfiles = (() => {
       if (previous !== undefined) return previous.modelProfiles;
       if (modelFlag === undefined) throw new UsageError("首次配置 OpenCode 必须提供 --model <providerID/modelID>");
@@ -1360,6 +1438,7 @@ function buildConfiguredEntry(
         adapter: OPENCODE_ADAPTER_ID,
         enabled: previous?.enabled ?? true,
         pinnedVersion: executable.version,
+        ...(configuredProtocol === undefined ? {} : { protocol: configuredProtocol }),
         executable: executable.path,
         providerConfigFile: providerConfigFile ?? previous?.providerConfigFile ?? null,
         modelProfiles,
@@ -1374,7 +1453,8 @@ function buildConfiguredEntry(
   }
   const executableRaw = executableFlag ?? previous?.executable;
   if (executableRaw === undefined) throw new UsageError("首次配置该后端必须提供 --executable <绝对路径>");
-  const checked = checkedExecutable(executableRaw, SDK_PINNED_VERSION[id]);
+  const checked = id === "codebuddy" ? checkedCodebuddyExecutable(executableRaw) : checkedExecutable(executableRaw, SDK_PINNED_VERSION.qoder);
+  const configuredVersion = checked.version ?? previous?.pinnedVersion ?? (id === "qoder" ? SDK_PINNED_VERSION.qoder : "unobserved");
   const auth = (() => {
     if (authFlag !== undefined) return policyAuth(id, authFlag, authFileFlag);
     if (authFileFlag !== undefined) throw new UsageError("--auth-file 需要同时提供 --auth credential-file");
@@ -1396,14 +1476,19 @@ function buildConfiguredEntry(
       entry: {
         adapter: CODEBUDDY_ADAPTER_ID,
         enabled: previous?.enabled ?? false,
-        pinnedVersion: CODEBUDDY_PINNED_CLI_VERSION,
+        pinnedVersion: configuredVersion,
         executable: checked.path,
         auth,
         models,
+        ...(sdkFile !== undefined ? { sdkFile: resolveCodebuddySystemSdk(checked.path, sdkFile) }
+          : previous?.adapter === CODEBUDDY_ADAPTER_ID && previous.sdkFile !== undefined ? { sdkFile: previous.sdkFile } : {}),
+        controlledPatch: controlledPatch ?? (previous?.adapter === CODEBUDDY_ADAPTER_ID && codebuddyControlledPatchEnabled(previous)),
+        ...(sdkFile === undefined && previous?.adapter === CODEBUDDY_ADAPTER_ID && previous.controlledPatchSdkFile !== undefined
+          ? { controlledPatchSdkFile: previous.controlledPatchSdkFile } : {}),
         // OC-10-04：重新配置保留已有审批策略，默认 operator。
         approvals: previous?.approvals ?? { mode: "operator" },
       },
-      configuredVersion: checked.version,
+      configuredVersion,
     };
   }
   return {
@@ -1416,7 +1501,7 @@ function buildConfiguredEntry(
       models,
       approvals: previous?.approvals ?? { mode: "operator" },
     },
-    configuredVersion: checked.version,
+    configuredVersion,
   };
 }
 
@@ -1425,11 +1510,12 @@ function assertCompleteForEnable(id: BackendId, entry: BackendConfigEntry): void
     if (entry.executable === null) {
       throw new ManagementError(EXIT.precondition, "BACKEND_INCOMPLETE", "OpenCode 缺少 --executable；先执行 backends configure opencode");
     }
-    checkedOpencodeExecutable(entry.executable, entry.pinnedVersion);
+    checkedOpencodeExecutable(entry.executable);
     if (entry.providerConfigFile !== null) readProviderFile(entry.providerConfigFile);
     return;
   }
-  checkedExecutable(entry.executable, entry.pinnedVersion);
+  if (entry.adapter === QODER_ADAPTER_ID) checkedExecutable(entry.executable, entry.pinnedVersion);
+  else requireAbsoluteExecutable(entry.executable, "CLI 可执行文件");
   assertAuthUsable(id, entry.auth);
 }
 
@@ -1513,14 +1599,16 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
       authFile: entry.adapter === OPENCODE_ADAPTER_ID || entry.auth.mode === "cli-login" ? null : entry.auth.file,
       // OC-10-04：审批来源与模式；opencode 没有这项配置。
       approvals: entry.adapter === OPENCODE_ADAPTER_ID ? null : entry.approvals,
+      ...(entry.adapter === CODEBUDDY_ADAPTER_ID ? { controlledPatch: codebuddyControlledPatchEnabled(entry) } : {}),
       probe: readProbeCache(paths.data, id as BackendId),
+      sdkApprovalDiagnostics: sdkApprovalDiagnostics(id as BackendId),
       differences: view?.differences ?? [],
     };
-    return response(flags, detail, `${String(id)}：${entry.enabled ? "已启用" : "已禁用"}；默认模型=${view?.defaultModel ?? "无"}；版本=${entry.pinnedVersion}`);
+    return response(flags, detail, `${String(id)}：${entry.enabled ? "已启用" : "已禁用"}；默认模型=${view?.defaultModel ?? "无"}；版本=${entry.pinnedVersion}${entry.adapter === OPENCODE_ADAPTER_ID ? "" : "\n原生编辑、平台自动审批及适用的独立审批复核需单独验证；目录成功不开放这些能力"}`);
   }
 
   if (action === "configure") {
-    assertKnownFlags(flags, ["config", "data-dir", "executable", "model", "auth", "auth-file", "provider-config"]);
+    assertKnownFlags(flags, ["config", "data-dir", "executable", "model", "auth", "auth-file", "provider-config", "sdk-file", "protocol", "controlled-patch"]);
     const loaded = requireDiskConfig(paths.config);
     const existing = loaded.config.backends[id as BackendId];
     const modelFlag = optionalString(flags, "model");
@@ -1555,7 +1643,7 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
         backup: written.backup,
         restartRequired: true,
       },
-      `${String(id)} 已登记：${built.entry.enabled ? "启用" : "禁用"}；锁定版本 ${built.configuredVersion}\n${RESTART_NOTE}${written.backup === null ? "" : `\n备份：${written.backup}`}`,
+      `${String(id)} 已登记：${built.entry.enabled ? "启用" : "禁用"}；登记版本 ${built.configuredVersion}\n${RESTART_NOTE}${written.backup === null ? "" : `\n备份：${written.backup}`}`,
     );
   }
 
@@ -1680,8 +1768,8 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
     throw new ManagementError(EXIT.precondition, "EXECUTABLE_MISSING", `后端 ${String(id)} 未记录可执行文件；先执行 backends configure`);
   }
   const checked = entry.adapter === OPENCODE_ADAPTER_ID
-    ? checkedOpencodeExecutable(executableRaw, entry.pinnedVersion)
-    : checkedExecutable(executableRaw, entry.pinnedVersion);
+    ? checkedOpencodeExecutable(executableRaw)
+    : entry.adapter === CODEBUDDY_ADAPTER_ID ? checkedCodebuddyExecutable(executableRaw) : checkedExecutable(executableRaw, SDK_PINNED_VERSION.qoder);
   if (entry.adapter !== OPENCODE_ADAPTER_ID) assertAuthUsable(id as BackendId, entry.auth);
   if (flags["online"] === true) {
     if (entry.adapter === OPENCODE_ADAPTER_ID) {
@@ -1715,13 +1803,14 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
         restartRequired: false,
         note: "在线目录来自 SDK 目录接口；未发送 prompt、未改允许列表；账户实际可用性仍需真实模型验收",
       },
-      `${String(id)} 在线探测完成：版本 ${checked.version}（锁定 ${entry.pinnedVersion}）；目录 ${catalog.models.length} 个模型\n能力/目录缓存：${onlineCachePath}\n未发送 prompt、未改允许列表`,
+      `${String(id)} 在线探测完成：版本 ${checked.version ?? "未观测"}（登记 ${entry.pinnedVersion}）；目录 ${catalog.models.length} 个模型\n能力/目录缓存：${onlineCachePath}\n未验证原生编辑或审批行为；未发送 prompt、未改允许列表`,
     );
   }
   const cache: ProbeCache = {
     backendId: id as string,
     adapter: ADAPTER_ID[id as BackendId],
     executable: checked.path,
+    ...("executableRealpath" in checked ? { executableRealpath: checked.executableRealpath } : {}),
     configuredVersion: entry.pinnedVersion,
     observedVersion: checked.version,
     versionMatch: checked.version === entry.pinnedVersion,
@@ -1731,11 +1820,20 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
     capabilities: localCapabilities(id as BackendId),
     models: { source: "unavailable", discoveredAt: null, available: [] },
   };
+  let sdkStatus: ObjectValue | undefined;
+  if (entry.adapter === CODEBUDDY_ADAPTER_ID) {
+    try {
+      sdkStatus = { status: "resolved", entry: resolveCodebuddySystemSdk(checked.path, entry.controlledPatchSdkFile ?? entry.sdkFile) };
+    } catch (error) {
+      if (!(error instanceof ZBridgeError)) throw error;
+      sdkStatus = { status: "unavailable", reason: error.details?.["reason"] ?? "codebuddy_system_sdk_missing", message: error.message };
+    }
+  }
   const cachePath = writeProbeCache(paths.data, id as BackendId, cache);
   return response(
     flags,
-    { ...cache, cachePath, restartRequired: false, note: "本地版本检查不启动 SDK 会话、不发送 prompt" },
-    `${String(id)} 探测完成：版本 ${checked.version}（锁定 ${entry.pinnedVersion}）\n能力声明已缓存：${cachePath}\n未启动模型任务，未查询在线账户/模型目录`,
+    { ...cache, ...(sdkStatus === undefined ? {} : { sdkStatus }), cachePath, restartRequired: false, note: "本地版本检查不启动 SDK 会话、不发送 prompt" },
+    `${String(id)} 探测完成：版本 ${checked.version ?? "未观测"}（登记 ${entry.pinnedVersion}）\n能力声明已缓存：${cachePath}\n未启动模型任务，未查询在线账户/模型目录${sdkStatus?.["status"] === "unavailable" ? `\n${String(sdkStatus["message"])}` : ""}`,
   );
 }
 
@@ -1968,9 +2066,11 @@ async function sdkModelsCommand(positional: readonly string[], flags: Flags, id:
     if (entry.executable === null) {
       throw new ManagementError(EXIT.precondition, "EXECUTABLE_MISSING", `后端 ${id} 未记录可执行文件；先执行 backends configure`);
     }
-    const checked = checkedExecutable(entry.executable, entry.pinnedVersion);
+    const executable = entry.adapter === QODER_ADAPTER_ID
+      ? checkedExecutable(entry.executable, entry.pinnedVersion).path
+      : requireAbsoluteExecutable(entry.executable, "CLI 可执行文件");
     assertAuthUsable(id, entry.auth);
-    const catalog = await queryOnlineCatalog(flags, id, entry, checked.path);
+    const catalog = await queryOnlineCatalog(flags, id, entry, executable);
     writeModelsCache(paths.data, id, catalog);
     const service = await serviceState(paths.data);
     const restart = modelsRestartState(loaded, id, service, paths.config, paths.data);
@@ -2139,20 +2239,22 @@ async function modelsCommand(positional: readonly string[], flags: Flags): Promi
 
 // ---------------------------------------------------------------- config
 
-function sdkConfigTemplate(id: keyof typeof SDK_PINNED_VERSION, executable: string, model: string, auth: AuthConfig): ProductConfig {
+function sdkConfigTemplate(id: "codebuddy" | "qoder", executable: string, model: string, auth: AuthConfig, controlledPatch = false): ProductConfig {
   const entry = {
     adapter: id === "codebuddy" ? CODEBUDDY_ADAPTER_ID : QODER_ADAPTER_ID,
     enabled: true,
-    pinnedVersion: SDK_PINNED_VERSION[id],
+    pinnedVersion: id === "qoder" ? SDK_PINNED_VERSION.qoder : checkedCodebuddyExecutable(executable).version ?? "unobserved",
     executable,
     auth,
     models: { default: model, allowed: [model] },
+    ...(id === "codebuddy" ? { controlledPatch } : {}),
   };
   const checked = validateConfigObject({
     schemaVersion: CONFIG_SCHEMA_VERSION,
     mode: "personal",
     defaultBackend: id,
     backends: { [id]: entry },
+    ...(controlledPatch ? { isolation: { mode: "auto" } } : {}),
     workspaces: [],
     limits: {},
     transport: { stdio: true, http: { enabled: false, bind: "127.0.0.1" } },
@@ -2162,7 +2264,7 @@ function sdkConfigTemplate(id: keyof typeof SDK_PINNED_VERSION, executable: stri
 }
 
 function configInitCommand(flags: Flags): CommandResult {
-  assertKnownFlags(flags, ["out", "force", "backend", "executable", "model", "auth", "auth-file"]);
+  assertKnownFlags(flags, ["out", "force", "backend", "executable", "model", "auth", "auth-file", "controlled-patch"]);
   const outFlag = optionalString(flags, "out");
   if (outFlag === undefined) throw new UsageError("缺少必填参数 --out");
   if (!isAbsolute(outFlag)) throw new UsageError("--out 必须是绝对路径");
@@ -2171,6 +2273,7 @@ function configInitCommand(flags: Flags): CommandResult {
     return response(flags, { created: null, schemaVersion: CONFIG_SCHEMA_VERSION }, `拒绝覆盖已存在的文件: ${out}（如确需覆盖请加 --force）`, EXIT.precondition);
   }
   const id = parseBackendId(optionalString(flags, "backend") ?? "opencode");
+  const controlledPatch = controlledPatchFlag(flags, id);
   let config: ProductConfig;
   if (id === "opencode") {
     if (optionalString(flags, "executable") !== undefined || optionalString(flags, "model") !== undefined || optionalString(flags, "auth") !== undefined || optionalString(flags, "auth-file") !== undefined) {
@@ -2188,7 +2291,7 @@ function configInitCommand(flags: Flags): CommandResult {
     if (problem !== null) throw new UsageError(`--model 不合法：${problem}`);
     const executable = requireAbsoluteExecutable(executableRaw, "CLI 可执行文件");
     const auth = policyAuth(id, authMode, optionalString(flags, "auth-file"));
-    config = sdkConfigTemplate(id, executable, model, auth);
+    config = sdkConfigTemplate(id, executable, model, auth, controlledPatch);
   }
   mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
   writeFileSync(out, json(config), { mode: 0o600 });
@@ -2322,7 +2425,7 @@ async function configMigrateCommand(flags: Flags): Promise<CommandResult> {
   );
 }
 
-function reviewerBackend(config: ProductConfig): SdkEntry | undefined {
+function reviewerBackend(config: ProductConfig) {
   const entry = config.backends.codebuddy;
   return entry?.adapter === CODEBUDDY_ADAPTER_ID && entry.enabled && entry.auth.mode === "cli-login" ? entry : undefined;
 }
@@ -2331,9 +2434,9 @@ async function refreshReviewerCatalog(flags: Flags, paths: ReturnType<typeof man
   if (entry?.executable == null) {
     throw new ManagementError(EXIT.precondition, "APPROVAL_REVIEWER_UNAVAILABLE", "请先启用使用本机登录的 CodeBuddy");
   }
-  const executable = checkedExecutable(entry.executable, entry.pinnedVersion);
+  const executable = requireAbsoluteExecutable(entry.executable, "CLI 可执行文件");
   assertAuthUsable("codebuddy", entry.auth);
-  const catalog = await queryOnlineCatalog(flags, "codebuddy", entry, executable.path);
+  const catalog = await queryOnlineCatalog(flags, "codebuddy", entry, executable);
   writeModelsCache(paths.data, "codebuddy", catalog);
   return catalog;
 }
@@ -2380,7 +2483,9 @@ async function approvalReviewerCommand(positional: readonly string[], flags: Fla
       const current = requireDiskConfig(paths.config);
       const currentEntry = reviewerBackend(current.config);
       if (canonicalJson(current.config.approvalReviewer ?? null) !== canonicalJson(previous ?? null) ||
-          currentEntry?.executable !== entry?.executable || currentEntry?.pinnedVersion !== entry?.pinnedVersion) {
+          currentEntry?.executable !== entry?.executable ||
+          (currentEntry?.controlledPatchSdkFile ?? currentEntry?.sdkFile) !== (entry?.controlledPatchSdkFile ?? entry?.sdkFile) ||
+          current.config.isolation.mode !== loaded.config.isolation.mode) {
         throw new ManagementError(EXIT.precondition, "CONFIG_CHANGED", "查询期间审批设置或 CodeBuddy 配置已变化，请刷新后再试");
       }
       loaded = current;
@@ -2410,6 +2515,7 @@ async function approvalReviewerCommand(positional: readonly string[], flags: Fla
     model: selected?.model ?? null,
     runningModel: applied === null ? null : stringValue(applied["activeModel"]),
     runtimeKnown: applied !== null,
+    behaviorVerification: sdkApprovalDiagnostics("codebuddy")?.approvalReviewer,
     serviceState: service.state,
     otherConfig,
     restartRequired: running && !otherConfig && reviewerRestartRequired(loaded.config, service.status),
@@ -2425,7 +2531,8 @@ async function approvalReviewerCommand(positional: readonly string[], flags: Fla
     backup,
   };
   const heading = selected !== undefined && enabled ? `独立模型审批 ${selected.model}` : "规则与人工审批";
-  return response(flags, view, backup === null ? heading : `${heading}\n已保存，后台下次启动时加载。\n备份 ${backup}`);
+  const behaviorNote = enabled ? "\n独立复核行为需单独验证；复核不可用时转人工。" : "";
+  return response(flags, view, backup === null ? heading + behaviorNote : `${heading}\n已保存，后台下次启动时加载。\n备份 ${backup}${behaviorNote}`);
 }
 
 export async function runConfigCommand(positional: readonly string[], flags: Flags): Promise<CommandResult> {

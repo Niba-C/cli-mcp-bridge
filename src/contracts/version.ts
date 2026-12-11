@@ -92,7 +92,10 @@ export function opencodeModelUsesApplyPatch(modelId: string): boolean {
  * - @tencent-ai/agent-sdk 0.3.291 + 本机 codebuddy 2.173.0（homebrew 原生二进制，
  *   经受控 .exe 绑定触发 SDK directExecute；SDK 包内自带 CLI 是 2.176.0，不可用）；
  * - @qoder-ai/qoder-agent-sdk 1.0.56（qoderCliVersion=1.1.78）+ 本机 qodercli 1.1.78。
- * 证据：evidence/oc09/2026-10-25/baseline/报告.md。
+ * CLI 2.190.0／SDK 0.3.311 已通过直接 SDK 及 Adapter 候选的隔离 Write，
+ * 生产原生 Write 仍关闭。版本用于诊断。原生 Write 的准入依据
+ * 是对应运行路径的有效工具集、审批、文件字节和进程回收验收。
+ * 历史验证见 docs/COMPATIBILITY.md。
  */
 export const CODEBUDDY_PINNED_CLI_VERSION = "2.173.0";
 export const QODER_PINNED_CLI_VERSION = "1.1.78";

@@ -20,11 +20,6 @@ export const OPENCODE_API = {
   question: "/question",
 } as const;
 
-/** 2.0.4 introduced session forms and durable idle transcript records. */
-export function opencodeV2HasForms(version: string): boolean {
-  return version.startsWith("2.") && !/^2\.0\.[0-3]$/.test(version);
-}
-
 export function sessionPath(sessionId: string): string {
   return `/session/${encodeURIComponent(sessionId)}`;
 }

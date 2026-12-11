@@ -20,7 +20,7 @@ import {
 } from "./client.ts";
 import type { HttpFailure, HttpResult, HttpSuccess, OpencodeHttpClient } from "./http.ts";
 import { opencodeV2PermissionRules } from "./profile.ts";
-import { isBackendMessageId, opencodeV2HasForms, parsePermissionList, type OpencodeMessage, type OpencodePart } from "./protocol.ts";
+import { isBackendMessageId, parsePermissionList, type OpencodeMessage, type OpencodePart } from "./protocol.ts";
 import type { NativeQuestionRequest } from "./questions.ts";
 
 const sessions = "/api/session";
@@ -194,6 +194,45 @@ function questionField(raw: unknown, index: number): QuestionField | null {
   return { key, schema: { question, kind: type === "string" ? "single_choice" : "multi_choice", options } };
 }
 
+const OPENAPI_ROUTE = "/openapi.json";
+
+function openApiDocument(body: unknown): Record<string, unknown> | null {
+  const document = record(body);
+  const version = string(document?.openapi);
+  return document && version && /^3\.[01]\.\d+$/.test(version) && record(document.paths) ? document : null;
+}
+
+/** The release schema uses local component references. Never fetch locations from the document. */
+function schemaAt(document: Record<string, unknown>, input: unknown): Record<string, unknown> | null {
+  const schema = record(input);
+  if (schema === null || !Object.hasOwn(schema, "$ref")) return schema;
+  const ref = string(schema["$ref"]);
+  const name = ref && /^#\/components\/schemas\/([A-Za-z0-9_.-]+)$/.exec(ref)?.[1];
+  const components = record(record(document.components)?.schemas);
+  return name && components && Object.hasOwn(components, name) && Object.keys(schema).length === 1
+    ? record(components[name]) : null;
+}
+
+/** Read only the declared request payload. Never try alternate write payloads. */
+function permissionReplyField(document: Record<string, unknown> | null): "decision" | "reply" | null {
+  if (!document) return null;
+  const path = record(record(document.paths)?.["/api/session/{sessionID}/permission/{requestID}/reply"]);
+  const method = record(path?.post);
+  if (method?.operationId !== "session.permission.reply" || !record(record(method.responses)?.["204"])) return null;
+  const json = record(record(record(method.requestBody)?.content)?.["application/json"]);
+  const schema = schemaAt(document, json?.schema);
+  const required = schema?.required;
+  if (!Array.isArray(required) || required.length !== 1 || schema?.type !== "object" ||
+      schema.allOf !== undefined || schema.anyOf !== undefined || schema.oneOf !== undefined) return null;
+  const [field] = required;
+  if (field !== "decision" && field !== "reply") return null;
+  const props = record(schema.properties);
+  if (!props || Object.keys(props).some(key => key !== field && key !== "message")) return null;
+  const value = schemaAt(document, props[field]);
+  const values = value?.enum;
+  return value?.type === "string" && Array.isArray(values) && values.includes("once") && values.includes("reject") ? field : null;
+}
+
 interface PendingForm {
   readonly sessionId: string;
   readonly fields: readonly QuestionField[];
@@ -202,26 +241,30 @@ interface PendingForm {
 export class OpenCodeV2Api extends OpenCodeApi {
   readonly #version: string;
   readonly #allowNativeWrite: boolean;
+  readonly #pid: number | undefined;
   readonly #pendingForms = new Map<string, PendingForm>();
 
-  constructor(http: OpencodeHttpClient, version: string, allowNativeWrite = false) {
+  constructor(http: OpencodeHttpClient, version: string, allowNativeWrite = false, pid?: number) {
     super(http);
     this.#version = version;
     this.#allowNativeWrite = allowNativeWrite;
+    this.#pid = pid;
   }
 
   override async health(): Promise<HealthResult> {
-    const result = await this.healthAt("/api/info");
-    return result.ok || !this.#version.startsWith("2.0.") ? result : this.healthAt("/api/health");
-  }
-
-  private async healthAt(route: string): Promise<HealthResult> {
-    const result = await this.client.requestJson(route, { timeoutMs: 5_000 });
+    let route = "/api/info";
+    let result = await this.client.requestJson(route, { timeoutMs: 5_000 });
+    if (result.status === 404 || (result.ok && typeof result.body === "string" && /^\s*</.test(result.body))) {
+      route = "/api/health";
+      result = await this.client.requestJson(route, { timeoutMs: 5_000 });
+    }
     if (!result.ok) return result;
     const body = record(result.body);
-    return body?.["version"] === this.#version && typeof body["pid"] === "number"
-      ? { ok: true, version: this.#version, healthy: true }
-      : badResponse(result, "OpenCode 2.x 健康检查未确认已配置版本");
+    return body?.["version"] === this.#version && typeof body["pid"] === "number" &&
+        (this.#pid === undefined || body["pid"] === this.#pid) &&
+        (route !== "/api/health" || body["healthy"] === true)
+      ? { ok: true, version: this.#version, healthy: true, route }
+      : badResponse(result, "OpenCode 2.x 健康检查未确认原 worker 的版本及身份");
   }
 
   override async providers(): Promise<ProviderResult> {
@@ -261,6 +304,15 @@ export class OpenCodeV2Api extends OpenCodeApi {
   }
 
   override async createSession(input: SessionCreateInput): Promise<SessionResult> {
+    // An advertised read endpoint permits offering the question tool. Any
+    // response or answer still has to pass the session and call-ID checks.
+    const description = await this.client.requestJson(OPENAPI_ROUTE, { timeoutMs: 1500 });
+    const schema = description.ok ? openApiDocument(description.body) : null;
+    if (this.#allowNativeWrite && permissionReplyField(schema) === null) {
+      return notSent("OpenCode 原生验收缺少明确的权限回复 schema");
+    }
+    const paths = record(schema?.paths);
+    const offersForms = record(record(paths?.["/api/session/{sessionID}/form"])?.get) !== null;
     // Keep session-level rules aligned with the worker's native permissions.
     return sessionResult(await this.client.requestJson(sessions, {
       method: "POST",
@@ -268,7 +320,7 @@ export class OpenCodeV2Api extends OpenCodeApi {
       body: {
         title: input.title,
         model: { providerID: input.providerID, id: input.modelID },
-        permissions: opencodeV2PermissionRules(this.#version, this.#allowNativeWrite),
+        permissions: opencodeV2PermissionRules(this.#allowNativeWrite, offersForms),
       },
     }));
   }
@@ -321,8 +373,9 @@ export class OpenCodeV2Api extends OpenCodeApi {
 
   override async questions(sessionId?: string): Promise<QuestionsResult> {
     if (sessionId === undefined) return notSent("OpenCode 2.x 问答接口需要会话 ID");
-    if (!opencodeV2HasForms(this.#version)) return { ok: true, value: [] };
+
     const result = await this.client.requestJson(`${pathFor(sessionId)}/form`);
+    if (!result.ok && result.status === 404) return { ok: true, value: [] };
     if (!result.ok) return result;
     const forms = dataOf(result.body);
     if (!Array.isArray(forms)) return badResponse(result, "OpenCode 2.x 待答表单形状不符");
@@ -407,10 +460,14 @@ export class OpenCodeV2Api extends OpenCodeApi {
   override async replyPermission(requestId: string, reply: "once" | "reject", sessionId?: string): Promise<VoidResult> {
     if (!sessionId) return notSent("OpenCode 2.x 权限回复需要会话 ID");
     if (reply === "once" && !this.#allowNativeWrite) return notSent("OpenCode 2.x 原生写入审批未启用");
+    const description = await this.client.requestJson(OPENAPI_ROUTE, { timeoutMs: 1500 });
+    const schema = description.ok ? openApiDocument(description.body) : null;
+    const field = permissionReplyField(schema);
+    if (field === null) return notSent("OpenCode 未提供可确认的权限回复 schema；应停止轮次");
     return noContent(await this.client.requestJson(`${pathFor(sessionId)}/permission/${encodeURIComponent(requestId)}/reply`, {
       method: "POST",
       write: true,
-      body: opencodeV2HasForms(this.#version) ? { decision: reply } : { reply },
+      body: { [field]: reply },
     }), "OpenCode 2.x 权限回复未确认");
   }
 

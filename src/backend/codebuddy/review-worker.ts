@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { realpathSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, realpathSync, symlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { CODEBUDDY_PINNED_CLI_VERSION, CODEBUDDY_SDK_VERSION } from "../../contracts/version.ts";
 import { parseReviewVerdict, reviewRequestSchema, type ReviewResult } from "../../contracts/model-review.ts";
-import { CODEBUDDY_PINNED_CLI_VERSION } from "../../contracts/version.ts";
 import { reserveLoopbackPort } from "../sdk-env.ts";
 
 const INSTRUCTIONS = [
@@ -16,8 +17,8 @@ const INSTRUCTIONS = [
 ].join(" ");
 
 async function review(): Promise<ReviewResult> {
-  const [executable, model, state, sdkModule = "@tencent-ai/agent-sdk"] = process.argv.slice(2);
-  if (executable === undefined || model === undefined || state === undefined) return { verdict: "defer", reason: "unavailable" };
+  const [executable, model, state, sdkModule] = process.argv.slice(2);
+  if (executable === undefined || model === undefined || state === undefined || sdkModule === undefined) return { verdict: "defer", reason: "unavailable" };
   let input = "";
   for await (const chunk of process.stdin.setEncoding("utf8")) {
     input += chunk;
@@ -26,11 +27,32 @@ async function review(): Promise<ReviewResult> {
   const request = reviewRequestSchema.parse(JSON.parse(input));
   const bound = join(state, "codebuddy.exe");
   symlinkSync(realpathSync(executable), bound);
-  const version = execFileSync(bound, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 4_000 });
-  if (version.match(/\b\d+\.\d+\.\d+\b/)?.[0] !== CODEBUDDY_PINNED_CLI_VERSION) return { verdict: "defer", reason: "unavailable" };
+  // The December 3 independent-review qualification covers this runtime pair.
+  // Identify the tested package entry before importing an operator-selected module.
+  const sdkEntry = realpathSync(sdkModule);
+  const packageRoot = dirname(dirname(sdkEntry));
+  const metadata = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
+  if (metadata.name !== "@tencent-ai/agent-sdk" || metadata.version !== CODEBUDDY_SDK_VERSION ||
+      sdkEntry !== join(packageRoot, "lib", "index.js") || metadata.main !== "lib/index.js") {
+    return { verdict: "defer", reason: "unavailable" };
+  }
+  const version = execFileSync(bound, ["--version"], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 4_000, maxBuffer: 4096,
+    env: { ...process.env, CODEBUDDY_CONFIG_DIR: state, CODEBUDDY_REMOTE_CONFIG_DISABLED: "1",
+      DISABLE_GALILEO: "1", DISABLE_AUTOUPDATER: "1" },
+  });
+  if (version.match(/(?<![\w.+-])v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)(?![\w.+-])/)?.[1] !== CODEBUDDY_PINNED_CLI_VERSION) {
+    return { verdict: "defer", reason: "unavailable" };
+  }
   const port = await reserveLoopbackPort();
   if (port === null) return { verdict: "defer", reason: "unavailable" };
-  const { query }: typeof import("@tencent-ai/agent-sdk") = await import(sdkModule);
+  const { query } = await import(pathToFileURL(sdkEntry).href) as {
+    query?: (input: { prompt: string; options: Record<string, unknown> }) => {
+      connect(): Promise<unknown>;
+      [Symbol.asyncIterator](): AsyncIterator<Record<string, unknown>>;
+    };
+  };
+  if (typeof query !== "function") return { verdict: "defer", reason: "unavailable" };
   let toolAttempted = false;
   let rateLimited = false;
   const denied = () => { toolAttempted = true; };
@@ -64,19 +86,21 @@ async function review(): Promise<ReviewResult> {
     await session.connect();
     for await (const frame of session) {
       if (frame.type === "system" && frame.subtype === "init") {
-        initialized = frame.permissionMode === "dontAsk" && frame.mcp_servers?.length === 0;
+        initialized = frame.permissionMode === "dontAsk" && Array.isArray(frame.mcp_servers) && frame.mcp_servers.length === 0;
         if (!initialized) return { verdict: "defer", reason: "unavailable" };
       }
       if (frame.type === "assistant") {
-        observedModel = frame.message.model;
-        if (frame.message.content.some(({ type }) => type === "tool_use")) denied();
+        const message = frame.message as Record<string, unknown> | null;
+        if (!initialized || !message || !Array.isArray(message.content) || message.model !== model) return { verdict: "defer", reason: "invalid" };
+        observedModel = typeof message.model === "string" ? message.model : null;
+        if (message.content.some(part => part?.type === "tool_use")) denied();
       }
       if (toolAttempted) return { verdict: "defer", reason: "invalid" };
       if (frame.type === "result") {
-        if (frame.subtype === "success" && !frame.is_error && !frame.permission_denials?.length && initialized && observedModel === model) {
+        if (frame.subtype === "success" && frame.is_error === false && (frame.permission_denials === undefined || (Array.isArray(frame.permission_denials) && frame.permission_denials.length === 0)) && initialized && observedModel === model && typeof frame.result === "string") {
           return parseReviewVerdict(frame.result, request.ticket);
         }
-        if ("errors" in frame) for (const error of frame.errors ?? []) noteRateLimit(error);
+        if ("errors" in frame) for (const error of Array.isArray(frame.errors) ? frame.errors : []) noteRateLimit(error);
         break;
       }
     }

@@ -563,6 +563,11 @@ async function commandDaemon(positional: readonly string[], flags: ParsedArgs["f
 async function commandOperator(positional: readonly string[], flags: ParsedArgs["flags"]): Promise<CommandResult> {
   const sub = positional[1];
   const paths = daemonPaths(flags);
+  if (sub === "qualify-opencode-native") {
+    assertKnownFlags(flags, ["data-dir", "json"]);
+    const result = await ipcCall<{ qualified: boolean }>(paths.operatorSocket, "opencode.native.qualify", {}, { timeoutMs: 180_000 });
+    return { exitCode: result.qualified ? EXIT.ok : EXIT.precondition, output: JSON.stringify(result, null, 2) };
+  }
   const rules = await runApprovalRulesCommand(sub, flags, paths.operatorSocket);
   if (rules !== null) return rules;
   if (sub === "approvals") {

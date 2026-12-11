@@ -34,7 +34,7 @@ export type BackendPolicyProfile = (typeof BACKEND_POLICY_PROFILES)[number];
 /**
  * 一次执行选定的模型（OC-08 起，OC-09 扩展到三后端）。
  * - opencode：`providerID/modelID` 双段，来自配置 modelProfiles 允许列表；
- * - codebuddy/qoder：后端原生模型 ID 单段字符串（有界、无 URL/路径/控制字符），
+ * - codebuddy/qoder：后端原生模型 ID 字符串（有界、无 URL/路径/控制字符），
  *   来自各自配置 models.allowed 精确匹配。
  */
 export interface ModelSelection {
@@ -83,6 +83,7 @@ export interface SessionSpec {
 }
 
 export interface BackendSessionRef {
+  readonly backendProtocol?: "v1" | "v2";
   /** OpenCode 返回的 session ID；与产品 sessionId 分开存，不能互相顶替。 */
   readonly backendSessionId: string;
   /** 创建／加载该会话的服务代际；不同启动不混用审批与在途状态。 */

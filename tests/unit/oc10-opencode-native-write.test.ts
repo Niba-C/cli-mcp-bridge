@@ -297,6 +297,17 @@ test("OpenCode 2.x once is bound to the exact file diff, call and current baseli
     baseUrl: "http://fake-opencode.invalid", authorization: "offline-test",
     fetchImpl: async (url, init) => {
       const endpoint = new URL(String(url)).pathname;
+      if (endpoint === "/openapi.json") {
+        const path = "/api/session/{sessionID}/permission/{requestID}/reply";
+        return Response.json({ openapi: "3.1.0", paths: { [path]: { post: {
+          operationId: "session.permission.reply",
+          responses: { "204": { description: "No Content" } },
+          requestBody: { content: { "application/json": { schema: {
+            type: "object", required: ["decision"],
+            properties: { decision: { type: "string", enum: ["once", "reject"] } },
+          } } } },
+        } } } });
+      }
       if (endpoint === "/api/permission/request") return Response.json({ data: [current] });
       if (endpoint.endsWith("/message")) return Response.json({ data: [
         { id: ASSISTANT, type: "assistant", time: { created: 2 },
@@ -327,6 +338,7 @@ test("OpenCode 2.x once is bound to the exact file diff, call and current baseli
     tool: "edit", filePath: file, oldString: input.oldString, newString: input.newString, replaceAll: true, matchCount: 2,
   });
   assert.equal(prepareNativeWriteApproval(item, strict.assistants, root, { ...strict, allowNativeWrite: false }).kind, "denied");
+  assert.equal(prepareNativeWriteApproval(item, strict.assistants, root, { ...strict, nativeWriteOnly: true }).kind, "denied");
   for (const mismatch of [
     { patterns: [path, "other.txt"] },
     { filePreview: undefined },

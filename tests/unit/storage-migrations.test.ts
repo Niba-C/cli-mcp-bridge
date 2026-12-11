@@ -23,7 +23,7 @@ test("migrations 只在首次应用，重复执行不重复写版本", () => {
     const applied = store.appliedMigrations();
     assert.deepEqual(
       applied.map((item) => item.version),
-      [1, 2, 3, 4, 5, 6, 7, 8],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
     assert.equal(applied[0]?.name, "initial-persistence");
     assert.equal(applied[1]?.name, "oc04-daemon-ownership");
@@ -57,7 +57,7 @@ test("OC-09 v5：默认行确定标记 opencode，新代际可登记其它后端
       // 迁移列表完整：v1–v7。
       assert.deepEqual(
         store.appliedMigrations().map((r) => r.version),
-        [1, 2, 3, 4, 5, 6, 7, 8],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9],
       );
     } finally {
       store.close();
@@ -163,7 +163,7 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
     try {
       assert.deepEqual(
         store.appliedMigrations().map((row) => row.version),
-        [1, 2, 3, 4, 5, 6, 7, 8],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9],
         `v${target} 起点应补齐到 v8`,
       );
       assert.equal(store.sessions.require(fixture.session.sessionId).backendId, "opencode");

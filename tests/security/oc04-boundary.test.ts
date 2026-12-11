@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -255,6 +255,12 @@ test("生产入口闭环：daemon start（替身可执行）→ run 完成 → s
   const root = mkTestRoot("prod-start");
   const shim = fileURLToPath(new URL("../fixtures/oc04-opencode-shim.mjs", import.meta.url));
   try {
+    // shim 实现的是 v1。生产入口只对协议未知的可执行文件启动隔离探测。
+    const { backend, ...config } = JSON.parse(readFileSync(root.configPath, "utf8"));
+    writeFileSync(root.configPath, JSON.stringify({
+      ...config, schemaVersion: 3, defaultBackend: "opencode",
+      backends: { opencode: { ...backend, enabled: true, protocol: "v1", executable: shim, providerConfigFile: root.providerConfigPath } },
+    }));
     const parsed = parseArgs([
       "daemon", "start",
       "--data-dir", root.dataRoot, "--config", root.configPath,

@@ -1,3 +1,4 @@
+import { OpenCodeNativeQualification } from "./native-qualification.ts";
 /**
  * 独占 OpenCode worker 的生命周期（技术规格 §7）。
  *
@@ -13,7 +14,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ZBridgeError } from "../../contracts/errors.ts";
@@ -41,7 +42,7 @@ export interface WorkerCommand {
 
 const OPENCODE_HEALTH_PATH = "/global/health";
 const OPENCODE_V2_HEALTH_PATH = "/api/info";
-const OPENCODE_V2_0_HEALTH_PATH = "/api/health";
+const OPENCODE_V2_LEGACY_HEALTH_PATH = "/api/health";
 const DELETE_SHELL_PATH = fileURLToPath(new URL("../../../bin/ocbridge-delete-shell.mjs", import.meta.url));
 
 /** 生产命令：可执行文件由调用方给出绝对路径，参数固定不可改。 */
@@ -51,7 +52,11 @@ export function pinnedServeCommand(executable: string): WorkerCommand {
 
 export function serveCommandForVersion(executable: string, version: string): WorkerCommand {
   assertPinnedVersion(version, version);
-  if (opencodeProtocol(version) === "v1") return pinnedServeCommand(executable);
+  return serveCommandForProtocol(executable, opencodeProtocol(version) === "v2" ? "v2" : "v1");
+}
+
+export function serveCommandForProtocol(executable: string, protocol: "v1" | "v2"): WorkerCommand {
+  if (protocol === "v1") return pinnedServeCommand(executable);
   return { executable, args: ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0", "--log-level", "warn"] };
 }
 
@@ -226,7 +231,7 @@ export interface WorkerStartResult {
   readonly baseUrl: string;
   readonly pid: number;
   readonly processGroupId: number;
-  readonly version: string | null;
+  readonly version: string;
 }
 
 export interface WorkerStopReport {
@@ -238,6 +243,7 @@ export interface WorkerStopReport {
 }
 
 export interface WorkerSpawnInfo {
+  readonly executable: string;
   readonly pid: number;
   readonly processGroupId: number;
 }
@@ -255,8 +261,10 @@ export interface WorkerOptions {
   readonly policyProfile: BackendPolicyProfile;
   readonly strictNativeWriteApprovals?: boolean;
   readonly allowNativeWrite?: boolean;
+  readonly nativeQualification?: OpenCodeNativeQualification;
   readonly deleteShell?: boolean;
   readonly pinnedVersion: string;
+  readonly protocol?: "v1" | "v2";
   /**
    * OC-10-05 隔离 profile 的落盘路径。给了就把 **serve 进程树**（serve → 工具子进程）
    * 包进 `sandbox-exec`，worker 自身留在外面——worker 要通过 loopback HTTP 跟 serve
@@ -265,6 +273,7 @@ export interface WorkerOptions {
   readonly sandboxProfile?: string | null;
   readonly startupTimeoutMs?: number;
   readonly stopGraceMs?: number;
+  readonly fetchImpl?: typeof fetch;
   readonly healthCheck?: (baseUrl: string) => Promise<{ ok: boolean; version: string | null }>;
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -349,8 +358,9 @@ export class OpenCodeWorker {
       command, runDir, workspaceRoot, providerConfigs, registeredProviderIDs, defaultModelRef, policyProfile,
       strictNativeWriteApprovals = false, pinnedVersion,
     } = this.options;
-    assertPinnedVersion(pinnedVersion, pinnedVersion);
-    const protocol = opencodeProtocol(pinnedVersion) === "v2" ? "v2" : "v1";
+    const configuredProtocol = this.options.protocol;
+    if (configuredProtocol === undefined) assertPinnedVersion(pinnedVersion, pinnedVersion);
+    const protocol = configuredProtocol ?? (opencodeProtocol(pinnedVersion) === "v2" ? "v2" : "v1");
     const deleteShell = protocol === "v1" && this.options.deleteShell === true;
 
     if (!command.executable.startsWith("/")) {
@@ -365,14 +375,27 @@ export class OpenCodeWorker {
       mkdirSync(join(runDir, dir), { recursive: true, mode: 0o700 });
     }
 
+    const sandboxed = this.options.sandboxProfile !== undefined && this.options.sandboxProfile !== null;
+    // Resolve the explicitly selected entry once per worker, including symlinks.
+    const executable = realpathSync(command.executable);
+    if (this.options.allowNativeWrite === true || this.options.deleteShell === true || strictNativeWriteApprovals) {
+      const qualification = this.options.nativeQualification;
+      if (!(qualification instanceof OpenCodeNativeQualification) || protocol !== "v2" ||
+          this.options.deleteShell === true || !strictNativeWriteApprovals || this.options.allowNativeWrite !== true) {
+        throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode 原生变更缺少此运行时的拒绝、取消和单次批准证据；请使用受控补丁", {
+          details: { reason: "opencode_native_qualification_missing" },
+        });
+      }
+      qualification.assertBound(workspaceRoot, runDir, this.options.sandboxProfile, defaultModelRef, providerConfigs, executable);
+    }
+
     const password = randomBytes(24).toString("hex");
     const configPath = join(runDir, "opencode.json");
-    const config = buildControlledConfig({ providers: providerConfigs, defaultModelRef, policyProfile, strictNativeWriteApprovals, version: pinnedVersion,
-      allowNativeWrite: this.options.allowNativeWrite === true && Boolean(this.options.sandboxProfile?.trim()),
+    const config = buildControlledConfig({ providers: providerConfigs, defaultModelRef, policyProfile, strictNativeWriteApprovals, version: pinnedVersion, protocol,
+      allowNativeWrite: this.options.allowNativeWrite === true && sandboxed,
       ...(deleteShell ? { deleteShellPath: DELETE_SHELL_PATH } : {}) });
     writeFileSync(configPath, `${JSON.stringify(config)}\n`, { mode: 0o600 });
 
-    const sandboxed = this.options.sandboxProfile !== undefined && this.options.sandboxProfile !== null;
     const built = buildWorkerEnv({
       providerConfigs,
       registeredProviderIDs,
@@ -390,8 +413,8 @@ export class OpenCodeWorker {
 
     const serveTarget =
       this.options.sandboxProfile === undefined || this.options.sandboxProfile === null
-        ? { executable: command.executable, args: [...command.args] }
-        : wrapWithSandbox(this.options.sandboxProfile, { executable: command.executable, args: command.args });
+        ? { executable, args: [...command.args] }
+        : wrapWithSandbox(this.options.sandboxProfile, { executable, args: command.args });
     const child = spawn(serveTarget.executable, [...serveTarget.args], {
       cwd: workspaceRoot,
       env: built.env,
@@ -403,6 +426,7 @@ export class OpenCodeWorker {
     // 归属证据必须在 spawn 之后、任何等待之前交给调用方落库：
     // daemon 在 spawn→health 之间被杀时，恢复逻辑凭这条记录安全回收。
     this.options.onSpawned?.({
+      executable,
       pid: child.pid ?? 0,
       processGroupId: child.pid ?? 0,
     });
@@ -422,7 +446,7 @@ export class OpenCodeWorker {
     this.authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
     const baseUrl = await this.waitForBaseUrl(protocol);
     const version = await this.waitForHealth(baseUrl, protocol);
-    assertPinnedVersion(version, pinnedVersion);
+    if (version === null) throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "OpenCode 就绪回执缺少诊断版本");
     this.baseUrl = baseUrl;
     this.log(`worker started pid=${child.pid ?? 0} version=${version}`);
     return {
@@ -481,7 +505,7 @@ export class OpenCodeWorker {
 
   /** 健康检查只用于启动就绪与版本核对；失败不猜「服务在跑」。 */
   private async defaultHealthCheck(baseUrl: string, protocol: "v1" | "v2"): Promise<{ ok: boolean; version: string | null }> {
-    const get = (path: string): Promise<Response> => fetch(`${baseUrl}${path}`, {
+    const get = (path: string): Promise<Response> => (this.options.fetchImpl ?? fetch)(`${baseUrl}${path}`, {
       headers: { Authorization: this.authHeader },
       signal: AbortSignal.timeout(5_000),
       redirect: "error",
@@ -489,12 +513,12 @@ export class OpenCodeWorker {
     try {
       let response = await get(protocol === "v2" ? OPENCODE_V2_HEALTH_PATH : OPENCODE_HEALTH_PATH);
       // The first 2.0 releases use /api/health; later 2.0 releases moved readiness to /api/info.
-      const earlyV2 = this.options.pinnedVersion.startsWith("2.0.") && (
+      const earlyV2 = protocol === "v2" && (
         response.status === 404 || (response.ok && response.headers.get("content-type")?.startsWith("text/html") === true)
       );
       if (earlyV2) {
         await response.body?.cancel();
-        response = await get(OPENCODE_V2_0_HEALTH_PATH);
+        response = await get(OPENCODE_V2_LEGACY_HEALTH_PATH);
       }
       if (!response.ok) return { ok: false, version: null };
       const body = (await response.json()) as unknown;
@@ -503,7 +527,7 @@ export class OpenCodeWorker {
       const version = typeof record["version"] === "string" ? record["version"] : null;
       const ok = protocol === "v2"
         ? version !== null && record["pid"] === this.pid && (!earlyV2 || record["healthy"] === true)
-        : record["healthy"] !== false;
+        : record["healthy"] === true;
       return { ok, version };
     } catch {
       return { ok: false, version: null };

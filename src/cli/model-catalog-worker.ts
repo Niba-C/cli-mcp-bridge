@@ -1,7 +1,7 @@
 /**
  * 在线模型目录探测（仅 operator 显式 --online）。
  *
- * 只调用锁定 SDK 的目录/账户握手：CodeBuddy `Query.supportedModels()`，
+ * 只调用 SDK 的目录/账户握手：CodeBuddy `Query.supportedModels()`，
  * Qoder `Daemon.getModels({fetchStrategy:"live"})`。不发送用户 prompt、
  * 不写允许列表、不改默认模型。目录结果由调用方写入缓存并标注来源。
  *
@@ -33,7 +33,7 @@ export interface OnlineCatalogInput {
   /** Qoder PAT 文件；cli-login 使用 null（CodeBuddy 或 Qoder 浏览器登录）。 */
   readonly authFile: string | null;
   readonly timeoutMs?: number;
-  /** **仅供离线测试**：fake SDK 模块绝对路径；生产省略时用锁定包名。 */
+  /** **仅供离线测试**：fake SDK 模块绝对路径；生产省略时用官方包名。 */
   readonly testSdkModuleId?: string;
 }
 
@@ -44,15 +44,12 @@ export interface OnlineCatalogResult {
   readonly models: readonly string[];
 }
 
-const MODULE_ID: Readonly<Record<OnlineCatalogInput["backendId"], string>> = {
-  codebuddy: "@tencent-ai/agent-sdk",
-  qoder: "@qoder-ai/qoder-agent-sdk",
-};
 
 async function loadSdk(input: OnlineCatalogInput): Promise<Record<string, unknown>> {
   const specifier = input.testSdkModuleId === undefined
-    ? MODULE_ID[input.backendId]
+    ? input.backendId === "qoder" ? "@qoder-ai/qoder-agent-sdk" : null
     : pathToFileURL(input.testSdkModuleId).href;
+  if (specifier === null) throw new OnlineCatalogError("unsupported", "CodeBuddy 目录查询需要已解析的系统 SDK");
   try {
     return (await import(specifier)) as Record<string, unknown>;
   } catch (error) {
@@ -134,8 +131,9 @@ async function codebuddyCatalog(input: OnlineCatalogInput, sdk: Record<string, u
       },
     });
     try {
-      if (typeof created["connect"] !== "function" || typeof created["supportedModels"] !== "function") {
-        throw new OnlineCatalogError("unsupported", "CodeBuddy SDK 未提供 supportedModels()，该版本不支持目录查询");
+      if (typeof created?.["connect"] !== "function" || typeof created["supportedModels"] !== "function" ||
+          (typeof created["cleanup"] !== "function" && typeof created["return"] !== "function")) {
+        throw new OnlineCatalogError("unsupported", "CodeBuddy SDK 缺少目录或清理接口");
       }
       const raw = await withTimeout(async () => {
         await (created["connect"] as () => Promise<void>)();
@@ -145,9 +143,9 @@ async function codebuddyCatalog(input: OnlineCatalogInput, sdk: Record<string, u
     } finally {
       // 锁定版本的 return() 只发送 interrupt；目录查询从未迭代，必须显式
       // cleanup() 才会关闭 transport。保留接收者，不能传递未绑定的方法。
-      if (typeof created["cleanup"] === "function") {
+      if (typeof created?.["cleanup"] === "function") {
         await created["cleanup"]();
-      } else if (typeof created["return"] === "function") {
+      } else if (typeof created?.["return"] === "function") {
         await created["return"]();
       }
     }

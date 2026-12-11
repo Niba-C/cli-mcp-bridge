@@ -62,6 +62,7 @@ const MAX_TRACKED = 256;
 interface NativeFileApprovalOptions {
   readonly protocol?: "v1" | "v2";
   readonly allowNativeWrite?: boolean;
+  readonly nativeWriteOnly?: boolean;
   readonly allowNativeDelete?: boolean;
   readonly allowNativeCommandDelete?: boolean;
 }
@@ -118,7 +119,7 @@ export function prepareNativeWriteApproval(
   const part = parts[0];
   if (part === undefined) return { kind: "waiting" };
   const allowsTool = options.protocol === "v2"
-    ? options.allowNativeWrite === true && request.permission === "edit" && (part.toolName === "write" || part.toolName === "edit")
+    ? options.allowNativeWrite === true && request.permission === "edit" && (part.toolName === "write" || (part.toolName === "edit" && !options.nativeWriteOnly))
     : commandDelete ? part.toolName === "bash" : part.toolName === "write" ? options.allowNativeWrite !== false
       : part.toolName === "apply_patch" && options.allowNativeDelete === true;
   if (parts.length !== 1 || part.messageId !== message.id || !allowsTool) return { kind: "denied" };

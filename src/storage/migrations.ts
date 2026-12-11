@@ -478,6 +478,11 @@ export const MIGRATIONS: readonly Migration[] = [
       "CREATE INDEX ix_operations_approval ON operations(approval_id)",
     ],
   },
+  {
+    version: 9,
+    name: "observed-opencode-protocol",
+    statements: ["ALTER TABLE server_instances ADD COLUMN backend_protocol TEXT CHECK (backend_protocol IN ('v1','v2'))"],
+  },
 ];
 export const CURRENT_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
 

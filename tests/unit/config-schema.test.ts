@@ -534,7 +534,7 @@ test("HTTP 只允许 loopback 绑定", () => {
   if (!result.ok) assert.ok(result.issues.some((issue) => issue.includes("loopback")));
 });
 
-test("v3 配置接受精确的 OpenCode V1 基线和 V2 稳定版", () => {
+test("v3 OpenCode 版本字段只作诊断", () => {
   for (const [pinnedVersion, protocol] of [["1.18.32", "v1"], ["2.0.0", "v2"], ["2.4.3", "v2"], ["2.10.15", "v2"]] as const) {
     const result = validateConfigObject(withConfig((config) => {
       opencodeOf(config)["pinnedVersion"] = pinnedVersion;
@@ -550,7 +550,7 @@ test("v3 配置接受精确的 OpenCode V1 基线和 V2 稳定版", () => {
     const result = validateConfigObject(withConfig((config) => {
       opencodeOf(config)["pinnedVersion"] = pinnedVersion;
     }));
-    assert.equal(result.ok, false, `pinnedVersion=${pinnedVersion} 应被拒绝`);
+    assert.equal(result.ok, !pinnedVersion.includes("\n"), pinnedVersion);
     assert.equal(opencodeProtocol(pinnedVersion), null);
   }
 });

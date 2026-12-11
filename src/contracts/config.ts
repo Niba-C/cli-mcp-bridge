@@ -24,10 +24,8 @@ import {
   OPENCODE_PINNED_VERSION,
   CODEBUDDY_ADAPTER_ID,
   QODER_ADAPTER_ID,
-  CODEBUDDY_PINNED_CLI_VERSION,
   QODER_PINNED_CLI_VERSION,
   isBackendId,
-  isSupportedOpencodeVersion,
 } from "./version.ts";
 import { NATIVE_APPROVAL_MODES, checkNativeApprovalMode } from "./execution-policy.ts";
 import { commandParametersSchema, COMMAND_PREVIEW_ID, COMMAND_PREVIEW_MAX_TIMEOUT_MS } from "./controlled-command.ts";
@@ -235,20 +233,25 @@ const authConfigSchema = z.discriminatedUnion("mode", [
 const opencodeBackendSchema = z.strictObject({
   adapter: z.literal(OPENCODE_ADAPTER_ID),
   enabled: z.boolean(),
-  pinnedVersion: z.string().refine(isSupportedOpencodeVersion, {
-    message: `需要锁定 OpenCode ${OPENCODE_PINNED_VERSION} 或一个确切的 2.x.y 稳定版`,
-  }),
+  pinnedVersion: z.string().min(1).max(64).refine(text => !text.includes("\r") && !text.includes("\n") && !text.includes("\0")),
+  protocol: z.enum(["v1", "v2"]).optional(),
   executable: absolutePathSchema.nullable().default(null),
   providerConfigFile: absolutePathSchema.nullable().default(null),
   modelProfiles: modelProfilesSchema,
 });
 
 /** CodeBuddy／Qoder 项：官方 SDK adapter + 受控 CLI 可执行文件 + 原生模型允许列表。 */
+// Retain the configured version for diagnostics and rollback.
+const sdkCliVersionSchema = z.string().regex(/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/);
+
 const codebuddyBackendSchema = z.strictObject({
   adapter: z.literal(CODEBUDDY_ADAPTER_ID),
   enabled: z.boolean(),
-  pinnedVersion: z.literal(CODEBUDDY_PINNED_CLI_VERSION),
+  pinnedVersion: sdkCliVersionSchema.or(z.literal("unobserved")).default("unobserved"),
   executable: absolutePathSchema,
+  sdkFile: absolutePathSchema.optional(),
+  controlledPatch: z.boolean().optional(),
+  controlledPatchSdkFile: absolutePathSchema.optional(),
   auth: authConfigSchema,
   models: nativeModelsSchema,
   approvals: nativeApprovalConfigSchema,
@@ -322,6 +325,11 @@ export type WorkspaceConfig = z.infer<typeof workspaceConfigV3Schema>;
 export type ProductLimits = ProductConfig["limits"];
 /** v3 配置里单个后端项（按 adapter 判别后的联合）。 */
 export type BackendConfigEntry = z.infer<typeof backendEntrySchema>;
+/** Legacy configurations used an explicit SDK entry as the opt-in. */
+export function codebuddyControlledPatchEnabled(entry: Extract<BackendConfigEntry, { adapter: "codebuddy-sdk" }>): boolean {
+  return entry.controlledPatch ?? (entry.controlledPatchSdkFile !== undefined);
+}
+
 
 /**
  * v2 配置（OC-09 之前）：单个 `backend` 项。只用于读取兼容与内存规范化，
@@ -506,6 +514,11 @@ export function validateConfigObject(
   const seenIds = new Set<string>();
   const reviewer = config.approvalReviewer;
   const reviewerBackend = config.backends.codebuddy;
+  if (reviewerBackend?.adapter === CODEBUDDY_ADAPTER_ID && reviewerBackend.enabled &&
+      codebuddyControlledPatchEnabled(reviewerBackend) &&
+      (config.isolation.mode !== "auto" || reviewerBackend.approvals.mode !== "operator" || reviewerBackend.auth.mode !== "cli-login")) {
+    issues.push("backends.codebuddy.controlledPatch: 需要 isolation.mode=auto、operator 审批和 CLI 登录");
+  }
   if (reviewer !== undefined && reviewer.enabled !== false && (config.isolation.mode !== "auto" ||
       reviewerBackend?.adapter !== CODEBUDDY_ADAPTER_ID || !reviewerBackend.enabled || reviewerBackend.auth.mode !== "cli-login")) {
     issues.push("approvalReviewer: 需要 isolation.mode=auto 和启用的 CodeBuddy CLI 登录");
