@@ -12,6 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ipcCall } from "../../src/daemon/ipc.ts";
 import { resolveDaemonPaths } from "../../src/daemon/layout.ts";
+import type { RunEvent } from "../../src/contracts/events.ts";
 import { TOOL_MANIFEST, type ToolName } from "../../src/contracts/tools.ts";
 import {
   cleanupHarness,
@@ -495,7 +496,7 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
 
 test("OC-05 停止类工具：运行中 cancel、并发同 key、重启后回执重放", async (t) => {
   const harness = await startDaemon({
-    scenario: "deadline-stall",
+    scenario: "text-stall",
     runTimeoutMs: 120_000,
   });
   t.after(async () => {
@@ -519,22 +520,16 @@ test("OC-05 停止类工具：运行中 cancel、并发同 key、重启后回执
     serviceEpoch: epoch,
   });
   const runId = String((start.structuredContent as Record<string, unknown>)["runId"]);
-  // 等 run 进入 running（deadline-stall 之后没有新事件，revision 稳定）再取 revision。
-  let revision = 0;
-  const stableDeadline = Date.now() + 15_000;
-  for (;;) {
-    const get = await callTool(gateway, "agent_get", { runId });
-    const snapshot = get.structuredContent as Record<string, unknown>;
-    if (String(snapshot["state"]) === "running") {
-      revision = Number(snapshot["revision"]);
-      break;
-    }
-    if (Date.now() > stableDeadline) {
-      revision = Number(snapshot["revision"]);
-      break;
-    }
-    await new Promise((resolveSleep) => setTimeout(resolveSleep, 200));
-  }
+  // Wait for the last event in text-stall before capturing the cancel revision.
+  await harness.waitFor("已派发并进入工具阶段", async () => {
+    const page = await harness.client<{ events: readonly RunEvent[] }>("run.events", { runId });
+    return page.events.find((event) => event.type === "run.tool" &&
+      event.payload["tool"] === "bash" && event.payload["phase"] === "started") ?? null;
+  }, 15_000);
+  const current = await callTool(gateway, "agent_get", { runId });
+  const snapshot = current.structuredContent as Record<string, unknown>;
+  assert.equal(snapshot["state"], "running");
+  const revision = Number(snapshot["revision"]);
 
   await t.test("run.wait 的 AbortSignal：中止后立即返回且不泄漏 socket", async () => {
     const paths = resolveDaemonPaths(harness.dataRoot);

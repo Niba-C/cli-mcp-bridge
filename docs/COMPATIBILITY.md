@@ -10,7 +10,7 @@
 
 宿主运行时验证基线：macOS、Node.js 24.18.0。桥接自身的依赖由 `package-lock.json` 固定。Windows 的进程管理及 IPC 不适用，Linux 尚未验收，因此当前不声明跨平台支持。
 
-CodeBuddy SDK 的 CLI 路径绑定使用指向已安装二进制的 `.exe` 符号链接。普通运行和模型目录检查所需的 SDK 接口。CLI 2.190.0 与 SDK 0.3.311 的隔离候选通过了原生 Write 的拒绝、取消和批准三项验收。生产原生 Write 仍关闭。独立模型审批保留已验证的运行时门禁。
+CodeBuddy SDK 的 CLI 路径绑定使用指向已安装二进制的 `.exe` 符号链接。普通运行和模型目录探测会分别校验所需的 SDK 接口。CLI 2.190.0 与 SDK 0.3.311 的隔离候选通过了原生 Write 的拒绝、取消和批准三项验收。生产原生 Write 仍关闭。独立模型审批保留已验证的运行时门禁。
 
 Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置和会话目录独立；CLI 本机登录由 SDK 复用。运行时显式绑定用户安装的 CLI，不下载替代版本。
 
