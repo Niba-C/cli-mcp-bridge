@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { isProcessAlive, processIdentity } from "../../src/core/proc.ts";
 import { detectSeatbelt } from "../../src/core/seatbelt.ts";
 import type { ApprovalListItem } from "../../src/daemon/approvals.ts";
@@ -102,7 +103,19 @@ const seatbelt = detectSeatbelt();
 test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止重发", {
   skip: seatbelt.available ? false : `Seatbelt unavailable: ${seatbelt.reason}`,
 }, async (t) => {
-  const harness = await startDaemon({ scenario: "oc10-native-write-partial", isolationMode: "auto", nativeWritePreview: true });
+  const harness = await startDaemon({
+    scenario: "oc10-native-write-partial", isolationMode: "auto", nativeWritePreview: true,
+    opencodeFixture: {
+      executable: fileURLToPath(new URL("../fixtures/opencode-v2-partial-write.mjs", import.meta.url)),
+      protocol: "v2", pinnedVersion: "2.4.6",
+    },
+    modelProfiles: { default: { providerID: "fault", modelID: "partial" } },
+    providerConfig: { providers: { fault: {
+      name: "Partial write fixture", npm: "@ai-sdk/openai-compatible",
+      options: { baseURL: "http://127.0.0.1:1/v1", apiKey: "fixture-only" },
+      models: { partial: { name: "Partial write" } },
+    } } },
+  });
   t.after(async () => {
     try {
       if (harness.daemon.signalCode === "SIGKILL") await harness.respawn();
@@ -118,6 +131,11 @@ test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止�
     workspaceSlug: "main", profile: "edit", prompt: "替换 seed.txt 全文", clientRequestId: "oc10-native-write-partial",
     serviceEpoch: (await harness.status())["serviceEpoch"],
   };
+  await assert.rejects(harness.client("run.start", startArgs), {
+    code: "PROFILE_NOT_ALLOWED", details: { reason: "opencode_native_qualification_missing" },
+  });
+  const qualification = await harness.operator<{ qualified: boolean }>("opencode.native.qualify", {}, 120_000);
+  assert.equal(qualification.qualified, true, JSON.stringify(qualification));
   const { runId } = await harness.client<{ runId: string }>("run.start", startArgs);
   const pending = await harness.waitFor("原生 Write 等待批准", async () => {
     const { approvals } = await harness.operator<{ approvals: ApprovalListItem[] }>("approval.list");
@@ -161,8 +179,10 @@ test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止�
     serviceEpoch: status["serviceEpoch"],
   }), { code: "SESSION_BUSY" });
   const requests = readRequests(join(worker.runDir, "backend-requests.jsonl"));
-  assert.equal(requests.filter((entry) => String(entry["route"]).endsWith("/prompt_async")).length, 1);
-  assert.deepEqual(requests.filter((entry) => String(entry["route"]).endsWith("/reply")).map((entry) => entry["reply"]), ["once"]);
+  const posts = requests.filter((entry) => entry["method"] === "POST");
+  assert.equal(posts.filter((entry) => String(entry["route"]).endsWith("/prompt")).length, 1);
+  const replies = posts.filter((entry) => /\/permission\/[^/]+\/reply$/.test(String(entry["route"])));
+  assert.deepEqual(replies.map((entry) => entry["reply"]), ["once"]);
   assert.equal(readFileSync(copy, "utf8"), prefix);
   assert.equal(readFileSync(source, "utf8"), "seed\n");
 });

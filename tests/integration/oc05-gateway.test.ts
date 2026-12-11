@@ -7,12 +7,20 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { validateConfigObject } from "../../src/contracts/config.ts";
+import type { RunEvent } from "../../src/contracts/events.ts";
+import type { RunId } from "../../src/contracts/ids.ts";
+import { Daemon } from "../../src/daemon/daemon.ts";
 import { ipcCall } from "../../src/daemon/ipc.ts";
 import { resolveDaemonPaths } from "../../src/daemon/layout.ts";
-import type { RunEvent } from "../../src/contracts/events.ts";
 import { TOOL_MANIFEST, type ToolName } from "../../src/contracts/tools.ts";
 import {
   cleanupHarness,
@@ -38,7 +46,7 @@ interface GatewaySession {
   close(): Promise<void>;
 }
 
-async function connectGateway(harness: DaemonHarness): Promise<GatewaySession> {
+async function connectGateway(harness: Pick<DaemonHarness, "dataRoot">): Promise<GatewaySession> {
   const stderrChunks: string[] = [];
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -151,7 +159,8 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
     assert.equal(Number(payload["serviceEpoch"]) >= 1, true);
     epoch = Number(payload["serviceEpoch"]);
     const unsupported = payload["unsupported"] as string[];
-    assert.ok(unsupported.some((line) => line.includes("edit")));
+    assert.ok(unsupported.some((line) => line.includes("execution.shell=false")));
+    assert.ok(unsupported.every((line) => !line.includes("execution.edit.native=false")));
     assert.ok(unsupported.some((line) => line.includes("contextArtifactIds")));
     const limits = payload["limits"] as Record<string, unknown>;
     assert.equal(limits["activeRuns"], 1);
@@ -229,6 +238,7 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
     const payload = done.structuredContent as { waitTimedOut: boolean; runs: Array<Record<string, unknown>> };
     assert.equal(payload.waitTimedOut, false);
     assert.equal(payload.runs[0]?.["state"], "completed");
+    assert.equal(payload.runs[0]?.["resultReady"], true);
     const revision = Number(payload.runs[0]?.["revision"]);
 
     const zero = await callTool(gateway, "agent_wait", {
@@ -239,13 +249,17 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
     const zeroPayload = zero.structuredContent as { waitTimedOut: boolean; runs: Array<Record<string, unknown>> };
     assert.equal(zeroPayload.waitTimedOut, true, "终态 run 无新变化：timeout=0 只给快照");
     assert.equal(zeroPayload.runs[0]?.["state"], "completed");
+    assert.equal(zeroPayload.runs[0]?.["resultReady"], true);
+    assert.equal(zeroPayload.runs[0]?.["changed"], false);
 
     const noChange = await callTool(gateway, "agent_wait", {
       runs: [{ runId, afterRevision: revision }],
       returnWhen: "any_change",
       timeoutMs: 400,
     });
-    assert.equal((noChange.structuredContent as { waitTimedOut: boolean }).waitTimedOut, true);
+    const timedOut = noChange.structuredContent as typeof zeroPayload;
+    assert.equal(timedOut.waitTimedOut, true);
+    assert.deepEqual(timedOut.runs, zeroPayload.runs);
 
     const change = await callTool(gateway, "agent_wait", {
       runs: [{ runId, afterRevision: 0 }],
@@ -494,6 +508,109 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
   });
 });
 
+test("agent_wait 独立返回终态、工件收尾与结果清单状态", { timeout: 25_000 }, async (t) => {
+  const sourceRoot = mkdtempSync(join(homedir(), ".oc05-wait-source-"));
+  const dataRoot = mkdtempSync(join(tmpdir(), "oc05-wait-"));
+  let daemon: Daemon | undefined;
+  let gateway: GatewaySession | undefined;
+  let releaseArtifacts: (() => void) | undefined;
+  t.after(async () => {
+    releaseArtifacts?.();
+    try {
+      await gateway?.close();
+      await daemon?.shutdown("test_cleanup");
+    } finally {
+      rmSync(sourceRoot, { recursive: true, force: true });
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+  const workspaceNames = ["main", "alt"];
+  for (const name of workspaceNames) mkdirSync(join(sourceRoot, name));
+  const authFile = join(dataRoot, "fake-auth.json");
+  writeFileSync(authFile, JSON.stringify({ accessToken: "oc05-fake-cb-pat" }), { mode: 0o600 });
+  const config = validateConfigObject({
+    schemaVersion: 3, mode: "personal", defaultBackend: "codebuddy",
+    backends: { codebuddy: {
+      enabled: true, adapter: "codebuddy-sdk", executable: process.execPath, pinnedVersion: "2.173.0",
+      auth: { mode: "credential-file", file: authFile }, models: { default: "glm-5.3", allowed: ["glm-5.3"] },
+    } },
+    workspaces: workspaceNames.map((id) => ({ id, root: join(sourceRoot, id), profiles: ["review"] })),
+    limits: { activeRuns: 2 },
+    transport: { stdio: true, http: { enabled: false, bind: "127.0.0.1" } },
+  });
+  assert.ok(config.ok, JSON.stringify(config));
+  daemon = new Daemon({
+    dataRoot, config: config.config,
+    testSdkModuleIds: { codebuddy: fileURLToPath(new URL("../fixtures/codebuddy-fake-sdk.mjs", import.meta.url)) },
+  });
+
+  // 用真实 fake SDK 写入两种终态，在工件阶段暂停调度。
+  // completed 与清单原子落库，unknown 保持无清单。
+  const runtime = daemon as unknown as { captureArtifacts(runId: RunId): Promise<void> };
+  const capture = runtime.captureArtifacts.bind(runtime);
+  const release = new Promise<void>((resolve) => { releaseArtifacts = resolve; });
+  const entered = new EventEmitter();
+  let paused = 0;
+  t.mock.method(runtime, "captureArtifacts", async (runId: RunId) => {
+    paused += 1;
+    if (paused === workspaceNames.length) entered.emit("both");
+    await release;
+    await capture(runId);
+  });
+
+  await daemon.start();
+  gateway = await connectGateway({ dataRoot });
+  const serviceEpoch = await getEpoch(gateway);
+  const listed = await callTool(gateway, "workspace_list", {});
+  const { workspaces } = listed.structuredContent as { workspaces: { name: string; workspaceId: string }[] };
+  const runs = [];
+  for (const [name, scenario] of [["main", "no-result"], ["alt", "text"]]) {
+    const workspaceId = workspaces.find((workspace) => workspace.name === name)?.workspaceId;
+    assert.ok(workspaceId);
+    const start = await callTool(gateway, "agent_start", {
+      workspaceId, serviceEpoch, clientRequestId: `oc05-finalizing-${name}`, prompt: `SCENARIO:${scenario}`,
+    });
+    assert.notEqual(start.isError, true, JSON.stringify(start));
+    runs.push({ runId: String(start.structuredContent?.["runId"]), afterRevision: 0 });
+  }
+  if (paused < workspaceNames.length) await once(entered, "both", { signal: AbortSignal.timeout(10_000) });
+
+  const peek = await callTool(gateway, "agent_wait", { runs, timeoutMs: 0, returnWhen: "any_change" });
+  const wait = peek.structuredContent as { runs: Record<string, unknown>[]; waitTimedOut: boolean };
+  assert.equal(wait.waitTimedOut, false);
+  assert.deepEqual(wait.runs.map((run) => [
+    run["state"], run["terminal"], run["finalizing"], run["resultReady"], run["changed"], "pendingInput" in run,
+  ]), [
+    ["unknown", true, true, false, true, false],
+    ["completed", true, true, true, true, false],
+  ]);
+  for (const view of wait.runs) {
+    const args = { runId: view["runId"] };
+    const get = await callTool(gateway, "agent_get", args);
+    assert.equal(get.structuredContent?.["resultReady"], view["resultReady"]);
+    assert.equal(get.structuredContent?.["finalizing"], view["finalizing"]);
+    if (view["resultReady"] === true) {
+      const result = await callTool(gateway, "agent_result", args);
+      assert.notEqual(result.isError, true, JSON.stringify(result.structuredContent));
+      assert.deepEqual(result.structuredContent?.["artifacts"], []);
+    } else {
+      await expectToolError(gateway, "agent_result", args, "RESULT_NOT_READY");
+    }
+  }
+
+  const blocked = await callTool(gateway, "agent_wait", { runs, returnWhen: "any_terminal", timeoutMs: 0 });
+  assert.equal(blocked.structuredContent?.["waitTimedOut"], true);
+  releaseArtifacts?.();
+  const settled = await callTool(gateway, "agent_wait", { runs, returnWhen: "all_terminal", timeoutMs: 5_000 });
+  const completed = settled.structuredContent as typeof wait;
+  assert.equal(completed.waitTimedOut, false);
+  assert.deepEqual(completed.runs.map((run) => [run["finalizing"], run["resultReady"]]), [[false, false], [false, true]]);
+  const result = await callTool(gateway, "agent_result", { runId: runs[1]?.runId });
+  const artifacts = result.structuredContent?.["artifacts"];
+  assert.ok(Array.isArray(artifacts), JSON.stringify(result));
+  assert.equal(artifacts.length, 3);
+});
+
 test("OC-05 停止类工具：运行中 cancel、并发同 key、重启后回执重放", async (t) => {
   const harness = await startDaemon({
     scenario: "text-stall",
@@ -542,6 +659,14 @@ test("OC-05 停止类工具：运行中 cancel、并发同 key、重启后回执
     );
     setTimeout(() => controller.abort(), 250);
     await assert.rejects(pending, /中止/);
+    const next = await callTool(gateway, "agent_wait", {
+      runs: [{ runId, afterRevision: revision }], returnWhen: "any_terminal", timeoutMs: 0,
+    });
+    const nextPayload = next.structuredContent as { waitTimedOut: boolean; runs: Array<Record<string, unknown>> };
+    assert.equal(nextPayload.waitTimedOut, true);
+    assert.equal(nextPayload.runs[0]?.["changed"], false);
+    assert.equal(nextPayload.runs[0]?.["terminal"], false);
+    assert.equal(nextPayload.runs[0]?.["resultReady"], false);
   });
 
   await t.test("并发同 key cancel 只执行一次并共享同一响应", async () => {

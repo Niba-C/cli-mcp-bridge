@@ -57,6 +57,10 @@ export class ResultRepository {
     return row === undefined ? null : this.hydrate(row as SqlRow);
   }
 
+  hasByRun(runId: RunId): boolean {
+    return this.db.raw.prepare("SELECT 1 FROM result_manifests WHERE run_id = ?").get(runId) !== undefined;
+  }
+
   private hydrate(manifestRow: SqlRow): ResultManifest {
     const manifestId = str(manifestRow, "manifest_id");
     const rows = this.db.raw

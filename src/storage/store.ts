@@ -816,7 +816,7 @@ export class BridgeStore {
   getRunSnapshot(runId: RunId, principal?: Principal): RunSnapshot {
     return this.connection.readTransaction(() => {
       const run = this.getRun(runId, principal);
-      const manifest = this.results.getByRun(runId);
+      const resultReady = this.results.hasByRun(runId);
       return {
         contractVersion: CONTRACT_VERSION,
         runId: run.runId,
@@ -826,8 +826,8 @@ export class BridgeStore {
         revision: run.revision,
         lastEventSeq: run.lastEventSeq,
         earliestSeq: this.runs.getEarliestSeq(runId),
-        nextAction: nextActionFor(run.state, manifest !== null),
-        resultReady: manifest !== null,
+        nextAction: nextActionFor(run.state, resultReady),
+        resultReady,
         warnings: [],
         selectedModel: run.selectedModel,
         observedModel: run.observedModel,

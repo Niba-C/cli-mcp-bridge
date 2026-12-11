@@ -10,16 +10,23 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { OpenCodeNativeEvidence } from "../../src/backend/opencode/native-evidence.ts";
+import { resetBackendRuntimes } from "../../src/backend/registry.ts";
+import { checkWorkspaceRoot, configTemplate, validateConfigObject, type ProductConfig, type WorkspaceConfig } from "../../src/contracts/config.ts";
+import { ZBridgeError } from "../../src/contracts/errors.ts";
+import { QODER_PINNED_CLI_VERSION } from "../../src/contracts/version.ts";
 import type { ApprovalListItem } from "../../src/daemon/approvals.ts";
-import { IpcServer } from "../../src/daemon/ipc.ts";
+import { Daemon, type BackendStatusSummary, type DaemonStatus } from "../../src/daemon/daemon.ts";
+import { IpcServer, ipcCall } from "../../src/daemon/ipc.ts";
 import { resolveDaemonPaths } from "../../src/daemon/layout.ts";
 import { cleanupHarness, CLI_MAIN, startDaemon } from "../helpers/oc04-harness.ts";
 
@@ -63,6 +70,215 @@ function cli(dataRoot: string, args: readonly string[]): { status: number | null
   });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
+
+type CapabilityView = Pick<DaemonStatus, "serviceEpoch" | "serverEpoch" | "supportedProfiles" | "execution"> & {
+  readonly backends: readonly Pick<BackendStatusSummary, "id" | "profiles" | "workspaces" | "execution" | "runtimeState">[];
+};
+
+function capabilityFixture(t: TestContext) {
+  const dataRoot = mkdtempSync(join(tmpdir(), "gw-cap-"));
+  const sourceBase = checkWorkspaceRoot(process.cwd()) === null ? process.cwd() : homedir();
+  const source = mkdtempSync(join(sourceBase, ".bridge-gw-cap-"));
+  const paths = resolveDaemonPaths(dataRoot);
+  const executable = join(dataRoot, "opencode-fixture");
+  writeFileSync(executable, "fixture executable\n", { mode: 0o700 });
+  let daemon: Daemon | undefined;
+  let gateway: Gateway | undefined;
+
+  async function stop() {
+    await gateway?.close();
+    await daemon?.shutdown("test");
+    resetBackendRuntimes();
+  }
+  t.after(async () => {
+    try { await stop(); }
+    finally {
+      rmSync(source, { recursive: true, force: true });
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  const defaults = configTemplate();
+  const opencode = { ...defaults.backends.opencode, executable };
+  const sdk = {
+    enabled: true, pinnedVersion: "1.0.0-fixture", executable: NODE,
+    auth: { mode: "cli-login" }, approvals: { mode: "operator" },
+    models: { default: "fixture-model", allowed: ["fixture-model"] },
+  };
+  const codebuddy = { ...sdk, adapter: "codebuddy-sdk", controlledPatch: true };
+  const qoder = { ...sdk, adapter: "qoder-sdk", pinnedVersion: QODER_PINNED_CLI_VERSION };
+
+  return {
+    executable, opencode, codebuddy, qoder, stop,
+    workspace(id: string, overrides: Partial<WorkspaceConfig> = {}): WorkspaceConfig {
+      const root = join(source, id);
+      mkdirSync(root);
+      return { id, name: id, root, profiles: ["review"], ...overrides };
+    },
+    async start(workspaces: ProductConfig["workspaces"], backends: Record<string, unknown>, isolated = true) {
+      const parsed = validateConfigObject({ ...defaults, workspaces, backends, isolation: { mode: "auto" } });
+      assert.ok(parsed.ok, JSON.stringify(parsed));
+      daemon = new Daemon({ dataRoot, config: parsed.config, testSdkModuleIds: { codebuddy: CB_FAKE, qoder: QD_FAKE },
+        providerConfig: { options: { baseURL: "http://127.0.0.1:1/v1" }, models: { "MiniMax-M3.1-Flash": {} } } });
+      // 验收准入与投影。夹具模拟 Seatbelt 前提，并在创建任何 worker 前结束派发。
+      Object.defineProperty(daemon, "isolation", { value: { enforced: isolated, reason: null } });
+      const dispatch = t.mock.method(daemon as unknown as { ensureRuntime: () => Promise<never> }, "ensureRuntime", () => {
+        throw new ZBridgeError("BACKEND_UNAVAILABLE", "测试在 worker 启动前结束");
+      });
+      await daemon.start();
+      const client = await connectGateway(dataRoot, "gw-capabilities");
+      gateway = client;
+      return {
+        dispatch, client,
+        async caps() {
+          const result = await client.call("agent_capabilities", {});
+          assert.notEqual(result.isError, true, JSON.stringify(result.structuredContent));
+          return result.structuredContent as unknown as CapabilityView;
+        },
+        qualify: () => ipcCall<{ qualified: boolean }>(paths.operatorSocket, "opencode.native.qualify", {}),
+      };
+    },
+  };
+}
+
+test("能力矩阵按后端与工作区投影，选择的 profile 与实际受理一致", async (t) => {
+  const fixture = capabilityFixture(t);
+  const main = fixture.workspace("main", { profiles: ["edit", "review"] });
+  const alt = fixture.workspace("alt");
+  const { client, caps, dispatch } = await fixture.start([main, alt], {
+    opencode: { ...fixture.opencode, protocol: "v2" }, codebuddy: fixture.codebuddy, qoder: { ...fixture.qoder, enabled: false },
+  });
+  const status = await caps();
+  assert.equal(status.serverEpoch, null);
+  assert.equal(dispatch.mock.callCount(), 0);
+  assert.ok(status.backends.every(({ runtimeState }) => runtimeState === "not_started"));
+  assert.deepEqual(status.supportedProfiles, ["review", "edit"]);
+  assert.deepEqual(status.execution.profiles, status.supportedProfiles);
+  assert.deepEqual(status.execution.edit, { patch: true, native: false });
+
+  const list = (await client.call("workspace_list", {})).structuredContent?.["workspaces"] as { name: string; workspaceId: string; profiles: string[] }[];
+  const mainRow = list.find(({ name }) => name === "main");
+  const altRow = list.find(({ name }) => name === "alt");
+  assert.ok(mainRow && altRow);
+  assert.deepEqual(mainRow.profiles, ["edit", "review"], "workspace_list 保留登记信息");
+  const [oc, cb, qd] = status.backends;
+  assert.ok(oc && cb && qd);
+  assert.deepEqual(oc.profiles, ["review", "edit"]);
+  assert.deepEqual(oc.workspaces.find(({ workspaceId }) => workspaceId === mainRow.workspaceId), {
+    workspaceId: mainRow.workspaceId, profiles: ["review", "edit"], edit: { state: "available", mode: "patch", reason: null },
+  });
+  assert.equal(oc.workspaces.find(({ workspaceId }) => workspaceId === altRow.workspaceId)?.edit.reason, "workspace_profile_not_registered");
+  assert.deepEqual(cb.profiles, ["review"]);
+  assert.ok(cb.workspaces.every(({ edit }) => edit.reason === "codebuddy_native_qualification_missing"));
+  assert.deepEqual(qd.profiles, []);
+  assert.deepEqual(qd.execution.edit, { patch: false, native: false });
+  assert.ok(qd.workspaces.every(({ profiles, edit }) => profiles.length === 0 && edit.reason === "backend_disabled"));
+  assert.ok(!JSON.stringify(status).includes(main.root));
+
+  for (const [backend, workspaceId, profile, reason] of [
+    ["opencode", mainRow.workspaceId, "edit", null],
+    ["opencode", altRow.workspaceId, "edit", "workspace_profile_not_registered"],
+    ["codebuddy", mainRow.workspaceId, "edit", "codebuddy_native_qualification_missing"],
+    ["codebuddy", mainRow.workspaceId, "review", null],
+    ["qoder", mainRow.workspaceId, "review", "backend_disabled"],
+  ] as const) {
+    const response = await client.call("agent_start", {
+      backend, workspaceId, profile, prompt: "fixture", clientRequestId: `caps-${backend}-${workspaceId}-${profile}`,
+      serviceEpoch: status.serviceEpoch,
+    });
+    if (reason === null) assert.match(String(response.structuredContent?.["runId"]), /^run_/);
+    else {
+      assert.equal(response.isError, true);
+      const error = response.structuredContent?.["error"] as { code: string; details: { reason: string } };
+      assert.equal(error.code, "PROFILE_NOT_ALLOWED");
+      assert.equal(error.details.reason, reason);
+    }
+  }
+});
+
+test("OpenCode 验收绑定当前 CLI 并在每次能力查询中只读检查一次，Qoder 仅声明其预览", async (t) => {
+  const fixture = capabilityFixture(t);
+  const write = fixture.workspace("write", { profiles: ["review", "edit"], nativeWritePreview: true, qoderWritePreview: true });
+  const del = fixture.workspace("delete", { profiles: ["edit"], nativeWritePreview: true, qoderNativeDeletePreview: true });
+  const blocked = fixture.workspace("blocked", { profiles: ["edit"], opencodeNativeDeletePreview: true });
+  const { client, caps, qualify, dispatch } = await fixture.start([write, del, blocked], {
+    opencode: { ...fixture.opencode, protocol: "v2" }, qoder: fixture.qoder,
+  });
+  const expectNative = (status: CapabilityView, qualified: boolean) => {
+    const [oc, qd] = status.backends;
+    assert.ok(oc && qd);
+    assert.deepEqual(oc.profiles, qualified ? ["review", "edit"] : ["review"]);
+    assert.equal(oc.execution.edit.native, qualified);
+    assert.equal(status.execution.edit.native, qualified);
+    assert.equal(oc.workspaces.filter(({ edit }) => edit.state === "unverified").length, qualified ? 0 : 2);
+    assert.equal(oc.workspaces.filter(({ edit }) => edit.mode === "native_write").length, qualified ? 2 : 0);
+    assert.ok(oc.workspaces.some(({ edit }) => edit.state === "unavailable" && edit.reason === "opencode_native_qualification_missing"));
+    assert.deepEqual(qd.profiles, ["review", "edit"]);
+    assert.equal(qd.execution.edit.native, false);
+    assert.deepEqual(qd.workspaces.flatMap(({ edit }) => edit.preview ? [edit.preview] : []).sort((a, b) => Number(b.write) - Number(a.write)), [
+      { write: true, delete: false }, { write: false, delete: true },
+    ]);
+  };
+  expectNative(await caps(), false);
+  // 只替换执行 Write 夹具的探针。证据记录、入口身份校验及失效使用生产实现。
+  const probe = new URL("../../src/backend/opencode/native-probe.mjs", import.meta.url).href;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url !== probe) return nextLoad(url, context);
+      return { shortCircuit: true, format: "module", source: `export async function probeNativeWrite() {
+        return { cases: ["deny", "cancel", "approve"].map(decision => ({ decision, pass: true })) };
+      }` };
+    },
+  });
+  try { assert.equal((await qualify()).qualified, true); }
+  finally { hooks.deregister(); }
+
+  const check = t.mock.method(OpenCodeNativeEvidence.prototype, "check");
+  const valid = await caps();
+  expectNative(valid, true);
+  assert.equal(check.mock.callCount(), 1);
+  assert.equal(dispatch.mock.callCount(), 0);
+  const workspaceId = valid.backends[0]?.workspaces.find(({ edit }) => edit.mode === "native_write")?.workspaceId;
+  assert.ok(workspaceId);
+  const start = (backend: string, clientRequestId: string) => client.call("agent_start", {
+    backend, workspaceId, profile: "edit", prompt: "fixture", serviceEpoch: valid.serviceEpoch, clientRequestId,
+  });
+  assert.match(String((await start("opencode", "native-qualified")).structuredContent?.["runId"]), /^run_/);
+  writeFileSync(fixture.executable, "a replaced fixture CLI\n");
+  check.mock.resetCalls();
+  expectNative(await caps(), false);
+  assert.equal(check.mock.callCount(), 1);
+  const rejected = await start("opencode", "native-stale");
+  assert.equal(rejected.isError, true);
+  const error = rejected.structuredContent?.["error"] as { details?: { reason?: string } } | undefined;
+  assert.equal(error?.details?.reason, "opencode_native_qualification_missing");
+  assert.match(String((await start("qoder", "qoder-preview")).structuredContent?.["runId"]), /^run_/);
+});
+
+test("未知 OpenCode 协议待确认，缺少 Seatbelt 的组合和移除的工作区不会进汇总", async (t) => {
+  const fixture = capabilityFixture(t);
+  const workspace = fixture.workspace("main", { profiles: ["review", "edit"] });
+  const backends = { opencode: fixture.opencode, codebuddy: fixture.codebuddy };
+  const first = await fixture.start([workspace], backends);
+  const status = await first.caps();
+  assert.equal(status.serverEpoch, null, "查询协议状态时不启动探针");
+  assert.equal(first.dispatch.mock.callCount(), 0);
+  assert.deepEqual(status.supportedProfiles, ["review"]);
+  assert.deepEqual(status.backends[0]?.workspaces[0]?.edit, { state: "unverified", mode: null, reason: "opencode_protocol_unverified" });
+  await fixture.stop();
+  const noSeatbelt = await fixture.start([workspace], backends, false);
+  const limited = await noSeatbelt.caps();
+  assert.deepEqual(limited.backends[1]?.profiles, []);
+  assert.equal(limited.backends[1]?.execution.edit.patch, false);
+  assert.equal(limited.backends[0]?.workspaces[0]?.edit.reason, "seatbelt_unavailable");
+  await fixture.stop();
+  const empty = await fixture.start([], backends);
+  const noWorkspaces = await empty.caps();
+  assert.deepEqual(noWorkspaces.execution.profiles, []);
+  assert.deepEqual(noWorkspaces.supportedProfiles, []);
+  assert.deepEqual(noWorkspaces.execution.edit, { patch: false, native: false });
+  assert.ok(noWorkspaces.backends.every(({ profiles, workspaces }) => profiles.length === 0 && workspaces.length === 0));
+});
 
 test("OC-09-05：能力表与三后端查询经 gateway 返回稳定归属，run 落到 fake worker", async (t) => {
   const harness = await startDaemon({

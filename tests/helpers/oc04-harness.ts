@@ -2,8 +2,8 @@
  * OC-04 离线夹具：daemon 真实子进程 + 真实 Unix IPC。
  *
  * daemon 由 `node src/cli/main.ts daemon serve` 启动（与生产完全相同的入口），
- * 区别只有 `--test-backend-cmd` 指向 `tests/fixtures/oc03-fake-opencode.ts`，
- * 因此不启动真实 OpenCode、不调用模型。所有等待有界；清理只覆盖自己启动的进程。
+ * 默认用 `--test-backend-cmd` 注入 V1 模拟服务，也可配置独立的 OpenCode 模拟 CLI。
+ * 夹具只使用本地模拟后端。所有等待有界，清理只覆盖自己启动的进程。
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -21,6 +21,8 @@ export const CLI_MAIN = fileURLToPath(new URL("../../src/cli/main.ts", import.me
 
 export interface DaemonHarnessOptions {
   readonly scenario: string;
+  /** 用模拟 CLI 的普通启动入口取代 V1 夹具注入。 */
+  readonly opencodeFixture?: { readonly executable: string; readonly protocol: "v1" | "v2"; readonly pinnedVersion: string };
   /** 工作区源目录内容定制（默认一个 seed 文件）。 */
   readonly workspaceFiles?: Readonly<Record<string, string>>;
   readonly activeRuns?: number;
@@ -130,8 +132,9 @@ export async function startDaemon(options: DaemonHarnessOptions): Promise<Daemon
     opencode: {
       adapter: "opencode-http",
       enabled: true,
-      pinnedVersion: "1.18.32",
-      executable: null,
+      pinnedVersion: options.opencodeFixture?.pinnedVersion ?? "1.18.32",
+      executable: options.opencodeFixture?.executable ?? null,
+      ...(options.opencodeFixture === undefined ? {} : { protocol: options.opencodeFixture.protocol }),
       providerConfigFile: null,
       modelProfiles: options.modelProfiles ?? { default: { providerID: "minimax", modelID: "MiniMax-M3.1-Flash" } },
     },
@@ -211,8 +214,7 @@ export async function startDaemon(options: DaemonHarnessOptions): Promise<Daemon
     "--data-dir", dataRoot,
     "--config", configPath,
     "--provider-config", providerConfigPath,
-    "--test-backend-cmd", FAKE_SERVER,
-    "--test-backend-scenario", scenarioValue,
+    ...(options.opencodeFixture === undefined ? ["--test-backend-cmd", FAKE_SERVER, "--test-backend-scenario", scenarioValue] : []),
     ...(options.sdkBackends?.codebuddy === undefined ? [] : ["--test-sdk-codebuddy", options.sdkBackends.codebuddy.fakeModule]),
     ...(options.sdkBackends?.qoder === undefined ? [] : ["--test-sdk-qoder", options.sdkBackends.qoder.fakeModule]),
     ...(options.sdkDeadlineGraceMs === undefined ? [] : ["--test-sdk-deadline-grace-ms", String(options.sdkDeadlineGraceMs)]),

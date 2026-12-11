@@ -149,19 +149,17 @@ export class ApprovalRules {
     return rules.reviewEnabled(workspace.workspaceId, workspace.generation) || rules.reviewEnabled(null, null);
   }
 
-  hasAllow(backendId: BackendId): boolean {
+  hasAllow(backendId: BackendId, workspaces: readonly Pick<Workspace, "workspaceId" | "generation" | "profiles">[]): boolean {
     if (!this.isolationEnabled) return false;
     const rules = this.store.approvalRules;
     const global = rules.list(null, null);
     const globalReview = rules.reviewEnabled(null, null);
-    return this.store.workspaces.list().some((workspace) => {
-      if (this.configuredWorkspace(workspace) === undefined) return false;
-      const { workspaceId, generation, profiles } = workspace;
+    return workspaces.some(({ workspaceId, generation, profiles }) => {
       const allows = (rule: ApprovalRuleInput, review: boolean) => rule.backendId === backendId && rule.effect === "allow" &&
         profiles.includes(rule.profile) && (rule.profile === "edit" || review);
       const localReview = rules.reviewEnabled(workspaceId, generation);
       return rules.list(workspaceId, generation).some((rule) => allows(rule, localReview)) ||
-        rules.listCommands(workspaceId, generation).some((rule) => rule.backendId === backendId) ||
+        rules.listCommands(workspaceId, generation).some((rule) => rule.backendId === backendId && profiles.includes(rule.profile)) ||
         (rules.getPolicy(workspaceId, generation).inheritGlobal && global.some((rule) => allows(rule, globalReview)));
     });
   }

@@ -30,6 +30,7 @@ import type { DecisionActor } from "./approval.ts";
 import type { ModelReviewReceipt } from "./model-review.ts";
 import { NATIVE_APPROVAL_SUPPORT, type NativeApprovalMode } from "./execution-policy.ts";
 import type { BackendId } from "./version.ts";
+import type { WorkspaceProfile } from "./workspace.ts";
 
 // ---------------------------------------------------------------- 执行能力
 
@@ -66,6 +67,22 @@ export interface BackendExecutionCapability {
   /** shell 是独立能力，不能由 edit 顺带开启（任务书 §3 OC-10-02 工作项 1）。 */
   readonly shell: boolean;
   readonly approvals: BackendApprovalSources;
+}
+
+export type WorkspaceEditMode = "patch" | "native_write" | "preview";
+
+export interface WorkspaceEditCapability {
+  readonly state: "available" | "unverified" | "unavailable";
+  readonly mode: WorkspaceEditMode | null;
+  readonly reason: string | null;
+  readonly preview?: { readonly write: boolean; readonly delete: boolean };
+}
+
+/** 当前主体可见工作区与一个后端的准入结果。只投影登记 ID 与公开能力。 */
+export interface BackendWorkspaceCapability {
+  readonly workspaceId: WorkspaceId;
+  readonly profiles: readonly WorkspaceProfile[];
+  readonly edit: WorkspaceEditCapability;
 }
 
 /** 只读基线：所有后端在 OC-10-02 都停在这里。 */
@@ -118,7 +135,7 @@ export function nativeApprovalCapability(
 
 /** 全局能力摘要：顶层只描述「当前产品整体开放了什么」，细节看逐后端表。 */
 export interface ExecutionCapabilitySummary {
-  readonly profiles: readonly ["review"];
+  readonly profiles: readonly WorkspaceProfile[];
   readonly edit: BackendEditCapability;
   readonly shell: boolean;
   readonly operations: {
@@ -136,7 +153,7 @@ export const REVIEW_ONLY_EXECUTION: ExecutionCapabilitySummary = {
   operations: { contractAvailable: true, proposeEnabled: false },
 };
 
-/** OC-10-03 的产品级摘要：受控补丁可用，shell 与原生写入仍关闭。 */
+/** OC-10-03 的兼容基线；当前 daemon 按可受理的组合汇总。 */
 export const PATCH_EXECUTION: ExecutionCapabilitySummary = {
   profiles: ["review"],
   edit: { patch: true, native: false },

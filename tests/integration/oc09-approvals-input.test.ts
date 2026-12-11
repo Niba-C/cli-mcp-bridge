@@ -12,6 +12,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { QuestionSchema } from "../../src/contracts/input.ts";
 import { cleanupHarness, CLI_MAIN, startDaemon, type DaemonHarness } from "../helpers/oc04-harness.ts";
 
 const CB_FAKE = fileURLToPath(new URL("../fixtures/codebuddy-fake-sdk.mjs", import.meta.url));
@@ -115,6 +116,32 @@ async function waitApproval(harness: DaemonHarness, runId: string): Promise<Appr
     const list = await harness.operator<{ approvals: ApprovalRow[] }>("approval.list");
     return list.approvals.find((entry) => entry.runId === runId) ?? null;
   }, 15_000);
+}
+
+interface QuestionWaitView {
+  readonly state: string;
+  readonly revision: number;
+  readonly resultReady: boolean;
+  readonly pendingInput?: { inputRequestId: string; question: QuestionSchema; expiresAt: string } | null;
+}
+
+async function waitForQuestion(
+  harness: DaemonHarness,
+  call: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  runId: unknown,
+  afterRevision = 0,
+): Promise<NonNullable<QuestionWaitView["pendingInput"]> & { revision: number }> {
+  return harness.waitFor("agent_wait 返回事实问题", async () => {
+    const { runs: [run] } = (await call("agent_wait", {
+      runs: [{ runId, afterRevision }],
+      timeoutMs: 1_000,
+    })) as { runs: QuestionWaitView[] };
+    assert.ok(run);
+    afterRevision = run.revision;
+    if (run.state !== "waiting_input" || run.pendingInput == null) return null;
+    assert.equal(run.resultReady, false);
+    return { ...run.pendingInput, revision: run.revision };
+  });
 }
 
 test("P0：CodeBuddy Read 审批进入 operator 队列，allow_once 放行后 run 完成", async () => {
@@ -269,14 +296,11 @@ test("CodeBuddy 两个事实问题、追加指令和工件上下文经 MCP 送�
     };
     const started = await call("agent_start", { workspaceId, serviceEpoch, prompt: "SCENARIO:question", clientRequestId: "oc11-facts" });
     const runId = started["runId"] as string;
-    const pending = (after?: string) => harness.waitFor("CodeBuddy 事实提问", async () => {
-      const result = await call("agent_get", { runId });
-      const input = result["pendingInput"] as { inputRequestId: string; question: { kind: string } } | null | undefined;
-      return input && input.inputRequestId !== after ? input : null;
-    });
 
-    const first = await pending();
+    const first = await waitForQuestion(harness, call, runId);
     assert.equal(first.question.kind, "single_choice");
+    assert.equal(first.expiresAt, started["deadlineAt"]);
+    assert.ok(first.question.options.some(({ value }) => value === "青色"));
     const steer = { runId, serviceEpoch, clientRequestId: "oc11-steer", message: "Use answer once." };
     const steeringReceipt = await call("agent_steer", steer);
     assert.deepEqual(await call("agent_steer", steer), steeringReceipt);
@@ -289,16 +313,23 @@ test("CodeBuddy 两个事实问题、追加指令和工件上下文经 MCP 送�
     assert.equal(invalid.isError, true);
     assert.match(JSON.stringify(invalid.structuredContent), /INPUT_ANSWER_UNREPRESENTABLE/);
     const receipt = await call("agent_answer", selection);
-    const second = await pending(first.inputRequestId);
+    const second = await waitForQuestion(harness, call, runId, first.revision);
+    assert.notEqual(second.inputRequestId, first.inputRequestId);
     assert.equal(second.question.kind, "multi_choice");
     assert.deepEqual(await call("agent_answer", selection), receipt);
     await call("agent_answer", {
       ...selection, clientRequestId: "oc11-answer-2", inputRequestId: second.inputRequestId,
       answer: { kind: "multi_choice", selections: ["简单", "清晰"], text: null },
     });
-    await call("agent_wait", { runs: [{ runId }], returnWhen: "all_terminal", timeoutMs: 10_000 });
+    const { runs: [finished] } = await call("agent_wait", {
+      runs: [{ runId }], returnWhen: "all_terminal", timeoutMs: 10_000,
+    }) as { runs: QuestionWaitView[] };
+    assert.ok(finished);
+    assert.equal(finished.resultReady, true);
+    assert.equal("pendingInput" in finished, false);
     const get = await call("agent_get", { runId });
     assert.equal(get["state"], "completed");
+    assert.equal("pendingInput" in get, false);
     const captured = readFakeLog(harness.dataRoot, "codebuddy", "fake-sdk.json");
     assert.equal((captured["steeringRequests"] as unknown[]).length, 1);
     const calls = captured["canUseToolCalls"] as { decision: { behavior: string; updatedInput: { answers: Record<string, unknown> } } }[];
@@ -344,13 +375,12 @@ test("OpenCode 跨工作区同时提问，同一轮追加指令和转交答案�
       call("agent_start", startArgs),
       call("agent_start", { ...startArgs, workspaceId: alt.workspaceId, clientRequestId: "oc12-alt" }),
     ]);
-    const pending = (runId: unknown, after?: string) => harness.waitFor("OpenCode native question", async () => {
-      const run = await call("agent_get", { runId });
-      const input = run["pendingInput"] as { inputRequestId: string; question: { kind: string } } | null | undefined;
-      return input && input.inputRequestId !== after ? input : null;
-    });
-    const [first, unrelated] = await Promise.all([pending(main["runId"]), pending(other["runId"])]);
+    const [first, unrelated] = await Promise.all([
+      waitForQuestion(harness, call, main["runId"]),
+      waitForQuestion(harness, call, other["runId"]),
+    ]);
     assert.equal(first.question.kind, "single_choice");
+    assert.equal(first.expiresAt, main["deadlineAt"]);
     assert.deepEqual(new Set((await harness.status())["activeRunIds"] as string[]), new Set([main["runId"], other["runId"]]));
     const answer = {
       runId: main["runId"], serviceEpoch, inputRequestId: first.inputRequestId, clientRequestId: "oc12-answer",
@@ -365,7 +395,8 @@ test("OpenCode 跨工作区同时提问，同一轮追加指令和转交答案�
     assert.deepEqual(steered, replayed);
     assert.equal(steered["accepted"], true);
     const accepted = await call("agent_answer", answer);
-    const second = await pending(main["runId"], first.inputRequestId);
+    const second = await waitForQuestion(harness, call, main["runId"], first.revision);
+    assert.notEqual(second.inputRequestId, first.inputRequestId);
     assert.equal(second.question.kind, "multi_choice");
     assert.deepEqual(await call("agent_answer", answer), accepted);
     await call("agent_answer", {
@@ -380,12 +411,19 @@ test("OpenCode 跨工作区同时提问，同一轮追加指令和转交答案�
     assert.match(JSON.stringify((await gateway.call("agent_answer", {
       ...answer, runId: other["runId"], inputRequestId: unrelated.inputRequestId, clientRequestId: "oc12-late",
     })).structuredContent), /SESSION_BUSY|NOT_FOUND/);
-    await call("agent_wait", { runs: [{ runId: main["runId"] }], returnWhen: "all_terminal", timeoutMs: 10_000 });
+    const { runs: finished } = await call("agent_wait", {
+      runs: [{ runId: main["runId"] }, { runId: other["runId"] }], returnWhen: "all_terminal", timeoutMs: 10_000,
+    }) as { runs: QuestionWaitView[] };
+    assert.equal(finished.length, 2);
+    assert.equal(finished[0]?.resultReady, true);
+    assert.ok(finished.every((run) => !("pendingInput" in run)));
     const result = await call("agent_result", { runId: main["runId"], section: "agentReported" });
     assert.match((result["page"] as { text: string }).text, /青色\|简单\|清晰 WORKFLOW_STEER_MARKER/);
     const artifact = (result["artifacts"] as { label: string; artifactId: string }[]).find(({ label }) => label === "result");
     assert.ok(artifact);
-    const { sessionId } = await call("agent_get", { runId: main["runId"] });
+    const mainSnapshot = await call("agent_get", { runId: main["runId"] });
+    assert.equal("pendingInput" in mainSnapshot, false);
+    const { sessionId } = mainSnapshot;
     assert.ok(sessionId);
     const followArgs = {
       ...startArgs, sessionId, prompt: "WORKFLOW_FOLLOW_UP", clientRequestId: "oc12-context",

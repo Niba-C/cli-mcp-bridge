@@ -36,11 +36,13 @@ import {
   REVIEW_ONLY_EXECUTION,
   reviewOnlyCapability,
   type BackendExecutionCapability,
+  type BackendWorkspaceCapability,
   type ExecutionCapabilitySummary,
 } from "../contracts/operation.ts";
 import { CONTRACT_VERSION, PRODUCT_VERSION, type BackendId } from "../contracts/version.ts";
 import type { ToolName } from "../contracts/tools.ts";
 import type { ControlChannelIsolationStatus } from "../contracts/backend.ts";
+import type { WorkspaceProfile } from "../contracts/workspace.ts";
 export interface IpcCallOptions {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -92,6 +94,8 @@ interface BackendStatusSummary {
   readonly runtimeState: "not_started" | "running" | "stopped" | "unknown";
   readonly defaultModel: string | null;
   readonly allowedModels: readonly string[];
+  readonly profiles?: readonly WorkspaceProfile[];
+  readonly workspaces?: readonly BackendWorkspaceCapability[];
   /** OC-10：逐后端执行能力；旧 daemon 没有该字段。 */
   readonly execution?: BackendExecutionCapability;
 }
@@ -106,6 +110,7 @@ interface DaemonStatus {
   readonly controlChannelIsolation: ControlChannelIsolationStatus;
   /** OC-10：产品整体执行能力；旧 daemon（未重启）没有该字段。 */
   readonly execution?: ExecutionCapabilitySummary;
+  readonly supportedProfiles?: readonly WorkspaceProfile[];
   readonly limits: {
     readonly activeRuns: number;
     readonly runTimeoutMs: number;
@@ -130,6 +135,7 @@ interface DaemonStatus {
 
 export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCapabilitiesInput>>, client: DaemonClient): Promise<ToolOutcome> {
   const status = await client.call<DaemonStatus>("ping", {});
+  const execution = status.execution ?? REVIEW_ONLY_EXECUTION;
   const payload = {
     product: "cli-mcp-bridge",
     productVersion: PRODUCT_VERSION,
@@ -142,10 +148,10 @@ export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCa
      * OC-10：执行能力按「后端 × 能力」声明。旧 daemon（未重启）没有该字段时
      * 回退到只读常量——不能因为字段缺失就把能力当成已开放。
      */
-    execution: status.execution ?? REVIEW_ONLY_EXECUTION,
+    execution,
     tools: TOOL_MANIFEST.map((tool) => ({ name: tool.name, summary: tool.summary, annotations: tool.annotations })),
     limits: status.limits,
-    supportedProfiles: ["review"],
+    supportedProfiles: status.supportedProfiles ?? execution.profiles,
     // OC-09：默认后端与稳定排序的后端表；均为本进程已加载快照，不启动探针。
     // 旧 daemon 没有这些字段：如实返回 null，不把混跑当成新能力。
     defaultBackend: status.defaultBackend ?? null,
@@ -158,7 +164,8 @@ export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCa
             enabled: backend.enabled,
             loaded: backend.loaded,
             runtimeState: backend.runtimeState,
-            profiles: ["review"],
+            profiles: backend.profiles ?? (backend.enabled ? ["review"] : []),
+            workspaces: backend.workspaces ?? null,
             // OC-10：该后端自身的能力与审批来源；缺失时按只读处理。
             execution: backend.execution ?? reviewOnlyCapability(backend.id),
             models: {
@@ -202,9 +209,9 @@ export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCa
       mediaType: "text/plain; charset=utf-8",
     },
     unsupported: [
-      "完整原生编辑与 shell 执行（execution.edit.native=false／execution.shell=false）。单文件编辑按工作区配置使用隔离副本与本地审批。",
+      "通用 shell 执行（execution.shell=false）",
       "经 MCP 批准或应用补丁（批准只在本地 operator 通道；agent_get 只返回提议摘要，不回传补丁正文）",
-      "Qoder 暂无同轮交互和附加文本工件；contextArtifactIds 须是本主体可读取的文本工件",
+      "通过 contextArtifactIds 附加本主体不可读取的工件或非文本工件",
       "timeoutMs 非默认值（run 期限在首次受理时按服务端配置固定）",
       "任意 path/URL/凭据参数（strict schema 拒绝；模型只能经 agent_start.model 从配置允许列表选择，不接受 URL/密钥/额外供应商参数）",
       "operator 审批/解除阻塞入口（不注册为 MCP 工具）",

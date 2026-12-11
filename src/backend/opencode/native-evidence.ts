@@ -42,13 +42,22 @@ export class OpenCodeNativeEvidence {
 
   require(executable: string, protocol: string | null): string {
     try {
+      return this.check(executable, protocol);
+    } catch (error) {
+      this.#verified = null;
+      throw error;
+    }
+  }
+
+  /** 检查现有证据与当前入口身份，供只读能力查询复用。 */
+  check(executable: string, protocol: string | null): string {
+    try {
       const result = this.#verified;
       if (!this.#checking && result && protocol === "v2" && realpathSync(executable) === result.executable &&
           executableIdentity(result.executable) === result.identity && implementationDigest() === this.#implementation) {
         return result.executable;
       }
     } catch { /* Missing files also invalidate the observation. */ }
-    this.#verified = null;
     throw missingEvidence();
   }
 

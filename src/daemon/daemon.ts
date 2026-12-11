@@ -12,7 +12,7 @@ import { OpenCodeNativeQualification } from "../backend/opencode/native-qualific
  * - OpenCode 原生写入预览仅由本地工作区配置开启，使用独占的 Seatbelt worker；
  * - daemon 只回收自己启动、且身份确认的 worker/后代；证据不足一律 unknown 并阻塞会话。
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCodeHttpAdapter } from "../backend/opencode/adapter.ts";
 import type { WorkerCommand } from "../backend/opencode/worker.ts";
@@ -44,10 +44,11 @@ import type { InputAnswer } from "../contracts/input.ts";
 import type { AutomaticOperations } from "../contracts/tools.ts";
 import { TEMPORARY_COMMAND_POLICY_VERSION } from "../contracts/controlled-command.ts";
 import {
-  PATCH_EXECUTION,
   nativeApprovalCapability,
   type BackendExecutionCapability,
+  type BackendWorkspaceCapability,
   type ExecutionCapabilitySummary,
+  type WorkspaceEditMode,
 } from "../contracts/operation.ts";
 import { CONTRACT_VERSION, OPENCODE_ADAPTER_ID, type BackendId } from "../contracts/version.ts";
 import {
@@ -56,7 +57,7 @@ import {
   resolveIsolationRuntime,
   writeIsolationProfile,
 } from "../core/seatbelt.ts";
-import type { ProductConfig } from "../contracts/config.ts";
+import type { ProductConfig, WorkspaceConfig } from "../contracts/config.ts";
 import { backendEntryFingerprint, privateFileDigest, providerEntriesDigest } from "../core/config-fingerprint.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
 import { payloadHash } from "../contracts/json.ts";
@@ -66,7 +67,7 @@ import type { IsoTimestamp } from "../contracts/common.ts";
 import { isTerminalRunState, type RunSnapshot } from "../contracts/run.ts";
 import type { Run } from "../contracts/run.ts";
 import type { ResultManifest, SessionRecord } from "../storage/types.ts";
-import type { WorkspaceProfile, WorkspaceSummary } from "../contracts/workspace.ts";
+import { WORKSPACE_PROFILES, type Workspace, type WorkspaceProfile, type WorkspaceSummary } from "../contracts/workspace.ts";
 import { ArtifactManager, type WorkspacePatchHandoffTarget } from "./artifacts.ts";
 import { WORKSPACE_PATCH_LABEL } from "../core/workspace-patch.ts";
 import { BridgeStore } from "../storage/store.ts";
@@ -136,10 +137,8 @@ export interface BackendStatusSummary {
   readonly configuredVersion: string;
   /** 运行时实际观测到的版本；没有证据时为 null。 */
   readonly observedVersion: string | null;
-  /**
-   * OC-10：该后端自身的执行能力（按后端声明，不共用全局布尔值）。
-   * 结构就位但未开放时仍为 review-only，调用方不能据此推断已可编辑。
-   */
+  readonly profiles: readonly WorkspaceProfile[];
+  readonly workspaces: readonly BackendWorkspaceCapability[];
   readonly execution: BackendExecutionCapability;
 }
 
@@ -194,6 +193,7 @@ export interface DaemonStatus {
    * 有各自的准入条件，正式能力由 `execution.edit` 声明。
    */
   readonly execution: ExecutionCapabilitySummary;
+  readonly supportedProfiles: readonly WorkspaceProfile[];
   readonly lastRecovery: RecoverySummary | null;
   /** OC-05：gateway capabilities 需要的受控上限（timeoutMs 校验等）。 */
   readonly limits: {
@@ -246,6 +246,16 @@ interface WorkspaceRuntime extends OpencodeRuntime {
   /** 登记产物的工作副本根；SDK worker 的 cwd 来源（OC-09）。 */
   copyRoot: string | null;
 }
+
+interface ProfileWorkspace {
+  readonly workspace: Workspace;
+  readonly config: WorkspaceConfig;
+  readonly copyAvailable: boolean;
+}
+
+type ProfileAdmission =
+  | { readonly state: "available"; readonly mode: WorkspaceEditMode | null }
+  | { readonly state: "unverified" | "unavailable"; readonly error: ZBridgeError };
 
 export class Daemon {
   private readonly options: DaemonOptions;
@@ -1144,24 +1154,30 @@ export class Daemon {
   }
 
   private assertBackendSelectable(backendId: BackendId): void {
+    const error = this.backendSelectionError(backendId);
+    if (error !== null) throw error;
+  }
+
+  private backendSelectionError(backendId: BackendId): ZBridgeError | null {
     const entry = this.options.config.backends[backendId];
     if (entry === undefined) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", `后端 ${backendId} 未在配置中登记`, {
-        details: { backendId },
+      return new ZBridgeError("PROFILE_NOT_ALLOWED", `后端 ${backendId} 未配置`, {
+        details: { backendId, reason: "backend_not_configured" },
       });
     }
     if (!entry.enabled) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", `后端 ${backendId} 处于禁用状态`, {
-        details: { backendId },
+      return new ZBridgeError("PROFILE_NOT_ALLOWED", `后端 ${backendId} 处于禁用状态`, {
+        details: { backendId, reason: "backend_disabled" },
       });
     }
     // opencode 的运行时是 daemon 内置路径（ensureOpencodeRuntime 按工作区缓存）；
     // SDK 后端必须已在启动期注册工厂，否则受理成功也无法派发，直接拒绝。
     if (backendId !== "opencode" && !hasBackendRuntime(backendId)) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", `后端 ${backendId} 的执行链路尚未接入本 daemon`, {
-        details: { backendId },
+      return new ZBridgeError("PROFILE_NOT_ALLOWED", `后端 ${backendId} 的执行链路尚未接入本 daemon`, {
+        details: { backendId, reason: "backend_runtime_not_registered" },
       });
     }
+    return null;
   }
 
   private usesCodebuddyControlledPatch(backendId: BackendId): boolean {
@@ -1170,46 +1186,72 @@ export class Daemon {
   }
 
   private assertProfileAllowed(backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile): void {
-    if (this.usesCodebuddyControlledPatch(backendId)) {
-      if (profile !== "review" || !this.isolation.enforced) {
-        throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 受控补丁使用 review 工作副本，并要求可用的 Seatbelt");
-      }
-      return;
-    }
-    if (profile === "review") return;
-    if (backendId === "codebuddy") {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "当前 CodeBuddy 系统 SDK 尚无与所选 CLI 绑定的原生变更验收，请使用受控补丁", {
-        details: { reason: "codebuddy_native_qualification_missing" },
-      });
-    }
-    const workspace = this.requireStore().workspaces.require(workspaceId);
-    const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
-    if (backendId === "opencode" && (!this.usesOpencodeV2 || config?.opencodeNativeDeletePreview === true)) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode 原生变更缺少当前运行时的行为验收，请使用受控补丁", {
-        details: { reason: "opencode_native_qualification_missing" },
-      });
-    }
-    if (backendId === "opencode" && this.usesOpencodeV2) {
-      if (!workspace.profiles.includes("edit") || workspace.copyRoot === null || !this.isolation.enforced) {
-        throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode V2 补丁编辑需要 edit 工作副本和可用的 Seatbelt", {
-          details: { profile, backendId, workspaceId },
-        });
-      }
-      this.assertBackendSelectable(backendId);
-      if (config?.nativeWritePreview === true) {
-        this.opencodeNativeEvidence.require(this.nativeEvidenceExecutable(), this.configuredOpencodeProtocol);
-      }
-      return;
-    }
-    const preview = backendId === "opencode" ? config?.nativeWritePreview === true || config?.opencodeNativeDeletePreview === true
-      : config?.qoderWritePreview === true || config?.qoderNativeDeletePreview === true;
-    if (preview !== true || !workspace.profiles.includes("edit") ||
-      workspace.copyRoot === null || !this.isolation.enforced) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "原生写入预览需要当前后端的 edit 工作副本、显式配置和可用的 Seatbelt", {
-        details: { profile, backendId, workspaceId },
-      });
-    }
     this.assertBackendSelectable(backendId);
+    const registered = this.profileWorkspace(this.requireStore().workspaces.require(workspaceId));
+    if (registered === null) throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "workspace 未在本次 daemon 生命周期内登记");
+    const admission = this.profileAdmission(backendId, registered, profile, () => this.checkOpenCodeNativeWrite(false));
+    if (admission.state !== "available") throw admission.error;
+  }
+
+  private profileWorkspace(workspace: Workspace): ProfileWorkspace | null {
+    if (!this.runtimes.has(workspace.workspaceId)) return null;
+    const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
+    if (config === undefined) return null;
+    let copyAvailable = false;
+    if (workspace.copyRoot !== null) {
+      try { copyAvailable = lstatSync(workspace.copyRoot).isDirectory(); }
+      catch { /* 缺失或无法访问的工作副本不可受理。 */ }
+    }
+    return { workspace, config, copyAvailable };
+  }
+
+  private checkOpenCodeNativeWrite(readOnly: boolean): ZBridgeError | null {
+    try {
+      const executable = this.nativeEvidenceExecutable();
+      if (readOnly) this.opencodeNativeEvidence.check(executable, this.configuredOpencodeProtocol);
+      else this.opencodeNativeEvidence.require(executable, this.configuredOpencodeProtocol);
+      return null;
+    } catch (error) {
+      if (error instanceof ZBridgeError) return error;
+      throw error;
+    }
+  }
+
+  /** 受理、派发及能力查询共用门禁；OpenCode 协议探测由调用方的执行入口负责。 */
+  private profileAdmission(
+    backendId: BackendId, { workspace, config, copyAvailable }: ProfileWorkspace, profile: WorkspaceProfile,
+    checkNativeWrite: () => ZBridgeError | null,
+  ): ProfileAdmission {
+    const reject = (reason: string, message: string, state: "unavailable" | "unverified" = "unavailable"): ProfileAdmission => ({
+      state,
+      error: new ZBridgeError("PROFILE_NOT_ALLOWED", message, { details: { reason, backendId, workspaceId: workspace.workspaceId, profile } }),
+    });
+    const controlledPatch = this.usesCodebuddyControlledPatch(backendId);
+    const protocol = this.configuredOpencodeProtocol;
+    if (profile === "edit" && backendId === "codebuddy") {
+      return reject("codebuddy_native_qualification_missing", controlledPatch
+        ? "CodeBuddy 受控补丁使用 review 工作副本，并要求可用的 Seatbelt"
+        : "当前 CodeBuddy 系统 SDK 尚无与所选 CLI 绑定的原生变更验收，请使用受控补丁");
+    }
+    if (profile === "edit" && backendId === "opencode" && (protocol === "v1" || config.opencodeNativeDeletePreview === true)) {
+      return reject("opencode_native_qualification_missing", "OpenCode 原生变更缺少当前运行时的行为验收，请使用受控补丁");
+    }
+    if (!workspace.profiles.includes(profile) || !config.profiles.includes(profile)) {
+      return reject("workspace_profile_not_registered", "该工作区未登记此执行模式");
+    }
+    if (!copyAvailable) return reject("workspace_copy_missing", "工作副本缺失，无法执行");
+    if ((profile === "edit" || controlledPatch) && !this.isolation.enforced) {
+      return reject("seatbelt_unavailable", "此执行模式需要可用的 Seatbelt");
+    }
+    if (profile === "review") return { state: "available", mode: null };
+    if (backendId === "opencode") {
+      if (protocol === null) return reject("opencode_protocol_unverified", "OpenCode 协议尚未验证", "unverified");
+      if (config.nativeWritePreview !== true) return { state: "available", mode: "patch" };
+      const error = checkNativeWrite();
+      return error === null ? { state: "available", mode: "native_write" } : { state: "unverified", error };
+    }
+    if (config.qoderWritePreview === true || config.qoderNativeDeletePreview === true) return { state: "available", mode: "preview" };
+    return reject("qoder_preview_disabled", "Qoder edit 需要登记原生写入或删除预览");
   }
 
   private async ensureRuntime(backendId: BackendId, workspaceId: WorkspaceId, workspaceGeneration: number, sessionId: SessionId): Promise<RuntimeHandle> {
@@ -1398,9 +1440,6 @@ export class Daemon {
     const entry = this.options.config.backends[backendId];
     if (entry === undefined || entry.adapter === OPENCODE_ADAPTER_ID) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", `后端 ${backendId} 未配置或不是 SDK 后端`, { details: { backendId } });
-    }
-    if (!entry.enabled) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", `后端 ${backendId} 处于禁用状态`, { details: { backendId } });
     }
     const allowed = entry.models.allowed;
     const assertAllowed = (model: string): string => {
@@ -2011,6 +2050,7 @@ export class Daemon {
     // OC-09：省略 backend 的已有会话继承其持久化归属，不被当前 defaultBackend 改写。
     const session = sessionId === undefined ? null : this.requireStore().sessions.get(sessionId);
     const backendId = backend ?? session?.backendId ?? this.options.config.defaultBackend;
+    this.assertBackendSelectable(backendId);
     if (backendId !== "opencode") {
       return this.resolveNativeModelForNewRequest(backendId, explicit, sessionId);
     }
@@ -2101,7 +2141,11 @@ export class Daemon {
       returnWhen,
       timeoutMs,
       waitTimedOut: !conditionMet(views),
-      runs: views,
+      runs: views.map((view) => ({
+        ...view,
+        resultReady: store.results.hasByRun(view.runId),
+        ...(view.state === "waiting_input" ? { pendingInput: this.runInputs?.get(view.runId) ?? null } : {}),
+      })),
     };
   }
 
@@ -2505,11 +2549,28 @@ export class Daemon {
   }
 
   /** OC-09：已配置后端的稳定顺序摘要（查询不启动 worker、不调用模型）。 */
-  private backendStatusSummaries(): readonly BackendStatusSummary[] {
+  private backendStatusSummaries(principal: Principal): readonly BackendStatusSummary[] {
+    const allowed = new Set(principal.allowedWorkspaces);
+    const registered = this.requireStore().workspaces.list().flatMap((workspace) => {
+      const context = allowed.has(workspace.workspaceId) ? this.profileWorkspace(workspace) : null;
+      return context === null ? [] : [context];
+    });
+    let nativeWriteError: ZBridgeError | null | undefined;
+    const checkNativeWrite = () => {
+      if (nativeWriteError === undefined) nativeWriteError = this.checkOpenCodeNativeWrite(true);
+      return nativeWriteError;
+    };
     const summaries: BackendStatusSummary[] = [];
     for (const id of ["opencode", "codebuddy", "qoder"] as const) {
       const entry = this.options.config.backends[id];
       if (entry === undefined) continue;
+      const backendError = this.backendSelectionError(id);
+      const combinations = registered.map((context) => ({
+        context, capability: this.workspaceCapability(id, context, backendError, checkNativeWrite),
+      }));
+      const workspaces = combinations.map(({ capability }) => capability);
+      const profiles = WORKSPACE_PROFILES.filter((profile) => workspaces.some((row) => row.profiles.includes(profile)));
+      const active = combinations.filter(({ capability }) => capability.profiles.length > 0);
       const handles: RuntimeHandle[] =
         id === "opencode"
           ? this.opencodeRuntimes()
@@ -2520,49 +2581,61 @@ export class Daemon {
         handles.length === 0 ? "not_started" : handles.some((handle) => handle.adapter.isWorkerAlive) ? "running" : "stopped";
       const observedVersion =
         handles.map((handle) => handle.adapter.observedCliVersion ?? null).find((value): value is string => value !== null) ?? null;
-      const staticApproval = entry.enabled && this.isolation.enforced &&
-        (this.options.config.workspaces.some((workspace) => workspace[`${id}AutoApproval`] !== undefined ||
-          (id === "qoder" && workspace.qoderCommandTools !== undefined)) ||
-          ((entry.adapter === OPENCODE_ADAPTER_ID || entry.approvals.mode === "operator") && this.approvalRules().hasAllow(id)));
-      if (entry.adapter === OPENCODE_ADAPTER_ID) {
-        let native = false;
-        if (entry.enabled && this.isolation.enforced && this.usesOpencodeV2 && this.options.config.workspaces.some(
-          workspace => workspace.nativeWritePreview === true && workspace.profiles.includes("edit"))) {
-          try {
-            this.opencodeNativeEvidence.require(this.nativeEvidenceExecutable(), this.configuredOpencodeProtocol);
-            native = true;
-          } catch { /* Status never grants an unverified runtime capability. */ }
-        }
-        const execution = nativeApprovalCapability(id, "operator", staticApproval);
-        summaries.push({
-          id,
-          adapter: entry.adapter,
-          enabled: entry.enabled,
-          loaded: true,
-          runtimeState,
-          defaultModel: this.modelGate?.defaultRef ?? null,
-          allowedModels: this.modelGate?.allowed ?? [],
-          configuredVersion: entry.pinnedVersion,
-          observedVersion,
-          execution: { ...execution, edit: { ...execution.edit, native } },
-        });
-      } else {
-        summaries.push({
-          id,
-          adapter: entry.adapter,
-          enabled: entry.enabled,
-          loaded: true,
-          runtimeState,
-          defaultModel: entry.models.default,
-          allowedModels: entry.models.allowed,
-          configuredVersion: entry.pinnedVersion,
-          observedVersion,
-          // OC-10-04：审批来源按配置模式声明；platformNative 只在该后端实测通过时为 true。
-          execution: nativeApprovalCapability(id, entry.approvals.mode, staticApproval),
-        });
-      }
+      const approvalMode = entry.adapter === OPENCODE_ADAPTER_ID ? "operator" : entry.approvals.mode;
+      const staticApproval = this.isolation.enforced && active.length > 0 &&
+        (active.some(({ context: { config } }) => config[`${id}AutoApproval`] !== undefined ||
+          (id === "qoder" && config.qoderCommandTools !== undefined)) ||
+          (approvalMode === "operator" && this.approvalRules().hasAllow(id, active.map(({ context: { workspace }, capability }) => ({
+            workspaceId: workspace.workspaceId, generation: workspace.generation, profiles: capability.profiles,
+          })))));
+      const execution = nativeApprovalCapability(id, active.length > 0 ? approvalMode : "operator", staticApproval);
+      summaries.push({
+        id,
+        adapter: entry.adapter,
+        enabled: entry.enabled,
+        loaded: true,
+        runtimeState,
+        defaultModel: entry.adapter === OPENCODE_ADAPTER_ID ? this.modelGate?.defaultRef ?? null : entry.models.default,
+        allowedModels: entry.adapter === OPENCODE_ADAPTER_ID ? this.modelGate?.allowed ?? [] : entry.models.allowed,
+        configuredVersion: entry.pinnedVersion,
+        observedVersion,
+        profiles,
+        workspaces,
+        execution: {
+          ...execution,
+          edit: {
+            // 现有受控补丁摄入路径使用 review。Qoder 原生工具预览按组合行报告。
+            patch: profiles.includes("review"),
+            native: workspaces.some(({ edit }) => edit.state === "available" && edit.mode === "native_write"),
+          },
+        },
+      });
     }
     return summaries;
+  }
+
+  private workspaceCapability(
+    backendId: BackendId, context: ProfileWorkspace, backendError: ZBridgeError | null,
+    checkNativeWrite: () => ZBridgeError | null,
+  ): BackendWorkspaceCapability {
+    const reviewAvailable = backendError === null && this.profileAdmission(backendId, context, "review", checkNativeWrite).state === "available";
+    const edit: ProfileAdmission = backendError === null ? this.profileAdmission(backendId, context, "edit", checkNativeWrite)
+      : { state: "unavailable", error: backendError };
+    const editAvailable = edit.state === "available";
+    const reason = editAvailable ? null : edit.error.details?.["reason"];
+    return {
+      workspaceId: context.workspace.workspaceId,
+      profiles: WORKSPACE_PROFILES.filter((profile) => profile === "review" ? reviewAvailable : editAvailable),
+      edit: {
+        state: edit.state,
+        mode: editAvailable ? edit.mode : null,
+        reason: editAvailable ? null : typeof reason === "string" ? reason : "opencode_native_qualification_missing",
+        ...(editAvailable && edit.mode === "preview" ? { preview: {
+          write: context.config.qoderWritePreview === true,
+          delete: context.config.qoderNativeDeletePreview === true,
+        } } : {}),
+      },
+    };
   }
 
   /**
@@ -2573,7 +2646,7 @@ export class Daemon {
     const base = this.statusPayload();
     const reviewer = this.options.config.approvalReviewer;
     const details: BackendManagementStatus[] = [];
-    for (const summary of this.backendStatusSummaries()) {
+    for (const summary of base.backends) {
       const entry = this.options.config.backends[summary.id];
       if (entry === undefined) continue;
       if (entry.adapter === OPENCODE_ADAPTER_ID) {
@@ -2627,8 +2700,10 @@ export class Daemon {
   private statusPayload(): DaemonStatus {
     const store = this.requireStore();
     const scheduler = this.requireScheduler();
-    const principalId = this.principalIdValue;
-    if (principalId === null) throw new ZBridgeError("DAEMON_UNAVAILABLE", "daemon 尚未完成启动");
+    const principal = this.principal();
+    const backends = this.backendStatusSummaries(principal);
+    const profiles = WORKSPACE_PROFILES.filter((profile) => backends.some((backend) => backend.profiles.includes(profile)));
+    const patch = backends.some(({ execution }) => execution.edit.patch);
     const serverEpoch =
       this.opencodeRuntimes().map((runtime) => runtime.handle?.serverEpoch ?? null).find((epoch) => epoch !== null) ??
       [...this.sdkRuntimes.values()].map((cached) => cached.handle.serverEpoch).find((epoch) => epoch !== 0) ??
@@ -2644,10 +2719,16 @@ export class Daemon {
       queue: scheduler.queuedView(),
       pendingApprovals: this.requireApprovals().pendingCount(),
       workspaces: store.workspaces.list().length,
-      sessions: store.sessions.listByOwner(principalId).length,
+      sessions: store.sessions.listByOwner(principal.principalId).length,
       editEnabled: false,
       controlChannelIsolation: this.isolationStatus(),
-      execution: PATCH_EXECUTION,
+      execution: {
+        profiles,
+        edit: { patch, native: backends.some(({ execution }) => execution.edit.native) },
+        shell: false,
+        operations: { contractAvailable: true, proposeEnabled: patch },
+      },
+      supportedProfiles: profiles,
       lastRecovery: this.lastRecovery,
       limits: {
         activeRuns: this.options.config.limits.activeRuns,
@@ -2659,7 +2740,7 @@ export class Daemon {
       },
       models: this.modelGate === null ? null : { default: this.modelGate.defaultRef, allowed: this.modelGate.allowed },
       defaultBackend: this.options.config.defaultBackend,
-      backends: this.backendStatusSummaries(),
+      backends,
     };
   }
 

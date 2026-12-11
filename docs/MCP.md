@@ -4,11 +4,11 @@
 
 | 工具 | 用途 |
 |---|---|
-| `agent_capabilities` | 当前契约、serviceEpoch、后端、模型允许列表和限制 |
-| `workspace_list` | 已登记且允许访问的工作区 |
+| `agent_capabilities` | 当前契约、serviceEpoch、后端与工作区组合的可用 profile、模型允许列表和限制 |
+| `workspace_list` | 已登记且允许访问的工作区及登记 profile |
 | `agent_start` | 创建任务或继续原会话，返回稳定 runId |
 | `agent_get` | 当前状态、sessionId 和 revision |
-| `agent_wait` | 有界等待任务变化或终结 |
+| `agent_wait` | 有界等待任务变化或终结，返回结果可读状态及待回答的问题 |
 | `agent_events` | 分页读取事件 |
 | `agent_result` | 分页读取结果、观测与验证记录 |
 | `agent_interrupt` | 中断当前执行，保留会话 |
@@ -33,7 +33,13 @@
 }
 ```
 
-`serviceEpoch` 必须取自本次 `agent_capabilities`，工作区可用的 `profile` 从 `workspace_list.workspaces[].profiles` 读取。OpenCode 的 `model` 使用 `providerID/modelID`，CodeBuddy 和 Qoder 使用原生模型 ID。新会话省略 backend/model 使用配置默认。续接时传原 sessionId，省略 backend 继承绑定，省略 model 继承最近选择。跨后端续接会拒绝。
+`serviceEpoch` 取自本次 `agent_capabilities`。选定后端和 `workspaceId` 后，在 `backends[].workspaces[]` 查找该组合，从 `profiles` 选择可用 profile。`edit.state` 为 `available`、`unverified` 或 `unavailable`。`edit.mode` 区分 `patch`、`native_write` 和 `preview`，有准入限制时查看 `edit.reason`。`workspaces: null` 表示旧 daemon 尚未提供组合详情，`[]` 表示当前无组合。
+
+逐后端的 `profiles` 汇总该后端的可见组合。`supportedProfiles` 和 `execution.profiles` 汇总全部可用组合。`execution.edit.patch` 表示受控补丁可用，`execution.edit.native` 表示存在已验收的原生写入组合。Qoder 的预览见组合行。通用 shell 和 MCP 审批入口保持关闭。
+
+`opencode_protocol_unverified` 表示 daemon 尚无 OpenCode 协议探测结果。查询只读取现有证据，任务受理时重新检查准入。受控文本补丁通过 `review` 提议。Qoder 组合的 `edit.preview.write` 和 `edit.preview.delete` 表示当前启用的预览。
+
+从所选后端的 `models.allowed` 读取模型允许列表。OpenCode 使用 `providerID/modelID`，CodeBuddy 和 Qoder 使用原生模型 ID。顶层 `models` 和 `editEnabled` 用于兼容。新会话省略后端或模型时使用配置默认值。续接时传原 `sessionId`，省略 `backend` 或 `model` 时沿用已绑定后端或最近选择。
 
 同一 `clientRequestId` 和相同参数重试返回原任务；改变参数会冲突。同一会话忙碌时应使用 `agent_steer` 处理当前轮次。断连后查询原 runId，不自动重建任务。
 
@@ -47,7 +53,7 @@
 }
 ```
 
-最多同时等待 8 个 run，单次最多 25 秒。等待超时后任务继续执行。`finalizing=true` 表示模型已结束，daemon 仍在执行已授权操作或保存工件。`all_terminal` 会等待收尾。
+最多同时等待 8 个 run，单次最多 25 秒。`timeoutMs=0` 返回当前快照。超时只结束等待。每个 `runs[]` 元素的 `resultReady` 为 `true` 时，可读取 `agent_result`。`terminal=true` 表示 run 已进入终态。需要全部工件时，等到 `finalizing=false`，再核对 `agent_result.artifactStatus`。`all_terminal` 会等待收尾。
 
 结果和工件单页最多 16000 个 Unicode 码点；用 `page.nextOffset` 翻页。事件用 `afterSeq` 翻页，单页最多 100 条。`agent_result.section` 可选 `agentReported`、`observed`、`verification`；省略时返回组合文本。
 
@@ -56,7 +62,7 @@
 ## 同轮交互与工件
 
 - `agent_steer` 接受 `runId`、`serviceEpoch`、`clientRequestId` 和 `message`。OpenCode 在同一活动轮次的下一模型步骤读取追加内容。
-- `agent_get.state="waiting_input"` 时，向用户展示 `pendingInput.question`。收到实际回答后调用 `agent_answer`，带上该 `runId`、`serviceEpoch`、新的 `clientRequestId`、`pendingInput.inputRequestId` 和 `answer`。单选示例为 `{"kind":"single_choice","selections":["青色"],"text":null}`，多选用 `multi_choice`。多道问题依次展示。工具审批仍走本地配置或 operator。
+- `agent_wait.runs[]` 只在 `state="waiting_input"` 时返回 `pendingInput`。它与 `agent_get.pendingInput` 同形，包含 `inputRequestId`、`question` 和 `expiresAt`，当前没有有效问题时为 `null`。向用户转述 `question` 并收到回答后，调用 `agent_answer`，带上该 `runId`、当前 `serviceEpoch`、新的 `clientRequestId`、`inputRequestId` 和 `answer`。单选示例为 `{"kind":"single_choice","selections":["青色"],"text":null}`，多选用 `multi_choice`。工具审批走本地配置或 operator。
 - OpenCode 和 CodeBuddy 可在 `agent_start.contextArtifactIds` 接收有权读取的文本工件。正文和工件按 64 KiB 限制，重试时保留原工件列表。
 - `workspace_list` 按后端在 `opencodeCommandTools`、`codebuddyCommandTools` 或 `qoderCommandTools` 中列出可用的临时工具 ID。用 `agent_start.automaticOperations` 指定本轮操作并在 `prompt` 写明任务。Qoder 的自动命令使用新的 `review` 会话。 [配置示例](USAGE.md#qoder-受控命令)
 

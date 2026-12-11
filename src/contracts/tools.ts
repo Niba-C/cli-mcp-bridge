@@ -342,7 +342,7 @@ export const TOOL_MANIFEST: readonly ToolDefinition[] = [
     implementedIn: "OC-05",
     annotations: readOnly(),
     schema: agentCapabilitiesInput,
-    summary: "返回缓存的能力、版本、可用工具与 serviceEpoch；读取时不启动探针",
+    summary: "返回各后端与工作区组合的可用 profile、版本、工具及 serviceEpoch。查询不启动探针",
   },
   {
     name: "workspace_list",
@@ -350,7 +350,7 @@ export const TOOL_MANIFEST: readonly ToolDefinition[] = [
     implementedIn: "OC-05",
     annotations: readOnly(),
     schema: workspaceListInput,
-    summary: "列出本主体已登记工作区；不返回本机绝对路径",
+    summary: "列出本主体已登记的工作区 ID 与登记 profile。实际准入看 agent_capabilities",
   },
   {
     name: "agent_start",
@@ -374,7 +374,7 @@ export const TOOL_MANIFEST: readonly ToolDefinition[] = [
     implementedIn: "OC-05",
     annotations: readOnly(),
     schema: agentWaitInput,
-    summary: "有界等待多个 run 的状态变化；超时不改 run 状态",
+    summary: "有界等待多个 run，返回 resultReady，等待回答时带 pendingInput。超时只结束等待",
   },
   {
     name: "agent_events",
@@ -422,7 +422,7 @@ export const TOOL_MANIFEST: readonly ToolDefinition[] = [
     implementedIn: "OC-11",
     annotations: mutating(true, true),
     schema: agentAnswerInput,
-    summary: "转交用户对 agent_get.pendingInput 的事实回答，继续同一 OpenCode 或 CodeBuddy 轮次；不能批准工具",
+    summary: "转交用户对 pendingInput 的事实回答，继续同一 OpenCode 或 CodeBuddy 轮次",
   },
   {
     name: "agent_sessions",
