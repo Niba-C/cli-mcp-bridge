@@ -13,6 +13,7 @@ import { canonicalJson, payloadHash } from "../contracts/json.ts";
 import type { ReviewDescriptor } from "../contracts/model-review.ts";
 import { OPERATION_LIMITS, recomputeOperationPayloadHash, type OperationRecord } from "../contracts/operation.ts";
 import type { BackendId } from "../contracts/version.ts";
+import type { Workspace } from "../contracts/workspace.ts";
 import {
   controlledCommandEnvironment,
   controlledCommandReceiptPath,
@@ -21,6 +22,9 @@ import {
 } from "../core/controlled-command.ts";
 import type { BridgeStore } from "../storage/index.ts";
 import type { ArtifactManager } from "./artifacts.ts";
+import { resolveDaemonPaths } from "./layout.ts";
+import { assertWorkspaceWorkerRoots } from "./workspacemgr.ts";
+import { checkedDirectoryIdentity } from "../core/checked-file.ts";
 
 const POLICY_VERSION = "oc10-command-preview-v1";
 
@@ -30,6 +34,7 @@ interface ControlledCommandServiceOptions {
   readonly dataRoot: string;
   readonly daemonDir: string;
   readonly serviceEpoch: number;
+  readonly protectedSourceRoots: () => readonly string[];
   readonly configFor: (backendId: BackendId, workspaceId: WorkspaceId) => readonly CommandPreviewConfig[];
   readonly toolsFor: (backendId: BackendId, workspaceId: WorkspaceId) => readonly CommandToolConfig[];
   readonly reserveSlot: (runId: RunId) => (confirmedStopped: boolean) => void;
@@ -42,6 +47,7 @@ interface CommandPlan {
   readonly executableIdentity: string;
   readonly args: readonly string[];
   readonly cwd: string;
+  readonly cwdIdentity: string;
   readonly stateRoot: string;
   readonly env: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
@@ -55,7 +61,7 @@ interface ActiveCommand {
 
 function nodeTestReview(plan: CommandPlan): { descriptor: ReviewDescriptor; baseline: string } | null {
   const [command, isolation, file, ...rest] = plan.args;
-  if (plan.temporaryCommand === undefined || plan.executable !== realpathSync(process.execPath) ||
+  if (plan.temporaryCommand === undefined || plan.executable !== realpathSync.native(process.execPath) ||
     command !== "--test" || isolation !== "--test-isolation=none" || file === undefined || rest.length !== 0 ||
     !/^(?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?js$/.test(file) || file.startsWith("-")) return null;
   const target = nativeFileTarget(file, plan.cwd);
@@ -103,7 +109,7 @@ export class ControlledCommandService {
     if (selected === undefined || workspace.copyRoot === null) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "命令未在当前工作副本登记");
     }
-    const plan = this.plan(selected, workspace.copyRoot, runId, temporary);
+    const plan = this.plan(selected, workspace, runId, temporary);
     const at = store.now();
     return store.proposeOperation({
       runId, attemptId: run.backendAttemptId, serverEpoch: session.serverEpoch,
@@ -118,20 +124,30 @@ export class ControlledCommandService {
     return tool && { ...tool, args: command.parameters, timeoutMs: command.timeoutMs };
   }
 
-  private plan(entry: CommandPreviewConfig, copyRoot: string, runId: RunId, temporaryCommand?: TemporaryCommand): CommandPlan {
-    const executable = realpathSync(entry.executable);
-    const cwd = realpathSync(copyRoot);
+  private plan(entry: CommandPreviewConfig, workspace: Workspace, runId: RunId, temporaryCommand?: TemporaryCommand): CommandPlan {
+    const stateRoot = join(realpathSync.native(this.options.dataRoot), "commands", runId);
+    const copyRoot = workspace.copyRoot;
+    if (copyRoot === null) throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "受控命令缺少工作副本");
+    const protectedSources = this.options.protectedSourceRoots();
+    assertWorkspaceWorkerRoots(workspace, resolveDaemonPaths(this.options.dataRoot), stateRoot, [], protectedSources);
+    const executable = realpathSync.native(entry.executable);
+    if (protectedSources.some((root) => {
+      const fromSource = relative(root, executable);
+      return fromSource !== ".." && !fromSource.startsWith(`..${sep}`);
+    })) {
+      throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "登记命令的可执行文件位于受保护的源目录");
+    }
+    const cwd = realpathSync.native(copyRoot);
     const fromCopy = relative(cwd, executable);
     const stat = statSync(executable, { bigint: true });
     if (!stat.isFile() || (fromCopy !== ".." && !fromCopy.startsWith(`..${sep}`))) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "登记命令必须使用副本外的可信可执行文件");
     }
     accessSync(executable, constants.X_OK);
-    const stateRoot = join(realpathSync(this.options.dataRoot), "commands", runId);
     return {
       id: entry.id, executable,
       executableIdentity: `${stat.dev}:${stat.ino}:${stat.size}:${stat.ctimeNs}`,
-      args: entry.args, cwd, stateRoot, env: controlledCommandEnvironment(stateRoot), timeoutMs: entry.timeoutMs,
+      args: entry.args, cwd, cwdIdentity: checkedDirectoryIdentity(cwd), stateRoot, env: controlledCommandEnvironment(stateRoot), timeoutMs: entry.timeoutMs,
       ...(temporaryCommand === undefined ? {} : { temporaryCommand }),
     };
   }
@@ -144,7 +160,9 @@ export class ControlledCommandService {
       ? this.options.configFor(record.backendId, record.workspaceId).find((entry) => entry.id === submitted.id)
       : this.temporaryDeclaration(this.options.toolsFor(record.backendId, record.workspaceId), temporary);
     if ((temporary === undefined && record.policyVersion !== POLICY_VERSION) || declaration === undefined) throw new Error("policy_changed");
-    const plan = this.plan(declaration, copyRoot, record.runId, temporary);
+    const workspace = this.options.store.workspaces.require(record.workspaceId);
+    if (workspace.copyRoot !== copyRoot || workspace.generation !== record.workspaceGeneration) throw new Error("workspace_changed");
+    const plan = this.plan(declaration, workspace, record.runId, temporary);
     if (canonicalJson(plan) !== record.contentText) throw new Error("command_changed");
     if (record.decisionSource === "model_review" &&
       (record.modelReview?.verdict !== "allow" || nodeTestReview(plan)?.baseline !== record.modelReview.baseline)) {
@@ -202,7 +220,7 @@ export class ControlledCommandService {
       return { operation: record, conclusion: "命令执行尚未核对或执行记录不完整；保持 unknown" };
     }
     const worker = store.getWorker(epoch);
-    const stateRoot = join(realpathSync(this.options.dataRoot), "commands", record.runId);
+    const stateRoot = join(realpathSync.native(this.options.dataRoot), "commands", record.runId);
     if (worker?.status !== "stopped" || worker.runDir !== stateRoot || worker.backendId !== record.backendId ||
       worker.processIdentity === null || worker.pid !== worker.pgid) {
       return { operation: record, conclusion: "命令进程归属或退出尚未确认；保持 unknown" };
@@ -254,11 +272,12 @@ export class ControlledCommandService {
     let serverEpoch: number | null = null;
     const profilePath = this.profilePath(record.operationId);
     try {
-      const stateParent = join(realpathSync(this.options.dataRoot), "commands");
+      const stateParent = join(realpathSync.native(this.options.dataRoot), "commands");
       mkdirSync(stateParent, { recursive: true, mode: 0o700 });
-      if (realpathSync(stateParent) !== stateParent) throw new ZBridgeError("POLICY_REVOKED", "命令状态根已改变");
+      if (realpathSync.native(stateParent) !== stateParent) throw new ZBridgeError("POLICY_REVOKED", "命令状态根已改变");
       mkdirSync(plan.stateRoot, { mode: 0o700 });
       createdState = true;
+      const stateIdentity = checkedDirectoryIdentity(plan.stateRoot);
       const server = store.beginServerInstance({ serviceEpoch: this.options.serviceEpoch, backendId: record.backendId, runDir: plan.stateRoot });
       serverEpoch = server.serverEpoch;
       store.markOperationExecuting(record.operationId, `command_executing:${serverEpoch}`, at);
@@ -266,6 +285,7 @@ export class ControlledCommandService {
       const result = await runControlledCommand({
         executable: plan.executable, args: plan.args, workspaceRoot: plan.cwd, stateRoot: plan.stateRoot,
         readOnlyWorkspace: record.decisionSource === "model_review",
+        protectedSourceRoots: this.options.protectedSourceRoots(),
         timeoutMs: plan.timeoutMs, profilePath, signal,
         exitReceiptBinding: this.exitBinding(record, server.serverEpoch),
         onStopRequested: (reason) => {
@@ -273,7 +293,7 @@ export class ControlledCommandService {
         },
         onSpawned: (identity) => {
           // The supervisor is waiting for go. Recheck the approved snapshot before allowing exec.
-          if (Date.parse(store.now()) >= Date.parse(record.expiresAt) || realpathSync(plan.stateRoot) !== plan.stateRoot) {
+          if (Date.parse(store.now()) >= Date.parse(record.expiresAt) || checkedDirectoryIdentity(plan.stateRoot) !== stateIdentity) {
             throw new ZBridgeError("POLICY_REVOKED", "命令许可已过期或状态目录已改变");
           }
           this.approvedPlan(record, copyRoot);

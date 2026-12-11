@@ -132,16 +132,16 @@ export class OpencodeHttpClient {
       };
     }
 
-    let read: { text: string; truncated: boolean };
+    let read: { text: string; truncated: boolean; bytes: number };
     try {
       read = await readBounded(response);
     } catch {
       return { ok: false, kind: "unknown", status: response.status, body: null, message: "响应体读取中断，结果不明" };
     }
-    const { text, truncated } = read;
+    const { text, truncated, bytes } = read;
     const body = parseBody(text);
     if (response.ok) {
-      return { ok: true, status: response.status, body: truncated ? null : body, bytes: text.length };
+      return { ok: true, status: response.status, body: truncated ? null : body, bytes };
     }
     if (!write) {
       return {
@@ -189,8 +189,8 @@ export class OpencodeHttpClient {
   }
 }
 
-async function readBounded(response: Response): Promise<{ text: string; truncated: boolean }> {
-  if (response.body === null) return { text: "", truncated: false };
+async function readBounded(response: Response): Promise<{ text: string; truncated: boolean; bytes: number }> {
+  if (response.body === null) return { text: "", truncated: false, bytes: 0 };
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -207,7 +207,9 @@ async function readBounded(response: Response): Promise<{ text: string; truncate
     }
     chunks.push(value);
   }
-  return { text: Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8"), truncated };
+  if (truncated) return { text: "", truncated, bytes: total };
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+  return { text, truncated, bytes: total };
 }
 
 function parseBody(text: string): unknown {

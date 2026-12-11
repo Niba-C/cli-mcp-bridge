@@ -9,9 +9,9 @@
  * 用来验证产品侧的契约，不能当成真实模型行为的证据。
  */
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { BackendEventSink } from "../../src/contracts/backend.ts";
 import type { TurnOutcome, TurnSpec } from "../../src/contracts/backend.ts";
@@ -19,11 +19,12 @@ import { configTemplate } from "../../src/contracts/config.ts";
 import { ZBridgeError } from "../../src/contracts/errors.ts";
 import type { RunId } from "../../src/contracts/ids.ts";
 import { PATCH_BEGIN, PATCH_END, PATCH_MARKER_CLOSE, PATCH_MARKER_OPEN } from "../../src/contracts/patch.ts";
-import { applyPatch } from "../../src/core/patch-apply.ts";
-import { planWorkspacePatch } from "../../src/core/workspace-patch.ts";
+import { applyPatch, sha256OfText } from "../../src/core/patch-apply.ts";
+import { planWorkspacePatch, renderWorkspacePatch } from "../../src/core/workspace-patch.ts";
 import { SdkRunCoordinator, type ManagedAdapter } from "../../src/backend/registry.ts";
 import { ArtifactManager } from "../../src/daemon/artifacts.ts";
 import { OperationService } from "../../src/daemon/operations.ts";
+import { WorkspaceWriteLedger } from "../../src/daemon/workspace-write-ledger.ts";
 import { BridgeStore } from "../../src/storage/index.ts";
 import { DEADLINE, T0, T1, T2, T3, admit, bootstrap, type Fixture } from "../helpers/storage-fixture.ts";
 
@@ -94,9 +95,11 @@ interface World {
   readonly service: OperationService;
   readonly coordinator: SdkRunCoordinator;
   readonly runId: RunId;
+  readonly sourceRoot: string;
   readonly copyRoot: string;
   readonly artifactsDir: string;
   readonly artifacts: ArtifactManager;
+  readonly ledger: WorkspaceWriteLedger;
   readonly fixture: Fixture;
   readonly baseDir: string;
   readonly clock: { value: number };
@@ -104,21 +107,27 @@ interface World {
   cleanup(): void;
 }
 
-function createWorld(answerText: string): World {
-  const baseDir = mkdtempSync(join(tmpdir(), "oc10-flow-"));
+function createWorld(answerText: string, extraFiles: Readonly<Record<string, string>> = {}): World {
+  const baseDir = realpathSync(mkdtempSync(join(tmpdir(), "oc10-flow-")));
+  const sourceRoot = join(baseDir, "source");
   const copyRoot = join(baseDir, "copy");
   const artifactsDir = join(baseDir, "artifacts");
-  mkdirSync(copyRoot, { recursive: true });
+  mkdirSync(sourceRoot, { recursive: true });
   mkdirSync(artifactsDir, { recursive: true });
-  writeFileSync(join(copyRoot, "keep.txt"), "keep\n");
-  writeFileSync(join(copyRoot, "edit.txt"), "old\n");
-  writeFileSync(join(copyRoot, "gone.txt"), "bye\n");
+  for (const [path, text] of Object.entries({ "keep.txt": "keep\n", "edit.txt": "old\n", "gone.txt": "bye\n", ...extraFiles })) {
+    const target = join(sourceRoot, path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, text);
+  }
+  cpSync(sourceRoot, copyRoot, { recursive: true });
 
   const clock = { value: Date.parse(T0) };
   const now = (): string => new Date(clock.value).toISOString();
   const store = BridgeStore.openMemory({ now });
-  const fixture = bootstrap(store);
-  store.workspaces.setCopyRoot(fixture.workspaceId, copyRoot, T0);
+  const fixture = bootstrap(store, { canonicalRoot: sourceRoot });
+  const workspace = store.workspaces.setCopyRoot(fixture.workspaceId, copyRoot, T0);
+  const ledger = new WorkspaceWriteLedger(store);
+  ledger.initializeGeneration(workspace);
   const admitted = admit(store, fixture, { clientRequestId: "oc10-flow" });
   store.transitionRun(admitted.run.runId, "starting", { at: T1 });
 
@@ -142,9 +151,11 @@ function createWorld(answerText: string): World {
     service,
     coordinator,
     runId: admitted.run.runId,
+    sourceRoot,
     copyRoot,
     artifactsDir,
     artifacts,
+    ledger,
     fixture,
     baseDir,
     clock,
@@ -173,6 +184,8 @@ const PATCH = patchBlock([
 ]);
 
 async function runTurn(world: World): Promise<void> {
+  world.ledger.beginRun(world.runId);
+  world.artifacts.captureBaseline(world.runId, world.copyRoot);
   await world.coordinator.run({
     runId: world.runId,
     prompt: "按补丁协议改文件",
@@ -207,6 +220,7 @@ test("闭环：run 未终态时落库提议 → run completed → 人工批准 �
     assert.equal(readFileSync(join(world.copyRoot, "edit.txt"), "utf8"), "old\n");
     assert.equal(existsSync(join(world.copyRoot, "docs/added.md")), false);
     assert.equal(existsSync(join(world.copyRoot, "gone.txt")), true);
+    assert.deepEqual(world.ledger.finishRun(world.runId), { ok: true, files: [] });
 
     // 2) 人工批准并应用。
     const decision = world.service.approve({
@@ -220,6 +234,9 @@ test("闭环：run 未终态时落库提议 → run completed → 人工批准 �
     assert.ok(decision.applied);
     assert.equal(decision.applied.state, "applied");
     assert.equal(decision.applied.resultText, "已应用 3 个文件");
+    const receipt = world.store.workspaceWrites.getPatch(decision.applied.operationId);
+    assert.equal(receipt?.approvalId, decision.applied.approvalId);
+    assert.equal(receipt?.state, "confirmed");
 
     // 3) 文件按补丁变化；未涉及的文件不受影响。
     assert.equal(readFileSync(join(world.copyRoot, "edit.txt"), "utf8"), "new\n");
@@ -238,15 +255,24 @@ test("闭环：run 未终态时落库提议 → run completed → 人工批准 �
     assert.match(page.page.text, /--- a\/gone\.txt\n\+\+\+ \/dev\/null/);
     assert.match(page.page.text, /^-bye$/m);
     assert.equal(world.store.artifacts.listByRun(world.runId).length, 1);
-    const source = join(world.baseDir, "source");
-    mkdirSync(source);
-    writeFileSync(join(source, "edit.txt"), "old\n");
-    writeFileSync(join(source, "gone.txt"), "bye\n");
-    const handoff = planWorkspacePatch(source, page.page.text);
+    const source = world.sourceRoot;
+    const workspace = world.store.workspaces.require(world.fixture.workspaceId);
+    const target = world.artifacts.handoffTarget(artifact, workspace);
+    assert.equal(target.workspaceGeneration, workspace.generation);
+    assert.equal(target.artifact.sha256, page.artifact.sha256);
+    assert.deepEqual(target.files.toSorted((a, b) => a.path.localeCompare(b.path)), [
+      { path: "docs/added.md", before: null, after: sha256OfText("# 新增\n") },
+      { path: "edit.txt", before: sha256OfText("old\n"), after: sha256OfText("new\n") },
+      { path: "gone.txt", before: sha256OfText("bye\n"), after: null },
+    ]);
+    const handoff = planWorkspacePatch(target.workspaceRoot, page.page.text);
     assert.equal(applyPatch(handoff, { sourceHandoff: true }).state, "applied");
     assert.equal(readFileSync(join(source, "edit.txt"), "utf8"), "new\n");
     assert.equal(readFileSync(join(source, "docs/added.md"), "utf8"), "# 新增\n");
     assert.equal(existsSync(join(source, "gone.txt")), false);
+    assert.equal(readFileSync(join(source, "keep.txt"), "utf8"), "keep\n");
+    const next = world.store.workspaces.updateGeneration(workspace.workspaceId, workspace.generation + 1, T3);
+    expectCode(() => world.artifacts.handoffTarget(artifact, next), "POLICY_REVOKED");
   } finally {
     world.cleanup();
   }
@@ -721,9 +747,7 @@ test("部分失败的工件只登记实际写入的文件", async () => {
     "+b-new",
     PATCH_END,
   ]);
-  const world = createWorld(twoFiles);
-  mkdirSync(join(world.copyRoot, "sub"), { recursive: true });
-  writeFileSync(join(world.copyRoot, "sub/b.txt"), "b-old\n");
+  const world = createWorld(twoFiles, { "sub/b.txt": "b-old\n" });
   try {
     await runTurn(world);
     const proposed = world.store.listOperations(world.runId)[0];
@@ -757,6 +781,33 @@ test("部分失败的工件只登记实际写入的文件", async () => {
     } catch {
       // 目录可能已被清理；恢复权限失败不影响断言。
     }
+    world.cleanup();
+  }
+});
+
+test("历史工件按归属可读，副本出现无归因变化时仅生成诊断 diff", async () => {
+  const world = createWorld("普通只读答复");
+  try {
+    await runTurn(world);
+    const ownerId = world.fixture.principal.principalId;
+    const legacyPatch = renderWorkspacePatch([{ path: "edit.txt", before: "old\n", after: "new\n" }]);
+    const legacy = world.artifacts.recordText({ runId: world.runId, ownerId, name: "workspace-patch", content: legacyPatch });
+    assert.ok(legacy);
+    assert.equal(world.artifacts.read({ artifactId: legacy.artifactId, principal: world.fixture.principal }).page.text, legacyPatch);
+    expectCode(() => world.artifacts.handoffTarget(
+      world.store.artifacts.require(legacy.artifactId), world.store.workspaces.require(world.fixture.workspaceId),
+    ), "POLICY_REVOKED");
+
+    writeFileSync(join(world.copyRoot, "edit.txt"), "未归因的测试文件内容\n");
+    const report = world.artifacts.captureRunArtifacts({ runId: world.runId, ownerId, copyRoot: world.copyRoot, state: "completed" });
+    assert.equal(report.artifacts.some(({ label }) => label === "workspace-patch"), false);
+    const diff = report.artifacts.find(({ label }) => label === "workspace-diff");
+    assert.ok(diff);
+    const diagnosis = world.artifacts.read({ artifactId: diff.artifactId, principal: world.fixture.principal }).page.text;
+    assert.match(diagnosis, /workspace-patch 不可用/);
+    assert.match(diagnosis, /^M edit\.txt$/m);
+    assert.equal(readFileSync(join(world.sourceRoot, "edit.txt"), "utf8"), "old\n");
+  } finally {
     world.cleanup();
   }
 });

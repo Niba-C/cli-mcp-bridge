@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ZBridgeError } from "../contracts/errors.ts";
 import { PATCH_PROTECTED_EXACT_PATHS, PATCH_PROTECTED_PATH_PREFIXES } from "../contracts/operation.ts";
 import { groupHasMembers, processIdentity, readProcessTable } from "./proc.ts";
-import { wrapWithSandbox } from "./seatbelt.ts";
+import { canonicalPath, wrapWithSandbox } from "./seatbelt.ts";
 
 export interface ControlledCommandOptions {
   readonly executable: string;
@@ -17,6 +17,7 @@ export interface ControlledCommandOptions {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
   readonly readOnlyWorkspace?: boolean;
+  readonly protectedSourceRoots?: readonly string[];
   /** 将退出回执写入 profile 旁的受保护文件，并绑定到该次执行。 */
   readonly exitReceiptBinding?: string;
   readonly onStopRequested?: (reason: "cancelled" | "timeout" | "startup_failed") => void;
@@ -125,7 +126,9 @@ function isInside(root: string, path: string): boolean {
   return from === "" || (!isAbsolute(from) && from !== ".." && !from.startsWith(`..${sep}`));
 }
 
-function renderCommandProfile(executable: string, cwd: string, state: string, readOnlyWorkspace: boolean): string {
+function renderCommandProfile(
+  executable: string, cwd: string, state: string, readOnlyWorkspace: boolean, protectedSourceRoots: readonly string[],
+): string {
   const q = (value: string): string => JSON.stringify(value);
   const subpath = (value: string): string => `(subpath ${q(value)})`;
   const ancestors = new Set<string>();
@@ -142,6 +145,7 @@ function renderCommandProfile(executable: string, cwd: string, state: string, re
     `${protectedName(".env.")}[^/]+`,
   ];
   const protectedPath = `^${escapeRegex(cwd)}/([^/]+/)*(${protectedNames.join("|")})(/|$)`;
+  const sourceFilters = protectedSourceRoots.map(subpath).join(" ");
   const protectedPattern = protectedPath.replaceAll('"', '\\"');
   return [
     "(version 1)",
@@ -156,6 +160,7 @@ function renderCommandProfile(executable: string, cwd: string, state: string, re
     ].map(subpath).join(" ")})`,
     `(allow file-write* ${readOnlyWorkspace ? "" : subpath(cwd)} ${subpath(state)} (literal "/dev/null"))`,
     ...(readOnlyWorkspace ? [`(deny file-read* (regex #"${protectedPattern}"))`] : []),
+    ...(sourceFilters === "" ? [] : [`(deny file-read* ${sourceFilters})`, `(deny file-write* ${sourceFilters})`]),
     "(deny network*)",
     // 目前只运行单进程命令；内核拦截 fork，防止留下无法证明退出的脱离后代。
     "(deny process-fork)",
@@ -166,10 +171,15 @@ function renderCommandProfile(executable: string, cwd: string, state: string, re
 export async function runControlledCommand(options: ControlledCommandOptions): Promise<ControlledCommandResult> {
   const [cwd, state, executable] = [options.workspaceRoot, options.stateRoot, options.executable].map((path) => {
     if (!isAbsolute(path) || path.includes("\0")) throw new ZBridgeError("INVALID_ARGUMENT", "命令路径必须是绝对路径");
-    return realpathSync(path);
+    return realpathSync.native(path);
   }) as [string, string, string];
+  const protectedSourceRoots = [...new Set((options.protectedSourceRoots ?? []).map(canonicalPath))];
+  if (protectedSourceRoots.some((root) => isInside(root, executable) ||
+    [cwd, state].some((writable) => isInside(root, writable) || isInside(writable, root)))) {
+    throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "命令的可执行文件或可写目录与登记的源目录重叠");
+  }
   if (!isAbsolute(options.profilePath)) throw new ZBridgeError("INVALID_ARGUMENT", "沙箱规则路径必须是绝对路径");
-  const profileParent = realpathSync(join(options.profilePath, ".."));
+  const profileParent = realpathSync.native(join(options.profilePath, ".."));
   const profilePath = join(profileParent, options.profilePath.split(sep).at(-1)!);
   if (cwd === sep || state === sep || isInside(cwd, profilePath) || isInside(state, profilePath) ||
     isInside(cwd, state) || isInside(state, cwd) || isInside(cwd, executable) || isInside(state, executable) ||
@@ -181,7 +191,8 @@ export async function runControlledCommand(options: ControlledCommandOptions): P
   const env = controlledCommandEnvironment(state);
   mkdirSync(env["HOME"]!, { mode: 0o700 });
   mkdirSync(env["TMPDIR"]!, { mode: 0o700 });
-  writeFileSync(profilePath, renderCommandProfile(executable, cwd, state, options.readOnlyWorkspace === true), { flag: "wx", mode: 0o600 });
+  writeFileSync(profilePath, renderCommandProfile(executable, cwd, state, options.readOnlyWorkspace === true, protectedSourceRoots),
+    { flag: "wx", mode: 0o600 });
   try {
     const sandboxed = wrapWithSandbox(profilePath, { executable, args: options.args });
     return await superviseCommand(sandboxed.executable, sandboxed.args, cwd, env, options, profilePath);

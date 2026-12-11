@@ -18,13 +18,14 @@ import type {
   BackendEvent,
   BackendEventSink,
   BackendModelSelection,
+  NativeWriteApprovalRequest,
   StopOutcome,
 } from "../../contracts/backend.ts";
 import type { IsoTimestamp, Principal } from "../../contracts/common.ts";
 import { ZBridgeError } from "../../contracts/errors.ts";
 import type { ApprovalId, RunId } from "../../contracts/ids.ts";
 import type { InputAnswer, QuestionSchema } from "../../contracts/input.ts";
-import { payloadHash } from "../../contracts/json.ts";
+import { nativeAwareApprovalPayloadHash, type NativeWriteOutcome, type NativeWriteValidation } from "../../contracts/native-write.ts";
 import type { Approval, Run, RunState, WorkspaceProfile } from "../../contracts/index.ts";
 import { isTerminalRunState } from "../../contracts/run.ts";
 import type { BridgeStore } from "../../storage/store.ts";
@@ -44,6 +45,8 @@ export interface CoordinatorOptions {
    * approvalId 并开始等待可信决策。审批创建失败不会触发本回调。
    */
   readonly onApprovalRecorded?: (approval: Approval, request: BackendApprovalRequest) => void;
+  readonly onAuthorizeNativeWrite?: (runId: RunId, request: NativeWriteApprovalRequest, approvalId: ApprovalId) => boolean;
+  readonly onConfirmNativeWrite?: (runId: RunId, validation: NativeWriteValidation, outcome: NativeWriteOutcome) => boolean;
   readonly policyVersion?: string;
   readonly approvalTimeoutMs?: number;
   readonly now?: () => IsoTimestamp;
@@ -205,6 +208,16 @@ export class OpenCodeRunCoordinator {
         this.driveTo(input.runId, "running");
         return answer;
       },
+      authorizeNativeWrite: (request) => {
+        const approvalId = this.approvalsByRequest.get(request.nativeWrite.backendRequestId);
+        if (approvalId === undefined) return false;
+        const approval = this.store.approvals.require(approvalId);
+        if (approval.state !== "approved" || approval.summary.runId !== input.runId ||
+            approval.summary.payloadHash !== nativeAwareApprovalPayloadHash(request, attemptId, serverEpoch) ||
+            Date.parse(approval.summary.expiresAt) <= Date.parse(this.now())) return false;
+        return this.options.onAuthorizeNativeWrite?.(input.runId, request, approvalId) === true;
+      },
+      confirmNativeWrite: (validation, outcome) => this.options.onConfirmNativeWrite?.(input.runId, validation, outcome) === true,
       requestInput: (question) => {
         this.driveTo(input.runId, "running");
         if (this.options.requestInput !== undefined) return this.options.requestInput(input.runId, question);
@@ -232,15 +245,7 @@ export class OpenCodeRunCoordinator {
         toolCallId: request.toolCallId,
         argumentsText: request.argumentsText,
         targetPaths: request.targetPaths,
-        payloadHash: payloadHash({
-          kind: request.requestKind,
-          toolName: request.toolName,
-          toolCallId: request.toolCallId,
-          argumentsText: request.argumentsText,
-          targetPaths: [...request.targetPaths],
-          serverEpoch,
-          attemptId,
-        }),
+        payloadHash: nativeAwareApprovalPayloadHash(request, attemptId, serverEpoch),
         policyVersion: this.options.policyVersion ?? POLICY_VERSION,
         expiresAt: request.expiresAt,
         at: this.now(),

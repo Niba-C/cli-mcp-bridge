@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } fr
 import { join } from "node:path";
 import type { OpenCodeNativeEvidence } from "./native-evidence.ts";
 import { ZBridgeError } from "../../contracts/errors.ts";
+import { checkedDirectoryIdentity } from "../../core/checked-file.ts";
 import { buildWorkerIsolationPolicy, detectSeatbelt, writeIsolationProfile } from "../../core/seatbelt.ts";
 
 const qualificationToken = Symbol("OpenCode native qualification");
@@ -16,6 +17,8 @@ export class OpenCodeNativeQualification {
   readonly profile: string;
   readonly modelPort: number;
   readonly #profileText: string;
+  readonly #workspaceIdentity: string;
+  readonly #stateIdentity: string;
   readonly #executable: string | null;
   readonly #evidence: OpenCodeNativeEvidence | null;
 
@@ -32,6 +35,8 @@ export class OpenCodeNativeQualification {
     this.#executable = executable;
     this.#evidence = evidence;
     this.#profileText = readFileSync(profile, "utf8");
+    this.#workspaceIdentity = checkedDirectoryIdentity(workspace);
+    this.#stateIdentity = checkedDirectoryIdentity(state);
     Object.freeze(this);
   }
 
@@ -47,7 +52,7 @@ export class OpenCodeNativeQualification {
     for (const dir of [workspace, state, source]) mkdirSync(dir, { mode: 0o700 });
     const profile = join(root, "native.sb");
     const policy = buildWorkerIsolationPolicy({ dataRoot: root, workspaceRoot: workspace, stateRoot: state,
-      denyLoopbackOutbound: true, extraDenyRead: [source] });
+      denyLoopbackOutbound: true, canonicalRoot: source });
     writeIsolationProfile(profile, {
       ...policy, writableRoots: [state, target],
       denyWriteRoots: [...(policy.denyWriteRoots ?? policy.denyReadRoots), profile, join(state, "opencode.json")],
@@ -62,23 +67,22 @@ export class OpenCodeNativeQualification {
     return new OpenCodeNativeQualification(qualificationToken, state, workspace, state, "", "", profile, 0, path, evidence);
   }
 
-  get writeOnly(): boolean {
-    return this.#executable !== null;
-  }
-
   assertBound(workspace: string, state: string, profile: string | null | undefined, model: string,
     providers: Readonly<Record<string, unknown>>, executable: string): void {
+    if (checkedDirectoryIdentity(workspace) !== this.#workspaceIdentity || checkedDirectoryIdentity(state) !== this.#stateIdentity ||
+        readFileSync(this.profile, "utf8") !== this.#profileText) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode 原生写入的副本、状态目录或沙箱配置已变更");
+    }
     if (this.#executable !== null) {
       if (workspace !== this.workspace || state !== this.state || profile !== this.profile ||
-          this.#evidence?.require(executable, "v2") !== this.#executable ||
-          readFileSync(this.profile, "utf8") !== this.#profileText) {
+          this.#evidence?.require(executable, "v2") !== this.#executable) {
         throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode 原生写入的绑定已变更");
       }
       return;
     }
     const expected = this.providerConfigs();
     if (workspace !== this.workspace || state !== this.state || profile !== this.profile || model !== "fixture/local-write" ||
-        JSON.stringify(providers) !== JSON.stringify(expected) || readFileSync(this.profile, "utf8") !== this.#profileText) {
+        JSON.stringify(providers) !== JSON.stringify(expected)) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "原生验收须绑定合成文件、沙箱与 loopback 模型");
     }
   }

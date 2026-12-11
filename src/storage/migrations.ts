@@ -483,6 +483,96 @@ export const MIGRATIONS: readonly Migration[] = [
     name: "observed-opencode-protocol",
     statements: ["ALTER TABLE server_instances ADD COLUMN backend_protocol TEXT CHECK (backend_protocol IN ('v1','v2'))"],
   },
+  {
+    version: 10,
+    name: "workspace-write-reconciliation",
+    statements: [
+      `CREATE TABLE workspace_write_generations (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        source_identity TEXT NOT NULL,
+        copy_root TEXT NOT NULL,
+        initial_manifest TEXT NOT NULL,
+        expected_manifest TEXT NOT NULL,
+        baseline_kind TEXT NOT NULL CHECK (baseline_kind IN ('new_copy','verified_legacy')),
+        blocked_reason TEXT,
+        retired_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, generation)
+      )`,
+      `CREATE TABLE workspace_write_retirements (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        retired_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, generation)
+      )`,
+      `CREATE TABLE workspace_write_runs (
+        run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+        workspace_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        baseline TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        settled_at TEXT,
+        verified_files TEXT,
+        blocked_reason TEXT,
+        FOREIGN KEY (workspace_id, generation) REFERENCES workspace_write_generations(workspace_id, generation),
+        CHECK ((settled_at IS NULL AND verified_files IS NULL AND blocked_reason IS NULL)
+          OR (settled_at IS NOT NULL AND (verified_files IS NULL) <> (blocked_reason IS NULL)))
+      )`,
+      `CREATE INDEX ix_workspace_write_runs_generation
+        ON workspace_write_runs(workspace_id, generation) WHERE settled_at IS NULL`,
+      `CREATE TABLE workspace_write_evidence (
+        sequence INTEGER PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        run_id TEXT NOT NULL REFERENCES workspace_write_runs(run_id),
+        backend_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL REFERENCES dispatch_intents(attempt_id),
+        tool_call_id TEXT,
+        approval_id TEXT REFERENCES approvals(approval_id),
+        operation_id TEXT UNIQUE REFERENCES operations(operation_id),
+        input_hash TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','confirmed','failed','unknown')),
+        blocked_reason TEXT,
+        directories_added TEXT,
+        created_at TEXT NOT NULL,
+        settled_at TEXT,
+        FOREIGN KEY (workspace_id, generation) REFERENCES workspace_write_generations(workspace_id, generation),
+        UNIQUE (attempt_id, tool_call_id),
+        CHECK ((state = 'pending') = (settled_at IS NULL)),
+        CHECK ((state = 'unknown') = (blocked_reason IS NOT NULL)),
+        CHECK ((operation_id IS NOT NULL AND tool_call_id IS NULL)
+          OR (operation_id IS NULL AND tool_call_id IS NOT NULL AND approval_id IS NOT NULL))
+      )`,
+      `CREATE INDEX ix_workspace_write_evidence_run ON workspace_write_evidence(run_id, sequence)`,
+      `CREATE INDEX ix_workspace_write_evidence_pending ON workspace_write_evidence(workspace_id, generation)
+        WHERE state IN ('pending','unknown')`,
+      `CREATE TABLE workspace_write_files (
+        sequence INTEGER NOT NULL REFERENCES workspace_write_evidence(sequence),
+        path TEXT NOT NULL,
+        before_sha256 TEXT,
+        before_identity TEXT,
+        after_sha256 TEXT,
+        observed_sha256 TEXT,
+        observed_identity TEXT,
+        verified_written INTEGER CHECK (verified_written IN (0,1)),
+        PRIMARY KEY (sequence, path),
+        CHECK ((before_sha256 IS NULL) = (before_identity IS NULL)),
+        CHECK ((observed_sha256 IS NULL) = (observed_identity IS NULL))
+      )`,
+      `CREATE TABLE workspace_write_artifacts (
+        artifact_id TEXT PRIMARY KEY REFERENCES artifacts(artifact_id),
+        run_id TEXT NOT NULL REFERENCES workspace_write_runs(run_id),
+        workspace_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        operation_id TEXT REFERENCES operations(operation_id),
+        artifact_sha256 TEXT NOT NULL,
+        verified_files TEXT NOT NULL,
+        FOREIGN KEY (workspace_id, generation) REFERENCES workspace_write_generations(workspace_id, generation)
+      )`,
+    ],
+  },
 ];
 export const CURRENT_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
 

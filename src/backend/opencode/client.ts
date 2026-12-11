@@ -218,7 +218,7 @@ export class OpenCodeApi {
     return { ok: true, value: parsePermissionList(result.body) };
   }
 
-  async replyPermission(requestId: string, reply: "once" | "reject", _sessionId?: string): Promise<VoidResult> {
+  async replyPermission(requestId: string, reply: "once" | "reject", _sessionId?: string, _prepareOnce?: () => Promise<(() => boolean) | null>): Promise<VoidResult> {
     const result = await this.http.requestJson(permissionReplyPath(requestId), {
       method: "POST",
       write: true,

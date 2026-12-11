@@ -463,9 +463,12 @@ export const PATCH_PROTECTED_PATH_PREFIXES: readonly string[] = [
 
 /** 该相对路径是否属于受保护的控制面文件。 */
 export function isProtectedPatchPath(path: string): boolean {
-  const normalized = path.toLowerCase();
-  if (PATCH_PROTECTED_EXACT_PATHS.includes(normalized)) return true;
-  return PATCH_PROTECTED_PATH_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+  const components = path.toLowerCase().split("/");
+  return components.some((component, index) => {
+    if (PATCH_PROTECTED_EXACT_PATHS.includes(component)) return true;
+    const pathPart = index < components.length - 1 ? `${component}/` : component;
+    return PATCH_PROTECTED_PATH_PREFIXES.some((prefix) => pathPart.startsWith(prefix));
+  });
 }
 
 /**

@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { prepareOpenCodeV2FileChange } from "../../src/backend/opencode/v2-native-edit.ts";
+import { nativeAwareApprovalPayloadHash } from "../../src/contracts/native-write.ts";
 import { approvalRuleInput, type ApprovalRuleInput } from "../../src/contracts/approval-rule.ts";
 import { productConfigSchema } from "../../src/contracts/config.ts";
 import { ApprovalRules } from "../../src/daemon/approval-rules.ts";
@@ -39,43 +41,74 @@ function fixture(modelReview = false) {
   });
   const attempt = store.prepareDispatch({ runId: run.runId, backendSessionId: "rules-test-session", serverEpoch });
   store.transitionRun(run.runId, "running");
-  const approval = store.createApproval({
-    runId: run.runId, attemptId: attempt.intent.attemptId, serverEpoch, requestKind: "tool_permission", toolName: "write",
-    toolCallId: "rules-test-write", argumentsText: JSON.stringify({ tool: "write", filePath: join(root, fileRule.path), content: "ready" }),
-    targetPaths: [fileRule.path], payloadHash: "sha256:" + "a".repeat(64), policyVersion: "fixture", expiresAt: DEADLINE,
-  });
+  let calls = 0;
+  function recordChange(
+    tool: "write" | "edit", path: string, before: string | null, after: string, editInput: Record<string, unknown> = {},
+  ) {
+    const filePath = join(root, path);
+    if (before !== null) writeFileSync(filePath, before);
+    const oldLines = before?.trimEnd().split("\n") ?? [];
+    const newLines = after.trimEnd().split("\n");
+    const patch = [
+      `Index: ${path}`, "=".repeat(67), `--- ${path}`, `+++ ${path}`,
+      `@@ -${oldLines.length === 0 ? 0 : 1},${oldLines.length} +1,${newLines.length} @@`,
+      ...oldLines.map((line) => "-" + line), ...newLines.map((line) => "+" + line), "",
+    ].join("\n");
+    const binding = { attemptId: attempt.intent.attemptId, serverEpoch };
+    calls += 1;
+    const backendRequestId = "permission-" + calls;
+    const toolCallId = "rules-test-" + calls;
+    const input = tool === "write" ? { path, content: after } : { path, ...editInput };
+    const prepared = prepareOpenCodeV2FileChange(tool, input, {
+      id: backendRequestId, sessionId: "rules-test-session", permission: "edit", patterns: [path],
+      patternsWellFormed: true, command: null, diff: null, filePath: null,
+      filePreview: { file: path, patch, status: before === null ? "added" : "modified" },
+      toolMessageId: "rules-test-message", toolCallId,
+    }, root, binding);
+    assert.ok(prepared);
+    const request = {
+      ...binding, requestKind: "tool_permission" as const, toolName: tool, toolCallId,
+      argumentsText: prepared.argumentsText, targetPaths: [path], nativeWrite: prepared.nativeWrite,
+    };
+    const approval = store.createApproval({
+      ...request, runId: run.runId, payloadHash: nativeAwareApprovalPayloadHash(request, binding.attemptId, serverEpoch),
+      policyVersion: "fixture", expiresAt: DEADLINE,
+    });
+    return { approval, validation: prepared.nativeWrite };
+  }
+  const initial = recordChange("write", fileRule.path, null, "ready\n");
   return {
-    store, config, workspace, approval, root,
+    store, config, workspace, ...initial, root, recordChange,
     rules: new ApprovalRules(store, config, true),
     close: () => { store.close(); rmSync(root, { recursive: true, force: true }); },
   };
 }
 
 test("工作区规则优先，隔离和预览前提仍生效，旧配置的未命中可以显式回退审批", (t) => {
-  const { rules, approval, workspace, store, config, close } = fixture();
+  const { rules, approval, validation, workspace, store, config, close } = fixture();
   t.after(close);
   const { workspaceId, generation } = workspace;
-  assert.equal(rules.decide(approval.summary), "deny");
+  assert.equal(rules.decide(approval.summary, validation), "deny");
   rules.setPolicy(workspaceId, generation, { inheritGlobal: true, legacyMiss: "ask" });
-  assert.deepEqual(rules.decide(approval.summary), { kind: "ask" });
+  assert.deepEqual(rules.decide(approval.summary, validation), { kind: "ask" });
 
   const { rule: global } = rules.put({ ...fileRule, selector: "glob", path: "docs/**" });
-  assert.deepEqual(rules.decide(approval.summary), { decision: "allow_once", match: { rule: global, target: fileRule.path } });
+  assert.deepEqual(rules.decide(approval.summary, validation), { decision: "allow_once", match: { rule: global, target: fileRule.path } });
   const { rule: globDeny } = rules.put({ ...fileRule, effect: "deny", selector: "glob", path: "**" }, workspaceId, generation);
-  assert.deepEqual(rules.decide(approval.summary), { decision: "deny", match: { rule: globDeny, target: fileRule.path } });
+  assert.deepEqual(rules.decide(approval.summary, validation), { decision: "deny", match: { rule: globDeny, target: fileRule.path } });
   const { rule: exactAsk } = rules.put({ ...fileRule, effect: "ask" }, workspaceId, generation);
-  assert.deepEqual(rules.decide(approval.summary), { kind: "ask" });
-  assert.equal(rules.preview(approval.summary)?.rule.tool, "write");
+  assert.deepEqual(rules.decide(approval.summary, validation), { kind: "ask" });
+  assert.equal(rules.preview(approval.summary, validation)?.rule.tool, "write");
   assert.equal(rules.preview({ ...approval.summary, requestKind: "scope_expansion" }), null);
-  assert.equal(new ApprovalRules(store, config, false).decide(approval.summary), null);
+  assert.equal(new ApprovalRules(store, config, false).decide(approval.summary, validation), null);
 
   rules.setPolicy(workspaceId, generation, { inheritGlobal: false, legacyMiss: "ask" });
   rules.remove(globDeny.ruleId);
   rules.remove(exactAsk.ruleId);
-  assert.deepEqual(rules.decide(approval.summary), { kind: "ask" });
+  assert.deepEqual(rules.decide(approval.summary, validation), { kind: "ask" });
   store.workspaces.updateGeneration(workspaceId, generation + 1, T0);
   assert.throws(() => rules.put(fileRule, workspaceId, generation), { code: "POLICY_REVOKED" });
-  assert.equal(rules.preview(approval.summary), null);
+  assert.equal(rules.preview(approval.summary, validation), null);
 });
 
 test("保存规则与单次批准原子提交，并与同一工作区代际绑定", (t) => {
@@ -110,26 +143,48 @@ test("文件目标只接受受控相对路径，写入规则不会顺带授权�
   }) }), "deny");
 });
 
-test("OpenCode 独立审批只接受真实未命中的完整单文件变更", (t) => {
-  const { rules, approval, workspace, root, close } = fixture(true);
+test("OpenCode 独立复核使用超过展示上限的 UTF-8 编辑字节数", (t) => {
+  const { rules, approval, validation, workspace, root, close, recordChange } = fixture(true);
   t.after(close);
   const { workspaceId, generation } = workspace;
-  assert.deepEqual(rules.decide(approval.summary), { kind: "review", baseline: null, descriptor: {
-    operation: "create", area: "docs", beforeBytes: 0, addedBytes: 5, removedBytes: 0, replacements: 1,
+  assert.deepEqual(rules.decide(approval.summary, validation), { kind: "review", baseline: validation.digest, descriptor: {
+    operation: "create", area: "docs", beforeBytes: 0, addedBytes: 6, removedBytes: 0, replacements: 1,
   } });
 
-  const filePath = join(root, fileRule.path);
-  writeFileSync(filePath, "ready\nready\n");
-  const edit = { tool: "edit", filePath, oldString: "ready", newString: "done", replaceAll: true, matchCount: 2 };
-  const change = (args: typeof edit) => rules.decide({ ...approval.summary, toolName: "edit", argumentsText: JSON.stringify(args) });
-  const decision = change(edit);
-  assert.ok(decision !== null && typeof decision === "object" && "kind" in decision && decision.kind === "review");
-  assert.deepEqual(decision.descriptor, { operation: "edit", area: "docs", beforeBytes: 12, addedBytes: 8, removedBytes: 10, replacements: 2 });
-  assert.equal(change({ ...edit, matchCount: 1 }), null);
-  assert.equal(rules.decide(approval.summary), null);
+  const oldString = "甲".repeat(2200);
+  const newString = "乙".repeat(2300);
+  const before = `开头\n${oldString}\n结尾\n`;
+  const after = before.replace(oldString, newString);
+  const edit = recordChange("edit", fileRule.path, before, after, { oldString, newString });
+  const change = () => rules.decide(edit.approval.summary, edit.validation);
+  assert.ok(edit.approval.summary.argumentsText.length <= 2000);
+  assert.ok(!edit.approval.summary.argumentsText.includes(oldString));
+  assert.deepEqual(change(), { kind: "review", baseline: edit.validation.digest, descriptor: {
+    operation: "edit", area: "docs", beforeBytes: Buffer.byteLength(before), addedBytes: 6900, removedBytes: 6600, replacements: 1,
+  } });
+  assert.equal(rules.decide(edit.approval.summary, { ...edit.validation, replacements: 2 }), null);
+  assert.equal(rules.decide(approval.summary, validation), null);
 
   const { rule } = rules.put({ ...fileRule, tool: "edit", effect: "deny" }, workspaceId, generation);
-  assert.deepEqual(change(edit), { decision: "deny", match: { rule, target: fileRule.path } });
+  assert.deepEqual(change(), { decision: "deny", match: { rule, target: fileRule.path } });
   rules.put({ ...fileRule, tool: "edit", effect: "ask" }, workspaceId, generation);
-  assert.deepEqual(change(edit), { kind: "ask" });
+  assert.deepEqual(change(), { kind: "ask" });
+  writeFileSync(join(root, fileRule.path), "已修改\n");
+  assert.equal(change(), null);
+});
+
+test("OpenCode 自动审批校验 2000 字符以上的多字节 Write 及现有文件基线", (t) => {
+  const { rules, root, close, recordChange } = fixture();
+  t.after(close);
+  const path = "docs/legacy.txt";
+  const before = "普通文本\n";
+  const after = "写".repeat(2200) + "\n";
+  const { approval, validation } = recordChange("write", path, before, after);
+  assert.equal(validation.afterBytes, 6601);
+  assert.equal(validation.beforeBytes, Buffer.byteLength(before));
+  assert.ok(approval.summary.argumentsText.length <= 2000);
+  assert.equal(rules.decide(approval.summary, validation), "allow_once");
+  assert.equal(rules.decide(approval.summary), "deny");
+  writeFileSync(join(root, path), "较新的普通文本\n");
+  assert.equal(rules.decide(approval.summary, validation), "deny");
 });

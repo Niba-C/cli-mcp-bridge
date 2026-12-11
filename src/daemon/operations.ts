@@ -41,7 +41,8 @@ import type { ControlledCommandService } from "./controlled-commands.ts";
 import type { CompletedRunContext } from "./scheduler.ts";
 import type { ModelReviewReceipt } from "../contracts/model-review.ts";
 import { applyPatch, currentFileSha256, planPatch, renderPatchDiff, resolveWorkspaceRoot, sha256OfText, type PatchPlanEntry } from "../core/patch-apply.ts";
-import { renderWorkspacePatch, workspacePatchText } from "../core/workspace-patch.ts";
+import { renderWorkspacePatch, workspacePatchText, type WorkspacePatchTarget } from "../core/workspace-patch.ts";
+import { WorkspaceWriteLedger } from "./workspace-write-ledger.ts";
 
 export interface OperationServiceOptions {
   readonly store: BridgeStore;
@@ -113,6 +114,7 @@ export function projectOperation(record: OperationRecord): Record<string, unknow
 export class OperationService {
   private readonly store: BridgeStore;
   private readonly artifacts: ArtifactManager;
+  private readonly ledger: WorkspaceWriteLedger;
   private readonly isWorkspaceBusy: OperationServiceOptions["isWorkspaceBusy"];
   private readonly policyVersion: string;
   private readonly now: () => IsoTimestamp;
@@ -125,6 +127,7 @@ export class OperationService {
   constructor(options: OperationServiceOptions) {
     this.store = options.store;
     this.artifacts = options.artifacts;
+    this.ledger = new WorkspaceWriteLedger(options.store);
     this.isWorkspaceBusy = options.isWorkspaceBusy;
     this.policyVersion = options.policyVersion;
     this.now = options.now ?? defaultNow;
@@ -426,20 +429,33 @@ export class OperationService {
     // 写入前落「已开始执行」标记（approved → unknown）。
     // 进程在「文件已写」与「回执已落库」之间退出时，记录不会停在 approved——
     // 那样既不知道写过没有，也不满足 verify 只接受 unknown 的前置条件（审核修正第 4 条）。
-    this.store.markOperationExecuting(record.operationId, `executing:${at}`, at);
+    const started = this.store.transaction(() => {
+      const pending = this.ledger.beginPatch(record, plan.entries.map(({ path, actualSha256, newSha256 }) => ({
+        path, before: actualSha256, after: newSha256,
+      })));
+      if (pending.ok) this.store.markOperationExecuting(record.operationId, `executing:${at}`, at);
+      return pending;
+    });
+    if (!started.ok) throw new ZBridgeError("POLICY_REVOKED", started.reason);
 
     const outcome = applyPatch(plan);
-    const settled =
-      outcome.state === "unknown"
-        ? // 已是 unknown：只补说明，不重复推进状态。
-          this.store.annotateOperationUnknown(record.operationId, outcome.detail, at)
-        : this.store.settleOperation(record.operationId, outcome.state, outcome.detail, at);
+    const { settled, verified } = this.store.transaction(() => {
+      const verified = this.ledger.finishPatch(record, outcome.state, outcome.written);
+      const settled = verified.ok && outcome.state !== "unknown"
+        ? this.store.settleOperation(record.operationId, outcome.state, outcome.detail, this.now())
+        : this.store.annotateOperationUnknown(
+          record.operationId, verified.ok ? outcome.detail : outcome.detail + "；" + verified.reason, this.now(),
+        );
+      return { settled, verified };
+    });
     // diff 与真正写入的字节同源：原文来自 planPatch 读盘那一份，新内容来自落库正文。
     // **只画实际写入的文件**：部分失败时把计划里没写成的也画进 diff，会让人工核对
     // 误以为那些文件已经改了（审核复现缺陷：a.txt 成功、b.txt 失败，工件仍显示 b.txt 变更）。
     const writtenSet = new Set(outcome.written);
     const writtenEntries = plan.entries.filter((entry) => writtenSet.has(entry.path));
-    const handoff = ownRunId === undefined && outcome.state === "applied" ? renderManualHandoff(writtenEntries) : null;
+    const handoff = ownRunId === undefined && settled.state === "applied" && verified.ok
+      ? renderManualHandoff(writtenEntries)
+      : null;
     this.recordArtifact({
       record: settled,
       diff: handoff ?? renderPatchDiff(
@@ -452,10 +468,11 @@ export class OperationService {
       ),
       written: outcome.written,
       skipped: plan.entries.filter((entry) => !writtenSet.has(entry.path)).map((entry) => entry.path),
-      state: outcome.state,
-      detail: outcome.detail,
+      state: settled.state,
+      detail: settled.resultText ?? outcome.detail,
+      ...(handoff !== null && verified.ok ? { verifiedFiles: verified.files } : {}),
     });
-    this.onEvent(`patch apply ${outcome.state}: ${record.operationId} (${outcome.written.length} written)`);
+    this.onEvent(`patch apply ${settled.state}: ${record.operationId} (${outcome.written.length} written)`);
     return settled;
   }
 
@@ -650,6 +667,7 @@ export class OperationService {
     readonly skipped: readonly string[];
     readonly state: string;
     readonly detail: string;
+    readonly verifiedFiles?: readonly WorkspacePatchTarget[];
   }): void {
     try {
       const files = parsePatchPayload(input.record.contentText).files;
@@ -677,6 +695,9 @@ export class OperationService {
         ownerId: input.record.ownerId,
         name: "patch-applied",
         content,
+        ...(input.verifiedFiles === undefined ? {} : {
+          evidence: { files: input.verifiedFiles, operationId: input.record.operationId },
+        }),
       });
     } catch (error) {
       this.onEvent(

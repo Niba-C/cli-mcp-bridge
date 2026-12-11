@@ -257,6 +257,7 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
   }
 
   private log(line: string): void {
+    if (this.options.strictNativeWriteApprovals === true) return;
     const secrets = collectSecretValues(this.options.providerConfigs);
     this.options.log?.(redactSecrets(line, secrets));
   }
@@ -264,6 +265,18 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
   private command(): WorkerCommand {
     if (this.options.testCommand !== undefined) return this.options.testCommand;
     return serveCommandForProtocol(this.options.executable, this.protocol);
+  }
+
+  private qualifiedNativeRuntime(): boolean {
+    const { nativeQualification, workspaceRoot, runDir, sandboxProfile, providerConfigs } = this.options;
+    if (this.protocol !== "v2" || !this.isWorkerAlive || !sandboxProfile || nativeQualification === undefined) return false;
+    try {
+      nativeQualification.assertBound(workspaceRoot, runDir, sandboxProfile, this.gate.defaultRef,
+        providerConfigs, this.command().executable);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async startWorker(epoch: number): Promise<WorkerStartResult> {
@@ -970,6 +983,11 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
           warnings.push(`消息快照读取失败：${messages.message}`);
         }
 
+        if (messages.ok && !approval.reconcileNative(attribution.assistants, this.options.workspaceRoot, sink)) {
+          await this.abortAndReclaim(sessionId, "native write receipt or bytes not confirmed");
+          throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "原生写入完成回执或文件字节无法核对");
+        }
+
         const tools = collectTools(attribution.assistants);
         emitTools(tools.observations);
         // 执行期间持续记录「属于自己的后代」。不能只在工具 in-flight 时记，
@@ -1097,13 +1115,11 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
                       protocol: this.protocol,
                       workspaceRoot: this.options.workspaceRoot,
                       allowNativeWrite: this.options.allowNativeWrite,
-                      nativeWriteOnly: this.options.nativeQualification?.writeOnly === true,
-                      allowNativeDelete: this.options.allowNativeDelete === true && opencodeModelUsesApplyPatch(model.modelID),
-                      allowNativeCommandDelete: this.deleteShell && !opencodeModelUsesApplyPatch(model.modelID),
                       assistants: messages.ok ? attribution.assistants : [],
                       userMessageId,
                       steeringIds: active.steeringIds,
                       isStopping: () => active.stopping,
+                      hasQualifiedRuntime: () => this.qualifiedNativeRuntime(),
                     },
                   }
                 : {}),
@@ -1269,6 +1285,11 @@ export class OpenCodeHttpAdapter implements BackendAdapter {
       if (finalMessages.ok) {
         attribution = attribute(finalMessages.value.messages);
         reconcile(attribution);
+      }
+      if ((finalMessages.ok && !attribution.conflict &&
+          !approval.reconcileNative(attribution.assistants, this.options.workspaceRoot, sink)) || approval.hasPendingNativeWrite) {
+        await this.abortAndReclaim(sessionId, "native write receipt missing at turn end");
+        throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "原生写入仍待核验");
       }
       const finalTools = collectTools(attribution.assistants);
       const finalFields = this.turnFields(attribution);

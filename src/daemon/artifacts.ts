@@ -14,16 +14,23 @@
  *   artifactBytesGlobal；超限时截断并写入显式标记，不假装完整。
  */
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join, sep } from "node:path";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ProductLimits } from "../contracts/config.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
-import type { ArtifactId, PrincipalId, RunId } from "../contracts/ids.ts";
+import type { ArtifactId, OperationId, PrincipalId, RunId, WorkspaceId } from "../contracts/ids.ts";
 import { sliceByCodePoints, type TextPage } from "../contracts/paging.ts";
 import type { Artifact, ArtifactMeta } from "../contracts/artifacts.ts";
 import type { Principal } from "../contracts/common.ts";
+import type { Workspace } from "../contracts/workspace.ts";
 import type { BridgeStore } from "../storage/index.ts";
-import { renderWorkspacePatch, WORKSPACE_PATCH_LABEL, workspacePatchText, type WorkspacePatchChange } from "../core/workspace-patch.ts";
+import { checkedDirectoryIdentity, readCheckedFile } from "../core/checked-file.ts";
+import {
+  renderWorkspacePatch, sameWorkspacePatchTargets, WORKSPACE_PATCH_LABEL, workspacePatchTargets, workspacePatchText,
+  type WorkspacePatchChange, type WorkspacePatchTarget,
+} from "../core/workspace-patch.ts";
+import { WorkspaceWriteLedger } from "./workspace-write-ledger.ts";
+import { canonicalCopyRoot } from "./workspace-write-manifest.ts";
 
 const MAX_WALK_FILES = 10_000;
 const MAX_WALK_BYTES = 256 * 1024 * 1024;
@@ -43,20 +50,30 @@ export interface CaptureReport {
 }
 
 export interface WorkspacePatchHandoffTarget {
+  readonly workspaceId: WorkspaceId;
+  readonly workspaceGeneration: number;
   readonly workspaceRoot: string;
+  readonly sourceIdentity: string;
   readonly runId: RunId;
   readonly artifact: Pick<Artifact, "artifactId" | "internalPath" | "bytes" | "sha256">;
+  readonly files: readonly WorkspacePatchTarget[];
+}
+
+interface ArtifactEvidence {
+  readonly files: readonly WorkspacePatchTarget[];
+  readonly operationId?: OperationId;
 }
 
 function sha256Hex(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
 }
 
-function walkFiles(root: string, textBudget: number, baseline?: WorkspaceFileSnapshot): WorkspaceFileSnapshot {
+function walkFiles(root: string, rootIdentity: string, textBudget: number, baseline?: WorkspaceFileSnapshot): WorkspaceFileSnapshot {
   const files = new Map<string, { sha256: string; text?: string }>();
   const otherEntries = new Map<string, "directory" | "special">();
   let truncated = false;
   let totalBytes = 0;
+  let totalEntries = 0;
   const visit = (dir: string, prefix: string, depth: number): void => {
     if (truncated) return;
     if (depth > WALK_MAX_DEPTH) {
@@ -64,7 +81,9 @@ function walkFiles(root: string, textBudget: number, baseline?: WorkspaceFileSna
       return;
     }
     let entries;
+    let directoryIdentity: string;
     try {
+      directoryIdentity = checkedDirectoryIdentity(dir);
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
       truncated = true;
@@ -72,6 +91,11 @@ function walkFiles(root: string, textBudget: number, baseline?: WorkspaceFileSna
     }
     for (const entry of entries) {
       if (truncated) return;
+      totalEntries += 1;
+      if (totalEntries > MAX_WALK_FILES) {
+        truncated = true;
+        return;
+      }
       const relative = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -85,27 +109,13 @@ function walkFiles(root: string, textBudget: number, baseline?: WorkspaceFileSna
         continue;
       }
       try {
-        if (realpathSync(full) !== full) {
+        const file = readCheckedFile(full, MAX_WALK_BYTES - totalBytes);
+        if (file === null || file.parentIdentity !== directoryIdentity) {
           truncated = true;
           return;
         }
-        const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        let bytes: Buffer;
-        try {
-          const stat = fstatSync(fd);
-          totalBytes += stat.size;
-          if (!stat.isFile() || files.size >= MAX_WALK_FILES || totalBytes > MAX_WALK_BYTES) {
-            truncated = true;
-            return;
-          }
-          bytes = readFileSync(fd);
-          if (bytes.byteLength !== stat.size) {
-            truncated = true;
-            return;
-          }
-        } finally {
-          closeSync(fd);
-        }
+        const { bytes } = file;
+        totalBytes += bytes.byteLength;
         const sha256 = sha256Hex(bytes);
         const changed = baseline === undefined || baseline.files.get(relative)?.sha256 !== sha256;
         const text = changed && bytes.byteLength <= textBudget ? workspacePatchText(bytes) : null;
@@ -120,9 +130,11 @@ function walkFiles(root: string, textBudget: number, baseline?: WorkspaceFileSna
         return;
       }
     }
+    if (checkedDirectoryIdentity(dir) !== directoryIdentity) truncated = true;
   };
   try {
-    visit(realpathSync(root), "", 0);
+    if (checkedDirectoryIdentity(root) === rootIdentity) visit(root, "", 0);
+    else truncated = true;
   } catch {
     truncated = true;
   }
@@ -161,17 +173,26 @@ export class ArtifactManager {
   private readonly store: BridgeStore;
   private readonly root: string;
   private readonly limits: ProductLimits;
-  private readonly baselines = new Map<string, { readonly runId: RunId; readonly snapshot: WorkspaceFileSnapshot }>();
+  private readonly ledger: WorkspaceWriteLedger;
+  private readonly baselines = new Map<string, {
+    readonly runId: RunId;
+    readonly root: string;
+    readonly rootIdentity: string;
+    readonly snapshot: WorkspaceFileSnapshot;
+  }>();
 
   constructor(store: BridgeStore, artifactsDir: string, limits: ProductLimits) {
     this.store = store;
     this.root = artifactsDir;
     this.limits = limits;
+    this.ledger = new WorkspaceWriteLedger(store);
   }
 
   /** 派发前快照工作副本；daemon 重启会丢失内存基线，diff 工件将如实标注。 */
   captureBaseline(runId: RunId, copyRoot: string): void {
-    this.baselines.set(copyRoot, { runId, snapshot: walkFiles(copyRoot, this.limits.artifactBytesPerRun) });
+    const root = canonicalCopyRoot(copyRoot);
+    const rootIdentity = checkedDirectoryIdentity(root);
+    this.baselines.set(copyRoot, { runId, root, rootIdentity, snapshot: walkFiles(root, rootIdentity, this.limits.artifactBytesPerRun) });
   }
 
   private artifactPath(runId: RunId, artifactId: ArtifactId): string {
@@ -208,6 +229,7 @@ export class ArtifactManager {
     readonly name: string;
     readonly content: string;
     readonly notes: string[];
+    readonly evidence?: ArtifactEvidence;
   }): ArtifactMeta | null {
     const artifactId = this.store.ids.artifact();
     let content = input.content;
@@ -245,17 +267,27 @@ export class ArtifactManager {
     }
     let artifact: Artifact;
     try {
-      artifact = this.store.addArtifact({
-        artifactId,
-        ownerId: input.ownerId,
-        runId: input.runId,
-        mediaType: "text/plain; charset=utf-8",
-        sha256: sha256Hex(Buffer.from(content, "utf8")),
-        bytes: file.bytes,
-        internalPath: file.path,
-        provenance: "daemon_capture",
-        label: input.name,
-        truncated,
+      artifact = this.store.transaction(() => {
+        const registered = this.store.addArtifact({
+          artifactId,
+          ownerId: input.ownerId,
+          runId: input.runId,
+          mediaType: "text/plain; charset=utf-8",
+          sha256: sha256Hex(Buffer.from(content, "utf8")),
+          bytes: file.bytes,
+          internalPath: file.path,
+          provenance: "daemon_capture",
+          label: input.name,
+          truncated,
+        });
+        if (!truncated && input.evidence !== undefined) {
+          const { files, operationId } = input.evidence;
+          if (!sameWorkspacePatchTargets(files, workspacePatchTargets(content))) {
+            throw new ZBridgeError("POLICY_REVOKED", "工件文件清单与已核验写入不一致");
+          }
+          this.ledger.bindArtifact(registered, files, operationId);
+        }
+        return registered;
       });
     } catch (error) {
       // 登记失败必须清理已落盘文件，否则重复运行会无限占磁盘。
@@ -350,7 +382,8 @@ export class ArtifactManager {
           runId: input.runId,
           ownerId: input.ownerId,
           name: WORKSPACE_PATCH_LABEL,
-          content: patch,
+          content: patch.content,
+          evidence: { files: patch.files },
           notes,
         });
         if (patchArtifact !== null) artifacts.push(patchArtifact);
@@ -377,6 +410,7 @@ export class ArtifactManager {
     readonly ownerId: PrincipalId;
     readonly name: string;
     readonly content: string;
+    readonly evidence?: ArtifactEvidence;
   }): ArtifactMeta | null {
     try {
       return this.registerArtifact({ ...input, notes: [] });
@@ -389,18 +423,22 @@ export class ArtifactManager {
     readonly runId: RunId;
     readonly state: string;
     readonly copyRoot: string | null;
-  }): { readonly list: string; readonly patch: string | null } {
+  }): { readonly list: string; readonly patch: { readonly content: string; readonly files: readonly WorkspacePatchTarget[] } | null } {
     const { runId, state, copyRoot } = input;
     const header = ["# workspace diff (本轮派发前基线 -> run 收敛时)", "# runId: " + runId];
     if (copyRoot === null) {
       return { list: [...header, "# 工作副本缺失，无法生成 diff", ""].join("\n"), patch: null };
     }
+    const verified = this.finishWorkspaceRun(runId);
+    if (!verified.ok) header.push("# workspace-patch 不可用：" + verified.reason);
     const captured = this.baselines.get(copyRoot);
     if (captured?.runId !== runId) {
       return { list: [...header, "# 基线不可用（daemon 在本轮执行期间重启，内存基线丢失）；不声称空 diff 也不声称有改动", ""].join("\n"), patch: null };
     }
     const baseline = captured.snapshot;
-    const current = walkFiles(copyRoot, state === "completed" ? this.limits.artifactBytesPerRun : 0, baseline);
+    const current = walkFiles(
+      captured.root, captured.rootIdentity, state === "completed" ? this.limits.artifactBytesPerRun : 0, baseline,
+    );
     const added: string[] = [];
     const modified: string[] = [];
     const removed: string[] = [];
@@ -423,20 +461,56 @@ export class ArtifactManager {
     if (added.length === 0 && modified.length === 0 && removed.length === 0) {
       lines.push("no file changes");
     }
-    let patch: string | null = null;
+    let patch: { readonly content: string; readonly files: readonly WorkspacePatchTarget[] } | null = null;
     const changedPaths = [...added, ...modified, ...removed].sort();
-    if (changedPaths.length > 0 && state === "completed") {
+    if (changedPaths.length > 0 && state === "completed" && verified.ok) {
       try {
-        if (this.store.listOperations(runId).some(({ state }) => state === "unknown")) {
-          throw new Error("有受控操作的写入结果尚未确认");
+        const content = makeWorkspacePatch(changedPaths, baseline, current);
+        if (!sameWorkspacePatchTargets(verified.files, workspacePatchTargets(content))) {
+          throw new Error("快照与已核验文件清单不一致");
         }
-        patch = makeWorkspacePatch(changedPaths, baseline, current);
+        if (Buffer.byteLength(content, "utf8") > this.limits.artifactMaxBytes) {
+          throw new Error("完整补丁超过单工件配额");
+        }
+        patch = { content, files: verified.files };
       } catch (error) {
         lines.push("# workspace-patch 不可用：" + (error instanceof Error ? error.message : String(error)));
       }
     }
     lines.push("");
     return { list: lines.join("\n"), patch };
+  }
+
+  private finishWorkspaceRun(runId: RunId): ReturnType<WorkspaceWriteLedger["finishRun"]> {
+    try {
+      return this.ledger.finishRun(runId);
+    } catch {
+      return { ok: false, reason: "写入证据无法核验" };
+    }
+  }
+
+  /** Operator-only handoff. Historical artifacts remain available via read(). */
+  handoffTarget(artifact: Artifact, workspace: Workspace): WorkspacePatchHandoffTarget {
+    const evidence = this.ledger.handoff(artifact);
+    if (evidence.workspaceId !== workspace.workspaceId || evidence.generation !== workspace.generation ||
+        evidence.canonicalRoot !== workspace.canonicalRoot) {
+      throw new ZBridgeError("POLICY_REVOKED", "工件证据与当前工作区代际不一致");
+    }
+    const text = readVerifiedArtifactText(this.root, artifact);
+    if (!sameWorkspacePatchTargets(evidence.files, workspacePatchTargets(text))) {
+      throw new ZBridgeError("POLICY_REVOKED", "工件文件清单与已核验写入不一致");
+    }
+    return {
+      workspaceId: evidence.workspaceId,
+      workspaceGeneration: evidence.generation,
+      workspaceRoot: evidence.canonicalRoot,
+      sourceIdentity: evidence.sourceIdentity,
+      runId: artifact.runId,
+      artifact: {
+        artifactId: artifact.artifactId, internalPath: artifact.internalPath, bytes: artifact.bytes, sha256: artifact.sha256,
+      },
+      files: evidence.files,
+    };
   }
 
   // ---------------------------------------------------------------- 读取
@@ -475,23 +549,24 @@ export function readVerifiedArtifactText(
   if (relative.includes("..") || relative.startsWith("/") || relative.startsWith("~")) {
     throw new ZBridgeError("INVALID_ARGUMENT", "工件路径非法");
   }
-  const full = join(root, relative);
-  let real: string;
-  let realRoot: string;
-  try {
-    real = realpathSync(full);
-    realRoot = realpathSync(root);
-  } catch {
-    throw new ZBridgeError("NOT_FOUND", "工件文件不存在");
-  }
-  if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) {
-    throw new ZBridgeError("UNAUTHORIZED", "工件路径逃逸出受控目录，拒绝读取");
-  }
   let buffer: Buffer;
   try {
-    buffer = readFileSync(real);
-  } catch {
-    throw new ZBridgeError("NOT_FOUND", "工件文件不可读");
+    const path = join(realpathSync(root), relative);
+    if (realpathSync(path) !== path) {
+      throw new ZBridgeError("UNAUTHORIZED", "工件路径经过符号链接，拒绝读取");
+    }
+    const size = lstatSync(path).size;
+    if (size !== artifact.bytes) {
+      throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "工件实际大小与登记不一致", {
+        details: { registered: artifact.bytes, actual: size },
+      });
+    }
+    const file = readCheckedFile(path, artifact.bytes);
+    if (file === null) throw new ZBridgeError("NOT_FOUND", "工件文件不可读取");
+    buffer = file.bytes;
+  } catch (error) {
+    if (error instanceof ZBridgeError) throw error;
+    throw new ZBridgeError("NOT_FOUND", "工件文件不可读取或不符合受控目录规则");
   }
   if (buffer.byteLength !== artifact.bytes) {
     throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "工件实际大小与登记不一致", {

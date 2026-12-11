@@ -112,18 +112,24 @@ export function permissionConfig(profile: BackendPolicyProfile, strictNativeWrit
   };
 }
 
+export const OPENCODE_V2_NATIVE_FILE_TOOLS: readonly string[] = ["write", "edit"];
+export const OPENCODE_V2_READ_TOOLS: readonly string[] = ["read", "glob", "grep", "question"];
+
 /** 在独立 edit 副本中请求一次性文件许可，保持其他工具的默认拒绝。 */
 export function opencodeV2PermissionRules(allowNativeWrite = false, withForms = false): readonly {
   readonly action: string;
   readonly resource: "*";
   readonly effect: "allow" | "deny" | "ask";
 }[] {
-  const readActions = ["read", "glob", "grep"];
-  if (withForms) readActions.push("question");
+  const readActions = OPENCODE_V2_READ_TOOLS.filter((action) => withForms || action !== "question");
+  const forbidden = ["apply_patch", "patch", "delete", "bash", "shell", "execute", "worktree_remove", "opencode_worktree_remove"];
   return [
     { action: "*", resource: "*", effect: "deny" },
     ...readActions.map((action) => ({ action, resource: "*" as const, effect: "allow" as const })),
-    ...(allowNativeWrite ? [{ action: "edit", resource: "*" as const, effect: "ask" as const }] : []),
+    ...(allowNativeWrite ? [
+      { action: "edit", resource: "*" as const, effect: "ask" as const },
+      ...forbidden.map((action) => ({ action, resource: "*" as const, effect: "deny" as const })),
+    ] : []),
   ];
 }
 

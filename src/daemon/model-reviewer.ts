@@ -19,6 +19,7 @@ interface ReviewerOptions {
   readonly timeoutMs: number;
   readonly dataRoot: string;
   readonly protectedRoots: readonly string[];
+  readonly protectedSourceRoots?: () => readonly string[];
   readonly sdkModule?: string | undefined;
   readonly testSdkModule?: string;
 }
@@ -64,7 +65,9 @@ export class CodebuddyApprovalReviewer implements ApprovalReviewer {
       delete env["CODEBUDDY_API_KEY"];
       delete env["CODEBUDDY_AUTH_TOKEN"];
       const profile = writeIsolationProfile(join(directory, "reviewer.sb"), buildWorkerIsolationPolicy({
-        dataRoot: this.options.dataRoot, workspaceRoot: cwd, stateRoot: state, extraDenyRead: this.options.protectedRoots,
+        dataRoot: this.options.dataRoot, workspaceRoot: cwd, stateRoot: state,
+        extraDenyRead: this.options.protectedRoots,
+        protectedSourceRoots: this.options.protectedSourceRoots?.(),
       }));
       const command = wrapWithSandbox(profile, {
         executable: process.execPath,

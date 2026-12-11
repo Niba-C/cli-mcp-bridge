@@ -24,8 +24,9 @@ import { ZBridgeError } from "../contracts/errors.ts";
 import { automaticOperationsInput, TOOL_MANIFEST, registrableTools, type AutomaticOperations } from "../contracts/tools.ts";
 import { defaultDataRoot, resolveDataPaths } from "../core/paths.ts";
 import { applyTurnOutcome } from "../core/apply-outcome.ts";
+import { checkedDirectoryIdentity } from "../core/checked-file.ts";
 import { applyPatch, resolveWorkspaceRoot, sha256OfText } from "../core/patch-apply.ts";
-import { planWorkspacePatch } from "../core/workspace-patch.ts";
+import { planWorkspacePatch, sameWorkspacePatchTargets } from "../core/workspace-patch.ts";
 import { FakeBackend } from "../backend/fake/index.ts";
 import { scenarioNames } from "../backend/fake/scenarios.ts";
 import { LEGACY_MODEL_ID, LEGACY_PROVIDER_ID } from "../backend/opencode/profile.ts";
@@ -568,6 +569,19 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
     const result = await ipcCall<{ qualified: boolean }>(paths.operatorSocket, "opencode.native.qualify", {}, { timeoutMs: 180_000 });
     return { exitCode: result.qualified ? EXIT.ok : EXIT.precondition, output: JSON.stringify(result, null, 2) };
   }
+  if (sub === "reconcile-workspace") {
+    assertKnownFlags(flags, ["data-dir", "workspace-id", "generation", "strategy"]);
+    const strategy = requireString(flags, "strategy");
+    if (strategy !== "adopt_unchanged" && strategy !== "replace_copy") {
+      throw new UsageError("--strategy 只支持 adopt_unchanged|replace_copy");
+    }
+    const generation = optionalInt(flags, "generation");
+    if (generation === undefined || generation < 1) throw new UsageError("--generation 必须是正整数");
+    const result = await ipcCall(paths.operatorSocket, "workspace.reconcile", {
+      workspaceId: requireString(flags, "workspace-id"), generation, strategy,
+    }, { timeoutMs: 120_000 });
+    return emitJson(flags, result, `工作副本核对完成 ${JSON.stringify(result)}`);
+  }
   const rules = await runApprovalRulesCommand(sub, flags, paths.operatorSocket);
   if (rules !== null) return rules;
   if (sub === "approvals") {
@@ -712,7 +726,7 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
     return emitJson(flags, result, `state=${String(result.operation["state"])}  ${String(result.operation["resultText"] ?? "")}`);
   }
   throw new UsageError(
-    "用法: zbridge operator <approvals|decide|rules|rule-set|rule-remove|policy-set|common-rules|review-approvals|release|status|operations|operation|approve|deny|apply|verify|cancel> …",
+    "用法: zbridge operator <approvals|decide|rules|rule-set|rule-remove|policy-set|common-rules|review-approvals|reconcile-workspace|release|status|operations|operation|approve|deny|apply|verify|cancel> …",
   );
 }
 
@@ -905,15 +919,22 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     if (!isId("artifact", artifactId) || !/^[0-9a-f]{64}$/.test(sha256)) {
       throw new UsageError("run apply 需要有效的 --artifact-id 和审核时的 --sha256");
     }
-    const handoff = await ipcCall(paths.operatorSocket, "artifact.handoffTarget", {
-      artifactId, sha256,
-    }, { timeoutMs: 5_000 }) as WorkspacePatchHandoffTarget;
+    const requestHandoff = async (): Promise<WorkspacePatchHandoffTarget> =>
+      await ipcCall(paths.operatorSocket, "artifact.handoffTarget", { artifactId, sha256 }, { timeoutMs: 5_000 }) as WorkspacePatchHandoffTarget;
+    const handoff = await requestHandoff();
     const root = resolveWorkspaceRoot(process.cwd());
     if (handoff.workspaceRoot !== root) {
       throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "请从该任务登记的源工作区根目录运行 run apply");
     }
     if (handoff.artifact.artifactId !== artifactId || handoff.artifact.sha256 !== sha256) {
       throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "operator 返回的工件与指定工件不一致");
+    }
+    if (!Array.isArray(handoff.files) || typeof handoff.sourceIdentity !== "string" ||
+        !Number.isSafeInteger(handoff.workspaceGeneration) || !isId("workspace", handoff.workspaceId)) {
+      throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "operator 未返回完整的写入核验证据");
+    }
+    if (checkedDirectoryIdentity(root) !== handoff.sourceIdentity) {
+      throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "登记源目录身份已发生变化");
     }
     const text = readVerifiedArtifactText(paths.artifactsDir, handoff.artifact);
     const check = flags["check"] === true;
@@ -929,14 +950,29 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
       if (plan.root !== handoff.workspaceRoot) {
         throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "登记源目录在基线核对期间发生重定向");
       }
+      if (!sameWorkspacePatchTargets(handoff.files, plan.entries.map(({ path, actualSha256, newSha256 }) => ({
+        path, before: actualSha256, after: newSha256,
+      })))) {
+        throw new ZBridgeError("POLICY_REVOKED", "可重建的补丁与已核验文件清单不一致");
+      }
       const reviewed = {
         runId: handoff.runId,
+        workspaceId: handoff.workspaceId,
+        workspaceGeneration: handoff.workspaceGeneration,
         artifactId,
         sha256,
         files: plan.entries.map(({ path, action }) => ({ path, action })),
       };
       if (check) {
         return emitJson(flags, { ...reviewed, state: "ready" }, "基线一致，可应用 " + plan.entries.length + " 个文件");
+      }
+      const current = await requestHandoff();
+      if (current.workspaceId !== handoff.workspaceId || current.workspaceGeneration !== handoff.workspaceGeneration ||
+          current.workspaceRoot !== root || current.sourceIdentity !== handoff.sourceIdentity ||
+          current.artifact.sha256 !== sha256 || current.artifact.artifactId !== artifactId ||
+          current.runId !== handoff.runId || !sameWorkspacePatchTargets(current.files, handoff.files) ||
+          checkedDirectoryIdentity(root) !== handoff.sourceIdentity) {
+        throw new ZBridgeError("POLICY_REVOKED", "源目录、代际或工件证据在应用前发生变化");
       }
       const outcome = applyPatch(plan, { sourceHandoff: true });
       const result = emitJson(flags, { ...reviewed, ...outcome }, [

@@ -7,6 +7,8 @@
  * - outcome 附带 stopReason 原值与 modelUsageKeys（观测证据）；
  * - interrupt_ack 报告 SDK 的排队消息 UUID 回执（停止证据）。
  */
+import { hasValidNativeWriteDigest, type NativeWriteValidation } from "../../contracts/native-write.ts";
+
 export const QODER_EPHEMERAL_SESSION_PREFIX = "qd-ephemeral-";
 /** 产品绑定只标识存活的 worker，不能作为 SDK resume ID。 */
 export const QODER_LIVE_SESSION_PREFIX = "qd-live-";
@@ -77,6 +79,7 @@ export type QoderWorkerReport =
       readonly argumentsText: string;
       readonly targetPaths: readonly string[];
       readonly requestKind: "tool_permission";
+      readonly nativeWrite?: NativeWriteValidation;
     }
   | {
       readonly kind: "input_requested";
@@ -146,6 +149,8 @@ export function decodeQoderReport(line: string): QoderWorkerReport | null {
   try {
     const value = JSON.parse(line) as Record<string, unknown>;
     if (typeof value["kind"] !== "string") return null;
+    if (Object.hasOwn(value, "nativeWrite") && (value["kind"] !== "approval_requested" ||
+        !hasValidNativeWriteDigest(value["nativeWrite"]))) return null;
     return value as unknown as QoderWorkerReport;
   } catch {
     return null;

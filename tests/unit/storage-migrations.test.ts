@@ -23,7 +23,7 @@ test("migrations 只在首次应用，重复执行不重复写版本", () => {
     const applied = store.appliedMigrations();
     assert.deepEqual(
       applied.map((item) => item.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     );
     assert.equal(applied[0]?.name, "initial-persistence");
     assert.equal(applied[1]?.name, "oc04-daemon-ownership");
@@ -54,10 +54,10 @@ test("OC-09 v5：默认行确定标记 opencode，新代际可登记其它后端
       const server = store.beginServerInstance({ serviceEpoch: service.serviceEpoch, backendId: "codebuddy", at: T1 });
       assert.equal(server.backendId, "codebuddy");
 
-      // 迁移列表完整：v1–v7。
+      // 最新迁移仍保留上述后端归属。
       assert.deepEqual(
         store.appliedMigrations().map((r) => r.version),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
       );
     } finally {
       store.close();
@@ -120,6 +120,15 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
   const downgrade = (dbPath: string, target: 3 | 4): void => {
     const db = new DatabaseSync(dbPath);
     db.exec("BEGIN");
+    db.exec("DROP TABLE workspace_write_artifacts");
+    db.exec("DROP TABLE workspace_write_files");
+    db.exec("DROP TABLE workspace_write_evidence");
+    db.exec("DROP TABLE workspace_write_runs");
+    db.exec("DROP TABLE workspace_write_retirements");
+    db.exec("DROP TABLE workspace_write_generations");
+    db.prepare("DELETE FROM schema_migrations WHERE version = 10").run();
+    db.exec("ALTER TABLE server_instances DROP COLUMN backend_protocol");
+    db.prepare("DELETE FROM schema_migrations WHERE version = 9").run();
     db.exec("DROP TABLE approval_review_scopes");
     db.exec("DROP TABLE registered_command_approval_rules");
     db.exec("DROP TABLE workspace_approval_policies");
@@ -163,8 +172,8 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
     try {
       assert.deepEqual(
         store.appliedMigrations().map((row) => row.version),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9],
-        `v${target} 起点应补齐到 v8`,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        `v${target} 起点应补齐到 v10`,
       );
       assert.equal(store.sessions.require(fixture.session.sessionId).backendId, "opencode");
       assert.equal(store.runs.require(runId).backendId, "opencode");

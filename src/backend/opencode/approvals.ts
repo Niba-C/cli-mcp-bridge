@@ -10,12 +10,11 @@
  * - 同一 callID 被拒绝后再次出现，不再询问，直接 reject（复用已记录的拒绝）；
  * - 不实现 operator 通道、控制通道隔离或 always：只发 once/reject。
  */
-import { isAbsolute } from "node:path";
 import { ZBridgeError } from "../../contracts/errors.ts";
-import type { ApprovalAnswer, BackendApprovalRequest, BackendEventSink } from "../../contracts/backend.ts";
+import type { ApprovalAnswer, BackendApprovalRequest, BackendEventSink, NativeWriteApprovalRequest } from "../../contracts/backend.ts";
+import { payloadHash } from "../../contracts/json.ts";
+import type { NativeWriteValidation } from "../../contracts/native-write.ts";
 import type { RunId } from "../../contracts/ids.ts";
-import { prepareNativeDeleteCommand } from "../native-delete.ts";
-import { MAX_VISIBLE_NATIVE_ARGUMENTS, nativeFileTarget, nativeWriteBaseline } from "../native-write.ts";
 import type { OpenCodeApi } from "./client.ts";
 import {
   approvalArgumentsText,
@@ -26,7 +25,7 @@ import {
   type OpencodeMessage,
   type RawPermissionRequest,
 } from "./protocol.ts";
-import { prepareOpenCodeV2FileChange } from "./v2-native-edit.ts";
+import { nativeWriteBaselineMatches, nativeWriteResultMatches, prepareOpenCodeV2FileChange, type OpenCodeV2FileChange } from "./v2-native-edit.ts";
 
 export interface ApprovalContext {
   readonly runId: RunId;
@@ -44,6 +43,7 @@ export interface ApprovalContext {
     readonly userMessageId: string;
     readonly steeringIds?: ReadonlySet<string>;
     readonly isStopping: () => boolean;
+    readonly hasQualifiedRuntime?: () => boolean;
   };
 }
 
@@ -62,109 +62,55 @@ const MAX_TRACKED = 256;
 interface NativeFileApprovalOptions {
   readonly protocol?: "v1" | "v2";
   readonly allowNativeWrite?: boolean;
-  readonly nativeWriteOnly?: boolean;
-  readonly allowNativeDelete?: boolean;
-  readonly allowNativeCommandDelete?: boolean;
+  readonly attemptId?: string;
+  readonly serverEpoch?: number;
 }
 
 type NativeWritePreparation =
   | { readonly kind: "waiting" }
   | { readonly kind: "denied" }
-  | { readonly kind: "ready"; readonly toolName: "write" | "edit" | "apply_patch" | "bash";
-      readonly argumentsText: string; readonly targetPath: string; readonly baselineIdentity: string | null };
+  | ({ readonly kind: "ready" } & OpenCodeV2FileChange);
 
-/** OpenCode's native patch tool is permitted to delete exactly one existing text file. */
-function prepareNativeDelete(
-  input: Record<string, unknown>, request: RawPermissionRequest, workspaceRoot: string,
-): NativeWritePreparation {
-  const patchText = input["patchText"];
-  if (Object.keys(input).length !== 1 || typeof patchText !== "string" || patchText.length > MAX_VISIBLE_NATIVE_ARGUMENTS ||
-    !request.patternsWellFormed || request.patterns.length !== 1 || request.filePath !== request.patterns[0]) {
-    return { kind: "denied" };
-  }
-  const filePath = /^\*\*\* Begin Patch\n\*\*\* Delete File: ([^\r\n]+)\n\*\*\* End Patch\n?$/.exec(patchText)?.[1];
-  if (filePath === undefined || filePath.trim() !== filePath) return { kind: "denied" };
-  try {
-    const target = nativeFileTarget(filePath, workspaceRoot);
-    // OpenCode computes permission paths relative to its detected worktree (the copy or `/`).
-    if (![target.filePath, target.filePath.slice(1), target.targetPath].includes(request.patterns[0]!)) return { kind: "denied" };
-    const baseline = nativeWriteBaseline(target.filePath);
-    if (baseline === null) return { kind: "denied" };
-    const argumentsText = JSON.stringify({ tool: "apply_patch", filePath: target.filePath, patchText, previousContent: baseline.content });
-    if (argumentsText.length > MAX_VISIBLE_NATIVE_ARGUMENTS) return { kind: "denied" };
-    return { kind: "ready", toolName: "apply_patch", argumentsText, targetPath: target.targetPath, baselineIdentity: baseline.identity };
-  } catch {
-    return { kind: "denied" };
-  }
-}
-
-/** Only the complete payload of a uniquely attributed, pending native write is reviewable. */
+/** Only a uniquely attributed, pending V2 Write or Edit may reach local approval. */
 export function prepareNativeWriteApproval(
   request: RawPermissionRequest,
   assistants: readonly OpencodeMessage[],
   workspaceRoot: string,
   options: NativeFileApprovalOptions = {},
 ): NativeWritePreparation {
-  const commandDelete = request.permission === "bash" && options.allowNativeCommandDelete === true;
-  if ((!commandDelete && request.permission !== "edit") || request.toolMessageId === null || request.toolCallId === null) {
-    return { kind: "denied" };
-  }
+  if (options.protocol !== "v2" || options.allowNativeWrite !== true || options.attemptId === undefined ||
+      options.serverEpoch === undefined || request.permission !== "edit" || request.toolMessageId === null ||
+      request.toolCallId === null) return { kind: "denied" };
+
   const messages = assistants.filter((message) => message.id === request.toolMessageId);
   const message = messages[0];
   if (message === undefined) return { kind: "waiting" };
   if (messages.length !== 1 || message.role !== "assistant" || message.sessionId !== request.sessionId) {
     return { kind: "denied" };
   }
+
   const parts = message.parts.filter((part) => part.type === "tool" && part.callId === request.toolCallId);
   const part = parts[0];
   if (part === undefined) return { kind: "waiting" };
-  const allowsTool = options.protocol === "v2"
-    ? options.allowNativeWrite === true && request.permission === "edit" && (part.toolName === "write" || (part.toolName === "edit" && !options.nativeWriteOnly))
-    : commandDelete ? part.toolName === "bash" : part.toolName === "write" ? options.allowNativeWrite !== false
-      : part.toolName === "apply_patch" && options.allowNativeDelete === true;
-  if (parts.length !== 1 || part.messageId !== message.id || !allowsTool) return { kind: "denied" };
+  if (parts.length !== 1 || part.messageId !== message.id || (part.toolName !== "write" && part.toolName !== "edit")) {
+    return { kind: "denied" };
+  }
   if (part.toolState === "pending") return { kind: "waiting" };
   if (part.toolState !== "running") return { kind: "denied" };
   const input = part.toolInput;
   if (input === null || Object.keys(input).length === 0) return { kind: "waiting" };
-  if (options.protocol === "v2") {
-    const change = prepareOpenCodeV2FileChange(part.toolName === "edit" ? "edit" : "write", input, request, workspaceRoot);
-    return change === null ? { kind: "denied" } : { kind: "ready", ...change };
-  }
-  if (commandDelete) {
-    if (!request.patternsWellFormed || request.patterns.length !== 1 || request.command !== input["command"] ||
-      request.patterns[0] !== input["command"]) return { kind: "denied" };
-    const prepared = prepareNativeDeleteCommand(input, workspaceRoot, "bash");
-    return prepared === null ? { kind: "denied" } : { kind: "ready", toolName: "bash",
-      argumentsText: prepared.argumentsText, targetPath: prepared.targetPath, baselineIdentity: prepared.baselineIdentity };
-  }
-  if (part.toolName === "apply_patch") return prepareNativeDelete(input, request, workspaceRoot);
-  const filePath = input["filePath"];
-  const content = input["content"];
-  if (
-    Object.keys(input).length !== 2 || typeof filePath !== "string" || typeof content !== "string" ||
-    content.length > MAX_VISIBLE_NATIVE_ARGUMENTS || content.includes("\0") ||
-    Buffer.from(content, "utf8").toString("utf8") !== content || request.filePath === null ||
-    !request.patternsWellFormed || request.patterns.length !== 1
-  ) {
-    return { kind: "denied" };
-  }
+
+  const change = prepareOpenCodeV2FileChange(part.toolName, input, request, workspaceRoot, {
+    attemptId: options.attemptId, serverEpoch: options.serverEpoch,
+  });
+  return change === null ? { kind: "denied" } : { kind: "ready", ...change };
+}
+
+function inputMatches(input: Record<string, unknown>, hash: string): boolean {
   try {
-    const normalized = nativeFileTarget(filePath, workspaceRoot);
-    const metadata = nativeFileTarget(request.filePath, workspaceRoot);
-    // Observed in 1.18.32: patterns are absolute permission paths relative to `/`.
-    const pattern = request.patterns[0] as string;
-    const patternPath = nativeFileTarget(isAbsolute(pattern) ? pattern : `/${pattern}`, workspaceRoot);
-    if (metadata.filePath !== normalized.filePath || patternPath.filePath !== normalized.filePath) return { kind: "denied" };
-    const baseline = nativeWriteBaseline(normalized.filePath);
-    const argumentsText = JSON.stringify({
-      tool: "write", filePath: normalized.filePath, content,
-      ...(baseline === null ? {} : { previousContent: baseline.content }),
-    });
-    if (argumentsText.length > MAX_VISIBLE_NATIVE_ARGUMENTS) return { kind: "denied" };
-    return { kind: "ready", toolName: "write", argumentsText, targetPath: normalized.targetPath, baselineIdentity: baseline?.identity ?? null };
+    return payloadHash(input) === hash;
   } catch {
-    return { kind: "denied" };
+    return false;
   }
 }
 
@@ -172,10 +118,44 @@ export class ApprovalCoordinator {
   private readonly handled = new Set<string>();
   private readonly deniedCalls = new Set<string>();
   private readonly nativeApprovedCalls = new Set<string>();
+  private readonly pendingNative = new Map<string, NativeWriteValidation>();
   private readonly warned = new Set<string>();
 
   get handledCount(): number {
     return this.handled.size;
+  }
+
+  get hasPendingNativeWrite(): boolean {
+    return this.pendingNative.size > 0;
+  }
+
+  /** Settle only fresh, attributed terminal tool snapshots while this run owns the worker. */
+  reconcileNative(assistants: readonly OpencodeMessage[], root: string, sink: BackendEventSink): boolean {
+    for (const [callId, validation] of this.pendingNative) {
+      const messages = assistants.filter((message) => message.id === validation.messageId &&
+        message.sessionId === validation.backendSessionId && message.role === "assistant");
+      const parts = messages[0]?.parts.filter((part) => part.type === "tool" && part.callId === callId) ?? [];
+      const part = parts[0];
+      if (part === undefined || part.toolState === "pending" || part.toolState === "running") continue;
+      let outcome: "completed" | "failed" | "unknown" = "unknown";
+      if (messages.length === 1 && parts.length === 1 && part.toolName === validation.tool &&
+          part.messageId === validation.messageId) {
+        if (part.toolState === "error") outcome = "failed";
+        if (part.toolState === "completed" && part.toolInput !== null &&
+            inputMatches(part.toolInput, validation.inputSha256) && nativeWriteResultMatches(root, validation)) {
+          outcome = "completed";
+        }
+      }
+
+      this.pendingNative.delete(callId);
+      try {
+        if (sink.confirmNativeWrite?.(validation, outcome) === true && outcome === "completed") continue;
+      } catch {
+        // The durable pending row remains the recovery boundary.
+      }
+      return false;
+    }
+    return true;
   }
 
   private remember(requestId: string): void {
@@ -212,7 +192,7 @@ export class ApprovalCoordinator {
     now: () => number,
   ): Promise<ApprovalProcessing> {
     const strict = context.strictNativeWrite;
-    if (strict?.isStopping() === true) return { kind: "none" };
+    if (strict?.isStopping() === true || this.pendingNative.size > 0) return { kind: "none" };
     for (const request of requests) {
       if (this.handled.has(request.id)) continue;
       const owner = this.ownedBy(request, context);
@@ -228,7 +208,9 @@ export class ApprovalCoordinator {
         continue;
       }
       const prepared = strict === undefined ? undefined
-        : prepareNativeWriteApproval(request, strict.assistants, strict.workspaceRoot, strict);
+        : prepareNativeWriteApproval(request, strict.assistants, strict.workspaceRoot, {
+          ...strict, attemptId: context.attemptId, serverEpoch: context.serverEpoch,
+        });
       if (prepared?.kind === "waiting") continue;
       return this.decideOne(request, context, api, sink, now, prepared);
     }
@@ -251,7 +233,7 @@ export class ApprovalCoordinator {
     if (remainingUntilDeadline <= 0) return { kind: "timeout", requestId: request.id };
 
     // 同一工具调用只处理一次审批，OpenCode V2 的调用 ID 以消息为作用域。
-    if (this.deniedCalls.has(callKey) || this.nativeApprovedCalls.has(callKey)) {
+    if (this.deniedCalls.has(callKey) || this.nativeApprovedCalls.has(callId)) {
       const sent = await api.replyPermission(request.id, "reject", context.sessionId);
       return sent.ok
         ? { kind: "repeat_denied", requestId: request.id }
@@ -283,7 +265,8 @@ export class ApprovalCoordinator {
 
     let answer: ApprovalAnswer | "expired";
     try {
-      answer = await raceWithDeadline(sink.requestApproval(approvalRequest), remainingUntilDeadline);
+      const internalRequest = native === undefined ? approvalRequest : { ...approvalRequest, nativeWrite: native.nativeWrite };
+      answer = await raceWithDeadline(sink.requestApproval(internalRequest), remainingUntilDeadline);
     } catch (error) {
       // 本地决策通道异常：不是用户拒绝，也不能放行。
       sink.emit({
@@ -301,41 +284,55 @@ export class ApprovalCoordinator {
     if (answer.decision === "channel_lost") return { kind: "channel_lost", requestId: request.id };
 
     if (strict?.isStopping() === true) return { kind: "none" };
-    if (native !== undefined && strict !== undefined && answer.decision === "allow_once") {
-      const [messages, permissions] = await Promise.all([api.messages(context.sessionId), api.permissions()]);
-      if (strict.isStopping()) return { kind: "none" };
-      const candidates = permissions.ok ? permissions.value.requests.filter((item) => item.id === request.id) : [];
-      const latest = candidates[0];
-      const current = messages.ok && candidates.length === 1 && latest !== undefined &&
-        latest.sessionId === request.sessionId && latest.toolMessageId === request.toolMessageId && latest.toolCallId === callId
-        ? prepareNativeWriteApproval(
-            latest,
-            attributeRun(messages.value.messages, {
-              sessionId: context.sessionId, userMessageId: strict.userMessageId,
-              ...(strict.steeringIds === undefined ? {} : { steeringIds: strict.steeringIds }),
-            }).assistants,
-            strict.workspaceRoot, strict,
-          )
-        : null;
-      if (
-        current?.kind !== "ready" || current.argumentsText !== native.argumentsText ||
-        current.targetPath !== native.targetPath || current.baselineIdentity !== native.baselineIdentity
-      ) {
-        sink.emit({ type: "warning", code: "NATIVE_WRITE_CHANGED", message: "原生写入的许可或目标已变化，未转发许可" });
-        return { kind: "channel_lost", requestId: request.id };
-      }
-    }
-
-    // 迟到的许可不可复用：决策返回时已经超过期限，就不发给后端。
-    if (now() > expiresAtMs) {
+    if (now() >= expiresAtMs) {
       sink.emit({ type: "warning", code: "APPROVAL_EXPIRED", message: "迟到的审批结果已丢弃" });
       return { kind: "timeout", requestId: request.id };
     }
 
     const reply = answer.decision === "allow_once" ? "once" : "reject";
     if (reply === "reject") this.deniedCalls.add(callKey);
-    else if (native !== undefined) this.nativeApprovedCalls.add(callKey);
-    const sent = await api.replyPermission(request.id, reply, context.sessionId);
+    let prepareOnce: (() => Promise<(() => boolean) | null>) | undefined;
+    if (reply === "once" && native !== undefined && strict !== undefined) {
+      prepareOnce = async () => {
+        if (strict.isStopping() || now() >= expiresAtMs || sink.authorizeNativeWrite === undefined ||
+            sink.confirmNativeWrite === undefined) return null;
+        const [messages, permissions] = await Promise.all([api.messages(context.sessionId), api.permissions()]);
+        if (strict.isStopping() || now() >= expiresAtMs) return null;
+        const candidates = permissions.ok ? permissions.value.requests.filter((item) => item.id === request.id) : [];
+        const latest = candidates[0];
+        if (!messages.ok || candidates.length !== 1 || latest === undefined || latest.sessionId !== request.sessionId ||
+            latest.toolMessageId !== request.toolMessageId || latest.toolCallId !== callId) return null;
+        const attributed = attributeRun(messages.value.messages, {
+          sessionId: context.sessionId, userMessageId: strict.userMessageId,
+          ...(strict.steeringIds === undefined ? {} : { steeringIds: strict.steeringIds }),
+        });
+        if (attributed.conflict) return null;
+        const current = prepareNativeWriteApproval(latest, attributed.assistants, strict.workspaceRoot, {
+          ...strict, attemptId: context.attemptId, serverEpoch: context.serverEpoch,
+        });
+        if (current.kind !== "ready" || current.nativeWrite.digest !== native.nativeWrite.digest ||
+            now() >= expiresAtMs || strict.isStopping()) return null;
+
+        return () => {
+          if (strict.isStopping() || now() >= expiresAtMs || strict.hasQualifiedRuntime?.() === false ||
+              !nativeWriteBaselineMatches(strict.workspaceRoot, current.nativeWrite)) return false;
+          const bound: NativeWriteApprovalRequest = { ...approvalRequest, nativeWrite: current.nativeWrite };
+          if (sink.authorizeNativeWrite?.(bound) !== true) return false;
+          if (strict.isStopping() || now() >= expiresAtMs) {
+            sink.confirmNativeWrite?.(current.nativeWrite, "failed");
+            return false;
+          }
+          this.nativeApprovedCalls.add(callId);
+          this.pendingNative.set(callId, current.nativeWrite);
+          return true;
+        };
+      };
+    }
+    const sent = await api.replyPermission(request.id, reply, context.sessionId, prepareOnce);
+    if (!sent.ok && prepareOnce !== undefined && sent.kind === "not_sent") {
+      sink.emit({ type: "warning", code: "NATIVE_WRITE_CHANGED", message: "原生写入未通过发放前复核，未转发许可" });
+      return { kind: now() >= expiresAtMs ? "timeout" : "channel_lost", requestId: request.id };
+    }
     if (!sent.ok) {
       return { kind: "reply_failed", requestId: request.id, detail: `${sent.kind}: ${sent.message}` };
     }

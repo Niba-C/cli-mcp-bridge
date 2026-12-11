@@ -457,13 +457,23 @@ export class OpenCodeV2Api extends OpenCodeApi {
     return value.skipped === 0 ? { ok: true, value } : badResponse(result, "OpenCode 2.x 待批列表包含无法识别的请求");
   }
 
-  override async replyPermission(requestId: string, reply: "once" | "reject", sessionId?: string): Promise<VoidResult> {
+  override async replyPermission(
+    requestId: string, reply: "once" | "reject", sessionId?: string, prepareOnce?: () => Promise<(() => boolean) | null>,
+  ): Promise<VoidResult> {
     if (!sessionId) return notSent("OpenCode 2.x 权限回复需要会话 ID");
-    if (reply === "once" && !this.#allowNativeWrite) return notSent("OpenCode 2.x 原生写入审批未启用");
+    if (reply === "once" && (!this.#allowNativeWrite || prepareOnce === undefined)) return notSent("OpenCode 2.x 原生写入审批未启用");
     const description = await this.client.requestJson(OPENAPI_ROUTE, { timeoutMs: 1500 });
     const schema = description.ok ? openApiDocument(description.body) : null;
     const field = permissionReplyField(schema);
     if (field === null) return notSent("OpenCode 未提供可确认的权限回复 schema；应停止轮次");
+    if (reply === "once") {
+      try {
+        const commit = await prepareOnce?.();
+        if (commit?.() !== true) return notSent("OpenCode 原生写入未通过发放前复核");
+      } catch {
+        return notSent("OpenCode 原生写入无法持久化放行证据");
+      }
+    }
     return noContent(await this.client.requestJson(`${pathFor(sessionId)}/permission/${encodeURIComponent(requestId)}/reply`, {
       method: "POST",
       write: true,

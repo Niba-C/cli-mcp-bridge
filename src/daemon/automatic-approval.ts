@@ -3,10 +3,12 @@ import { posix, relative, resolve } from "node:path";
 import { prepareCodebuddyNativeEdit } from "../backend/codebuddy/native-write.ts";
 import { prepareNativeDeleteCommand } from "../backend/native-delete.ts";
 import { nativeReadAllowed, prepareSdkNativeWrite } from "../backend/native-write.ts";
+import { validateNativeWriteApproval } from "../backend/opencode/v2-native-edit.ts";
 import type { ApprovalDecision, ApprovalSummary } from "../contracts/approval.ts";
 import type { WorkspaceConfig } from "../contracts/config.ts";
 import { TEMPORARY_COMMAND_POLICY_VERSION, temporaryCommandSchema } from "../contracts/controlled-command.ts";
 import { canonicalJson } from "../contracts/json.ts";
+import type { NativeWriteValidation } from "../contracts/native-write.ts";
 import { assertRelativeTargetPath, isProtectedPatchPath, type OperationRecord } from "../contracts/operation.ts";
 import type { AutomaticOperations } from "../contracts/tools.ts";
 import type { WorkspaceProfile } from "../contracts/workspace.ts";
@@ -75,17 +77,15 @@ export function decideCodebuddyToolApproval(
     prepared.targetPath === request.targetPaths[0] && allowsPath(policy.paths, prepared.targetPath) ? "allow_once" : "deny";
 }
 
-/** OpenCode records only a fully attributed, prechecked native file request in edit. */
+/** Only an attributed and current structured native request can use legacy path rules. */
 export function decideOpencodeToolApproval(
   workspace: WorkspaceConfig, profile: WorkspaceProfile, request: ApprovalSummary,
+  workspaceRoot: string, nativeWrite?: NativeWriteValidation,
 ): ApprovalDecision {
   const policy = workspace.opencodeAutoApproval;
-  const target = request.targetPaths[0];
-  if (policy === undefined || profile !== "edit" || request.requestKind !== "tool_permission" ||
-    request.targetPaths.length !== 1 || target === undefined) return "deny";
-  const enabled = request.toolName === "write" || request.toolName === "edit" ? workspace.nativeWritePreview === true
-    : (request.toolName === "apply_patch" || request.toolName === "bash") && workspace.opencodeNativeDeletePreview === true;
-  return enabled && allowsPath(policy.paths, target) ? "allow_once" : "deny";
+  if (policy === undefined || profile !== "edit" || workspace.nativeWritePreview !== true) return "deny";
+  const verified = validateNativeWriteApproval(request, workspaceRoot, nativeWrite);
+  return verified !== null && allowsPath(policy.paths, verified.targetPath) ? "allow_once" : "deny";
 }
 
 export function decideOperationApproval(

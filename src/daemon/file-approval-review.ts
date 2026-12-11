@@ -1,7 +1,8 @@
 import { nativeFileTarget, nativeWriteBaseline, prepareSdkNativeEdit, prepareSdkNativeWrite } from "../backend/native-write.ts";
-import { openCodeV2FileChangePreview } from "../backend/opencode/v2-native-edit.ts";
+import { validateNativeWriteApproval } from "../backend/opencode/v2-native-edit.ts";
 import type { ApprovalSummary } from "../contracts/approval.ts";
 import type { ReviewDescriptor } from "../contracts/model-review.ts";
+import type { NativeWriteValidation } from "../contracts/native-write.ts";
 import { OPERATION_LIMITS } from "../contracts/operation.ts";
 import type { ApprovalRuleTarget } from "./approval-rule-match.ts";
 import { parseApprovalObject } from "./automatic-approval.ts";
@@ -32,15 +33,8 @@ function changedBytes(before: string, after: string) {
 }
 
 function verifiedFileArguments(
-  backend: ApprovalRuleTarget["backendId"], tool: "write" | "edit", args: Record<string, unknown>,
-  filePath: string, root: string, baseline: ReturnType<typeof nativeWriteBaseline>,
+  tool: "write" | "edit", args: Record<string, unknown>, root: string, baseline: ReturnType<typeof nativeWriteBaseline>,
 ): string | null {
-  if (backend === "opencode") {
-    const input = tool === "write" ? { path: filePath, content: args["content"] } : {
-      path: filePath, oldString: args["oldString"], newString: args["newString"], replaceAll: args["replaceAll"],
-    };
-    return openCodeV2FileChangePreview(tool, filePath, input, baseline?.content)?.argumentsText ?? null;
-  }
   const prepared = tool === "write" ? prepareSdkNativeWrite({ file_path: args["file_path"], content: args["content"] }, root)
     : prepareSdkNativeEdit({ file_path: args["file_path"], old_string: args["old_string"],
         new_string: args["new_string"], replace_all: args["replace_all"] }, root);
@@ -48,28 +42,39 @@ function verifiedFileArguments(
 }
 
 /** Recompute the trusted native request before disclosing only its numerical footprint. */
-export function fileReview(approval: ApprovalSummary, target: ApprovalRuleTarget, root: string): FileReview | null {
+export function fileReview(
+  approval: ApprovalSummary, target: ApprovalRuleTarget, root: string, nativeWrite?: NativeWriteValidation,
+): FileReview | null {
   const { tool, backendId } = target;
+  const area = fileArea(target.path);
+  if (backendId === "opencode") {
+    const validation = validateNativeWriteApproval(approval, root, nativeWrite);
+    if (validation === null || validation.tool !== tool || validation.targetPath !== target.path) return null;
+    const { baselineIdentity, beforeBytes, addedBytes, removedBytes, replacements } = validation;
+    return { kind: "review", baseline: validation.digest, descriptor: {
+      operation: tool === "edit" ? "edit" : baselineIdentity === null ? "create" : "replace",
+      area, beforeBytes, addedBytes, removedBytes, replacements,
+    } };
+  }
   const args = parseApprovalObject(approval.argumentsText);
   if (args === null || (tool !== "read" && tool !== "write" && tool !== "edit")) return null;
   try {
     const path = nativeFileTarget(target.path, root);
     const baseline = nativeWriteBaseline(path.filePath, OPERATION_LIMITS.maxContentBytes);
-    const beforeBytes = Buffer.byteLength(baseline?.content ?? "");
-    const area = fileArea(target.path);
+    const beforeBytes = baseline?.bytes ?? 0;
     if (tool === "read") {
       return baseline === null ? null : { kind: "review", baseline: baseline.identity,
         descriptor: { operation: "read", area, beforeBytes, addedBytes: 0, removedBytes: 0, replacements: 0 } };
     }
-    if (verifiedFileArguments(backendId, tool, args, path.filePath, root, baseline) !== approval.argumentsText) return null;
+    if (verifiedFileArguments(tool, args, root, baseline) !== approval.argumentsText) return null;
     if (tool === "write" && typeof args["content"] === "string") {
       return { kind: "review", baseline: baseline?.identity ?? null, descriptor: {
         operation: baseline === null ? "create" : "replace", area, beforeBytes, replacements: 1,
         ...changedBytes(baseline?.content ?? "", args["content"]),
       } };
     }
-    const oldText = args[backendId === "opencode" ? "oldString" : "old_string"];
-    const newText = args[backendId === "opencode" ? "newString" : "new_string"];
+    const oldText = args["old_string"];
+    const newText = args["new_string"];
     const replacements = args["matchCount"];
     if (baseline === null || typeof oldText !== "string" || typeof newText !== "string" || typeof replacements !== "number") return null;
     const change = changedBytes(oldText, newText);

@@ -26,6 +26,8 @@ import { QoderAdapter } from "../backend/qoder/adapter.ts";
 import { QODER_LIVE_SESSION_PREFIX } from "../backend/qoder/protocol.ts";
 import { SdkRunCoordinator } from "../backend/registry.ts";
 import { OpenCodeRunCoordinator } from "../backend/opencode/coordinator.ts";
+import { nativeAwareApprovalPayloadHash, type NativeWriteOutcome, type NativeWriteValidation } from "../contracts/native-write.ts";
+import { validateNativeWriteApproval } from "../backend/opencode/v2-native-edit.ts";
 import {
   buildModelGate,
   parseModelRef,
@@ -37,6 +39,7 @@ import type {
   BackendModelSelection,
   BackendSessionRef,
   ControlChannelIsolationStatus,
+  NativeWriteApprovalRequest,
 } from "../contracts/backend.ts";
 import type { ApprovalDecision } from "../contracts/approval.ts";
 import type { ApprovalRule, ApprovalRuleInput, WorkspaceApprovalPolicy } from "../contracts/approval-rule.ts";
@@ -62,14 +65,15 @@ import { backendEntryFingerprint, privateFileDigest, providerEntriesDigest } fro
 import { ZBridgeError } from "../contracts/errors.ts";
 import { payloadHash } from "../contracts/json.ts";
 import { assertWorkspaceAllowed, type Principal } from "../contracts/common.ts";
-import { newId, isId, type ArtifactId, type InputRequestId, type PrincipalId, type WorkspaceId, type RunId, type SessionId } from "../contracts/ids.ts";
+import { newId, isId, type ApprovalId, type ArtifactId, type InputRequestId, type PrincipalId, type WorkspaceId, type RunId, type SessionId } from "../contracts/ids.ts";
 import type { IsoTimestamp } from "../contracts/common.ts";
 import { isTerminalRunState, type RunSnapshot } from "../contracts/run.ts";
 import type { Run } from "../contracts/run.ts";
 import type { ResultManifest, SessionRecord } from "../storage/types.ts";
 import { WORKSPACE_PROFILES, type Workspace, type WorkspaceProfile, type WorkspaceSummary } from "../contracts/workspace.ts";
-import { ArtifactManager, type WorkspacePatchHandoffTarget } from "./artifacts.ts";
+import { ArtifactManager } from "./artifacts.ts";
 import { WORKSPACE_PATCH_LABEL } from "../core/workspace-patch.ts";
+import { sha256OfText } from "../core/patch-apply.ts";
 import { BridgeStore } from "../storage/store.ts";
 import { DaemonApprovalQueue, type ApprovalListItem } from "./approvals.ts";
 import { ApprovalRules } from "./approval-rules.ts";
@@ -86,7 +90,11 @@ import { OperationService, OPERATION_POLICY_VERSION, projectOperation } from "./
 import { patchInstruction } from "../contracts/patch.ts";
 import { RunInputs } from "./run-inputs.ts";
 import { Scheduler, type QueuedView, type RuntimeHandle, type StartOutcome, type StopReport } from "./scheduler.ts";
-import { WorkspaceManager, type RegistrationResult } from "./workspacemgr.ts";
+import {
+  assertWorkspaceRegistrationRoots, assertWorkspaceWorkerRoots, workspaceSourceRoots, WorkspaceManager,
+  type RegistrationResult,
+} from "./workspacemgr.ts";
+import { WorkspaceWriteLedger } from "./workspace-write-ledger.ts";
 
 export interface DaemonOptions {
   readonly dataRoot: string;
@@ -295,6 +303,7 @@ export class Daemon {
   private scheduler: Scheduler | null = null;
   private artifacts: ArtifactManager | null = null;
   private runInputs: RunInputs | null = null;
+  private workspaceWrites: WorkspaceWriteLedger | null = null;
   /** OC-10-03：受控补丁的提议／批准／应用服务（不碰 worker，只碰工作副本与库）。 */
   private operationService: OperationService | null = null;
   private controlledCommands: ControlledCommandService | null = null;
@@ -366,6 +375,7 @@ export class Daemon {
 
   async start(): Promise<void> {
     if (this.running) return;
+    assertWorkspaceRegistrationRoots(this.options.config, this.paths);
     ensureDaemonDir(this.paths.dataRoot);
     ensureDaemonDir(this.paths.daemonDir);
     chmodSync(this.paths.daemonDir, 0o700);
@@ -377,10 +387,23 @@ export class Daemon {
       ensureDaemonDir(dbDir);
       this.store = BridgeStore.open(join(dbDir, "opencode-bridge.sqlite"));
       this.runInputs = new RunInputs(this.store);
+      this.workspaceWrites = new WorkspaceWriteLedger(this.store);
       const service = this.store.beginService({ pid: process.pid });
       this.serviceEpoch = service.serviceEpoch;
       this.principalIdValue = this.ensurePrincipal();
-      const registrations = new WorkspaceManager(this.store, this.paths).registerAllFromConfig(this.options.config);
+      // Verify old workers before observing or replacing any prior-generation copy.
+      this.lastRecovery = await this.recover();
+      const workersStopped = this.lastRecovery.workers.every(({ confirmedStopped }) => confirmedStopped);
+      const writes = this.requireWorkspaceWrites();
+      writes.recoverPending(workersStopped);
+      this.store.cancelPendingApprovalsOnRestart();
+      const registrations = new WorkspaceManager(this.store, this.paths).registerAllFromConfig(
+        this.options.config, (workspace, previous) => {
+          if (!workersStopped) throw new ZBridgeError("STOP_UNCONFIRMED", "旧 worker 尚未确认退出");
+          if (previous !== undefined) writes.retireGeneration(previous);
+          writes.initializeGeneration(workspace);
+        },
+      );
       for (const registration of registrations) {
         this.runtimes.set(registration.workspace.workspaceId, {
           handle: null,
@@ -398,19 +421,21 @@ export class Daemon {
         this.approvalReviewer = new CodebuddyApprovalReviewer({
           executable: codebuddy.executable, ...reviewerConfig, dataRoot: this.paths.dataRoot,
           protectedRoots: [this.paths.workspacesDir, this.paths.artifactsDir, join(this.paths.dataRoot, "backends"), ...this.controlPlaneFiles(),
-            ...this.options.config.workspaces.map(({ root }) => root),
             ...Object.values(this.options.config.backends).flatMap((backend) =>
               backend.adapter !== OPENCODE_ADAPTER_ID && backend.auth.mode === "credential-file" ? [backend.auth.file] : [])],
+          protectedSourceRoots: () => this.protectedSourceRoots(),
           sdkModule: testSdkModule ?? codebuddy.controlledPatchSdkFile ?? codebuddy.sdkFile,
         });
       }
-      this.approvals = new DaemonApprovalQueue(this.store, ({ summary }) => rules.decide(summary), ({ summary }) => rules.preview(summary),
+      this.approvals = new DaemonApprovalQueue(this.store, ({ summary }, nativeWrite) => rules.decide(summary, nativeWrite),
+        ({ summary }, nativeWrite) => rules.preview(summary, nativeWrite),
         this.approvalReviewer);
       ensureDaemonDir(this.paths.artifactsDir);
       this.artifacts = new ArtifactManager(this.store, this.paths.artifactsDir, this.options.config.limits);
       this.controlledCommands = new ControlledCommandService({
         store: this.store, artifacts: this.artifacts, dataRoot: this.paths.dataRoot,
         daemonDir: this.paths.daemonDir, serviceEpoch: this.serviceEpoch,
+        protectedSourceRoots: () => this.protectedSourceRoots(),
         configFor: (backendId, workspaceId) => {
           if (!this.isolation.enforced) return [];
           const workspace = this.requireStore().workspaces.require(workspaceId);
@@ -432,9 +457,7 @@ export class Daemon {
       });
       this.registerSdkBackendRuntimes();
       this.scheduler = this.buildScheduler();
-      // 恢复必须先于任何监听：旧 worker 收敛完成、unknown 全部落账后才开始服务。
-      this.lastRecovery = await this.recover();
-      this.store.cancelPendingApprovalsOnRestart();
+
       // 崩溃可能停在「文件已写、回执未落」的位置：这类记录是 unknown（带 executing 标记），
       // 不能被当成 approved 继续执行，也不能自动猜结论——只提示，由 operator 走 verify 收敛。
       const unresolvedOps = this.operationService.listUnresolved();
@@ -475,7 +498,7 @@ export class Daemon {
       runtime: {
         ensure: (backendId, workspaceId, generation, sessionId) => this.ensureRuntime(backendId, workspaceId, generation, sessionId),
         prepareSession: (handle, sessionId, model) => this.prepareSession(handle, sessionId, model),
-        beforeDispatch: (_handle, runId) => this.captureRunBaseline(runId),
+        beforeDispatch: (handle, runId) => this.captureRunBaseline(handle, runId),
         onRunSettled: (handle, runId) => this.onRunSettled(handle, runId),
         captureArtifacts: (runId) => this.captureArtifacts(runId),
         closeAll: async () => this.closeRuntimes(),
@@ -490,7 +513,8 @@ export class Daemon {
       onEvent: this.options.onEvent,
       // OC-10-03：受控补丁协议说明随派发注入；受理回执的 requestHash 不含这段文本。
       patchPrompt: patchInstruction(),
-      commandPrompt: (backendId, workspaceId, requested) => this.usesCodebuddyControlledPatch(backendId)
+      commandPrompt: (backendId, workspaceId, profile, requested) =>
+        this.usesCodebuddyControlledPatch(backendId) || (backendId === "opencode" && profile === "edit")
         ? "" : this.controlledCommands?.instruction(backendId, workspaceId, requested?.temporaryCommand) ?? "",
       onCompleted: async (runId, context, requested) => {
         const run = store.runs.require(runId);
@@ -534,6 +558,9 @@ export class Daemon {
   private assertAutomaticOperationsAllowed(
     backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile, requested: AutomaticOperations,
   ): void {
+    if (backendId === "opencode" && profile === "edit") {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode edit 仅开放原生单文件写入；受控操作使用 review 会话");
+    }
     if (this.usesCodebuddyControlledPatch(backendId)) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 受控补丁仅允许 operator 审批后应用");
     }
@@ -639,14 +666,14 @@ export class Daemon {
   private async recover(): Promise<RecoverySummary> {
     const store = this.requireStore();
     const workerReports: WorkerRecoveryReport[] = [];
-    // active：需要归属核对与回收；unknown：此前已判定不可归因，绝不发信号，只入报告。
-    for (const record of store.listWorkersByStatus("active")) {
+    const candidates = ["active", "crashed", "unknown"] as const;
+    for (const record of candidates.flatMap((status) => store.listWorkersByStatus(status))) {
       const verdict = verifyOwnership(record);
       const reclaim = await reclaimWorkerRecord(record, {
         ...(this.options.testProcessTable === undefined ? {} : { readTable: this.options.testProcessTable }),
         graceMs: 3_000,
       });
-      const status = reclaim.confirmedStopped ? "stopped" : verdict.kind === "pid_reused" ? "unknown" : "crashed";
+      const status = reclaim.confirmedStopped ? "stopped" : "unknown";
       store.markWorkerStatus(record.serverEpoch, status, { note: `${verdict.kind}: ${reclaim.detail}` });
       if (!reclaim.confirmedStopped) {
         // 旧 worker 代际已不可用：绑定与 dispatch 由 recoverPendingRuns 收敛为 unknown。
@@ -663,16 +690,6 @@ export class Daemon {
       this.options.onEvent?.(
         `recovery worker ${record.serverEpoch}: ${verdict.kind}, attempted=${reclaim.attempted}, confirmed=${reclaim.confirmedStopped}`,
       );
-    }
-    for (const record of store.listWorkersByStatus("unknown")) {
-      workerReports.push({
-        serverEpoch: record.serverEpoch,
-        pid: record.pid,
-        verdict: "unreadable",
-        attempted: false,
-        confirmedStopped: false,
-        detail: record.note ?? "此前已判定不可归因；保持 unknown，不发信号",
-      });
     }
     const dbReport = store.recoverPendingRuns();
     const blockedSessions = dbReport.runs.filter((run) => run.blocked).length;
@@ -907,7 +924,7 @@ export class Daemon {
             `codebuddy-${context.sessionId}`,
             sessionWorkspaceRoot,
             sessionStateRoot,
-            controlledPatch ? { extraDenyWrite: [sessionWorkspaceRoot] } : {},
+            { canonicalRoot: workspace.canonicalRoot, ...(controlledPatch ? { extraDenyWrite: [sessionWorkspaceRoot] } : {}) },
           );
           const adapter = new CodebuddyAdapter({
             executable,
@@ -992,6 +1009,7 @@ export class Daemon {
             `qoder-${context.sessionId}`,
             sessionWorkspaceRoot,
             sessionStateRoot,
+            { canonicalRoot: workspace.canonicalRoot },
           );
           const adapter = new QoderAdapter({
             executable,
@@ -1087,6 +1105,7 @@ export class Daemon {
     workspaceRoot: string,
     stateRoot: string,
     options: {
+      readonly canonicalRoot?: string;
       readonly extraWritable?: readonly string[];
       readonly extraDenyWrite?: readonly string[];
       readonly denyLoopbackOutbound?: boolean;
@@ -1099,6 +1118,8 @@ export class Daemon {
       dataRoot: this.paths.dataRoot,
       workspaceRoot,
       stateRoot,
+      canonicalRoot: options.canonicalRoot,
+      protectedSourceRoots: this.protectedSourceRoots(),
       extraWritable: options.extraWritable,
       denyLoopbackOutbound: options.denyLoopbackOutbound,
       // 实际加载的配置与供应商文件可能被 --config／--provider-config 放到任意位置，
@@ -1109,6 +1130,16 @@ export class Daemon {
       ...policy,
       denyWriteRoots: [...(policy.denyWriteRoots ?? policy.denyReadRoots), ...(options.extraDenyWrite ?? [])],
     });
+  }
+
+  private protectedSourceRoots(): readonly string[] {
+    const workspaces = this.requireStore().workspaces.list();
+    const registered = new Set(workspaces.map(({ canonicalRoot }) => canonicalRoot));
+    const sourceRoots = workspaceSourceRoots(workspaces);
+    if (sourceRoots.some((root) => !registered.has(root))) {
+      throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "已登记源目录的真实路径已变化");
+    }
+    return sourceRoots;
   }
 
   /** daemon 实际加载的控制面文件（配置本体、供应商文件，后者含密钥）。 */
@@ -1241,6 +1272,15 @@ export class Daemon {
       return reject("workspace_profile_not_registered", "该工作区未登记此执行模式");
     }
     if (!copyAvailable) return reject("workspace_copy_missing", "工作副本缺失，无法执行");
+    if (this.lastRecovery?.workers.some(({ confirmedStopped }) => !confirmedStopped) === true) {
+      return reject("worker_exit_unconfirmed", "旧 worker 尚未确认退出");
+    }
+    try {
+      this.requireWorkspaceWrites().assertReady(workspace);
+    } catch (error) {
+      if (!(error instanceof ZBridgeError)) throw error;
+      return reject("workspace_write_reconciliation_required", "工作副本需要本机操作员核对");
+    }
     if ((profile === "edit" || controlledPatch) && !this.isolation.enforced) {
       return reject("seatbelt_unavailable", "此执行模式需要可用的 Seatbelt");
     }
@@ -1259,6 +1299,14 @@ export class Daemon {
     const session = this.requireStore().sessions.require(sessionId);
     if (backendId === "opencode") await this.ensureOpencodeProtocol();
     this.assertProfileAllowed(backendId, workspaceId, session.profile);
+    const workspace = this.requireStore().workspaces.require(workspaceId);
+    if (workspace.generation !== workspaceGeneration || session.workspaceGeneration !== workspaceGeneration) {
+      throw new ZBridgeError("POLICY_REVOKED", "工作副本代际已变化");
+    }
+    const stateRoot = backendId === "opencode"
+      ? this.runDirFor(workspaceId, session.profile === "edit" ? sessionId : undefined)
+      : join(this.paths.dataRoot, "backends", backendId, `ses-${sessionId}`);
+    assertWorkspaceWorkerRoots(workspace, this.paths, stateRoot, [], this.protectedSourceRoots());
     if (backendId === "opencode") {
       this.assertOpencodeSessionProtocol(session);
       if (this.opencodeConfig === null || this.modelGate === null) {
@@ -1366,10 +1414,14 @@ export class Daemon {
     // 并禁掉沙箱内的 loopback 出站——工具因此用不了 OPENCODE_SERVER_PASSWORD 去调
     // 后端审批接口（凭据它仍读得到，但通道够不着）。可写范围只有本工作区的 runDir。
     const sandboxProfile = this.sandboxProfileFor(`opencode-${editSessionId ?? workspaceId}`, workspace.copyRoot, runDir, {
+      canonicalRoot: workspace.canonicalRoot,
       denyLoopbackOutbound: true,
       extraDenyWrite: [join(runDir, "opencode.json")],
     });
-    const allowNativeWrite = editSessionId !== undefined && workspaceConfig?.nativeWritePreview === true;
+    const allowNativeWrite = this.usesOpencodeV2 && editSessionId !== undefined &&
+      sandboxProfile !== null && workspaceConfig?.nativeWritePreview === true;
+    let sandboxReady = false;
+    if (allowNativeWrite) mkdirSync(runDir, { recursive: true, mode: 0o700 });
     const nativeQualification = allowNativeWrite && sandboxProfile !== null
       ? OpenCodeNativeQualification.forRuntime(executable, workspace.copyRoot, runDir, sandboxProfile, this.opencodeNativeEvidence)
       : undefined;
@@ -1385,10 +1437,10 @@ export class Daemon {
       providerConfigs: this.registeredProviderConfigs(),
       modelProfiles: opencodeConfig.modelProfiles,
       policyProfile: editSessionId === undefined ? "review" : "edit",
-      strictNativeWriteApprovals: editSessionId !== undefined && (!this.usesOpencodeV2 || allowNativeWrite),
+      strictNativeWriteApprovals: allowNativeWrite,
       allowNativeWrite,
       ...(nativeQualification ? { nativeQualification } : {}),
-      allowNativeDelete: !this.usesOpencodeV2 && editSessionId !== undefined && workspaceConfig?.opencodeNativeDeletePreview === true,
+      allowNativeDelete: false,
       serverEpoch,
       pinnedVersion: opencodeConfig.pinnedVersion,
       protocol: this.usesOpencodeV2 ? "v2" : "v1",
@@ -1399,6 +1451,7 @@ export class Daemon {
       // onServerStarted 在健康检查通过后触发：这才是「serve 真的在沙箱里起来了」的证据。
       onServerStarted: ({ version }) => {
         store.services.recordOpencodeServerVersion(serverEpoch, version, this.usesOpencodeV2 ? "v2" : "v1");
+        sandboxReady = sandboxProfile !== null;
         this.noteIsolationLaunch(sandboxProfile !== null);
       },
       // spawn 之后、健康检查之前先落身份：daemon 在这个窗口被杀也能安全回收。
@@ -1420,9 +1473,15 @@ export class Daemon {
       onApprovalRecorded: (approval, request) => this.approvals?.approvalRecorded(approval, request),
       onApproval: (request) =>
         this.approvals?.waitForDecision(request) ?? Promise.resolve({ decision: "channel_lost", actor: "channel_lost" }),
+      onAuthorizeNativeWrite: (runId, request, approvalId) => {
+        if (!allowNativeWrite || !sandboxReady || !adapter.isWorkerAlive || sandboxProfile === null ||
+            request.serverEpoch !== serverEpoch || this.checkOpenCodeNativeWrite(false) !== null) return false;
+        return this.authorizeNativeWrite(runId, request, approvalId, workspace, runDir);
+      },
+      onConfirmNativeWrite: (runId, validation, outcome) => this.confirmNativeWrite(runId, validation, outcome),
       policyVersion: "oc04-controlled-v1",
       onWarning: (message) => this.options.onEvent?.(`coordinator: ${message}`),
-      onBeforeTerminal: (runId, text) => this.intakePatchText(runId, text, editSessionId === undefined),
+      onBeforeTerminal: (runId, text) => this.intakePatchText(runId, text, editSessionId === undefined, editSessionId === undefined),
       requestInput: (runId, question) => this.requireRunInputs().wait(runId, question),
       cancelInput: (runId) => this.runInputs?.cancel(runId),
     });
@@ -1559,13 +1618,74 @@ export class Daemon {
     return this.operationService;
   }
 
-  /** 派发前基线：diff 工件的对照点，排除登记前已有改动。 */
-  private captureRunBaseline(runId: RunId): void {
+  private requireWorkspaceWrites(): WorkspaceWriteLedger {
+    if (this.workspaceWrites === null) throw new ZBridgeError("DAEMON_UNAVAILABLE", "工作副本核验服务尚未初始化");
+    return this.workspaceWrites;
+  }
+
+  private authorizeNativeWrite(
+    runId: RunId, request: NativeWriteApprovalRequest, approvalId: ApprovalId, dispatchedWorkspace: Workspace, stateRoot: string,
+  ): boolean {
+    const store = this.requireStore();
+    const run = store.runs.require(runId);
+    const approval = store.approvals.require(approvalId);
+    const session = store.sessions.require(run.sessionId);
+    const workspace = store.workspaces.require(session.workspaceId);
+    const { summary } = approval;
+    const validation = request.nativeWrite;
+    const active = this.requireScheduler().activeRuntimeFor(runId);
+    const now = Date.parse(store.now());
+    if (this.shuttingDown || run.backendId !== "opencode" || run.profile !== "edit" || run.state !== "running" ||
+        active?.serverEpoch !== request.serverEpoch || active.workspaceGeneration !== workspace.generation ||
+        workspace.copyRoot === null || run.backendAttemptId !== request.attemptId || now >= Date.parse(run.deadlineAt) ||
+        approval.state !== "approved" || now >= Date.parse(summary.expiresAt) ||
+        summary.runId !== runId || summary.sessionId !== session.sessionId || summary.workspaceId !== workspace.workspaceId ||
+        summary.attemptId !== request.attemptId || summary.serverEpoch !== request.serverEpoch ||
+        summary.toolCallId !== request.toolCallId || session.backendSessionId !== validation.backendSessionId ||
+        session.serverEpoch !== request.serverEpoch || session.workspaceGeneration !== workspace.generation ||
+        workspace.generation !== dispatchedWorkspace.generation || workspace.copyRoot !== dispatchedWorkspace.copyRoot ||
+        summary.payloadHash !== nativeAwareApprovalPayloadHash(request, summary.attemptId, summary.serverEpoch)) return false;
+    assertWorkspaceAllowed(this.principal(), workspace.workspaceId);
+    this.assertProfileAllowed("opencode", workspace.workspaceId, "edit");
+    assertWorkspaceWorkerRoots(workspace, this.paths, stateRoot, [], this.protectedSourceRoots());
+    const server = store.services.requireActiveServer(request.serverEpoch);
+    if (server.backendProtocol !== "v2" || validateNativeWriteApproval(summary, workspace.copyRoot, validation) === null) return false;
+    if (approval.decisionActor === "static_preauthorization") {
+      const current = this.approvalRules().decide(summary, validation);
+      const allowed = typeof current === "string"
+        ? current === "allow_once" && approval.ruleMatch === undefined
+        : current !== null && "decision" in current && current.decision === "allow_once" &&
+          current.match.rule.ruleId === approval.ruleMatch?.rule.ruleId;
+      if (!allowed) return false;
+    }
+    this.requireWorkspaceWrites().beginNative({
+      runId, approvalId, attemptId: request.attemptId, toolCallId: request.toolCallId,
+      approvalPayloadHash: summary.payloadHash, inputHash: validation.digest,
+      baselineIdentity: validation.baselineIdentity, parentIdentity: validation.parentIdentity,
+      file: { path: validation.targetPath, before: validation.beforeSha256, after: validation.afterSha256 },
+    });
+    return true;
+  }
+
+  private confirmNativeWrite(runId: RunId, validation: NativeWriteValidation, outcome: NativeWriteOutcome): boolean {
+    const confirmation = this.requireWorkspaceWrites().finishNative({
+      runId, attemptId: validation.attemptId, toolCallId: validation.toolCallId, outcome,
+    });
+    return outcome === "completed" && confirmation.ok;
+  }
+
+  /** 校验已持久化的代际清单，再记录本轮基线。 */
+  private captureRunBaseline(handle: RuntimeHandle, runId: RunId): void {
+    const store = this.requireStore();
+    const run = store.runs.require(runId);
+    const session = store.sessions.require(run.sessionId);
+    const workspace = store.workspaces.require(session.workspaceId);
+    const stateRoot = handle.backendId === "opencode"
+      ? this.runDirFor(workspace.workspaceId, session.profile === "edit" ? session.sessionId : undefined)
+      : join(this.paths.dataRoot, "backends", handle.backendId, `ses-${session.sessionId}`);
+    assertWorkspaceWorkerRoots(workspace, this.paths, stateRoot, [], this.protectedSourceRoots());
+    this.requireWorkspaceWrites().beginRun(runId);
     try {
-      const store = this.requireStore();
-      const run = store.runs.require(runId);
-      const session = store.sessions.require(run.sessionId);
-      const workspace = store.workspaces.require(session.workspaceId);
       if (workspace.copyRoot !== null) {
         this.requireArtifacts().captureBaseline(runId, workspace.copyRoot);
       }
@@ -1646,6 +1766,63 @@ export class Daemon {
         }
       }
       this.sdkRuntimes.delete(key);
+    }
+  }
+
+  private async reconcileWorkspace(workspaceId: WorkspaceId, generation: number, strategy: "adopt_unchanged" | "replace_copy") {
+    assertWorkspaceAllowed(this.principal(), workspaceId);
+    const store = this.requireStore();
+    const workspace = store.workspaces.require(workspaceId);
+    const config = this.options.config.workspaces.find(({ id }) => id === workspace.name);
+    const runtime = this.runtimes.get(workspaceId);
+    if (workspace.generation !== generation || config === undefined || runtime === undefined) {
+      throw new ZBridgeError("POLICY_REVOKED", "工作区登记或代际已变更");
+    }
+    if (this.lastRecovery?.workers.some(({ confirmedStopped }) => !confirmedStopped) === true) {
+      throw new ZBridgeError("STOP_UNCONFIRMED", "旧 worker 退出须经确认");
+    }
+    const release = this.requireScheduler().reserveWorkspaceCleanup(workspaceId);
+    if (release === null) throw new ZBridgeError("SESSION_BUSY", "工作副本仍在执行或核对");
+    let stopped = false;
+    try {
+      await this.closeOpencodeRuntime(runtime, "workspace reconciliation");
+      for (const [sessionId, editRuntime] of this.editRuntimes) {
+        if (store.sessions.require(sessionId).workspaceId !== workspaceId) continue;
+        await this.closeOpencodeRuntime(editRuntime, "workspace reconciliation");
+        this.editRuntimes.delete(sessionId);
+      }
+      for (const [key, cached] of this.sdkRuntimes) {
+        if (cached.workspaceId !== workspaceId) continue;
+        await cached.handle.adapter.close();
+        const epoch = cached.handle.serverEpoch;
+        if (store.getWorker(epoch) !== null) store.markWorkerStatus(epoch, "stopped", { note: "workspace reconciliation" });
+        store.stopServer(epoch, store.now(), "stopped");
+        this.sdkRuntimes.delete(key);
+      }
+      stopped = true;
+      const ledger = this.requireWorkspaceWrites();
+      if (strategy === "adopt_unchanged") {
+        ledger.adoptLegacyGeneration(workspace);
+        return { workspaceId, generation, strategy };
+      }
+      const sourceLock = new InstanceLock(join(this.paths.daemonDir, "source-apply-" + sha256OfText(workspace.canonicalRoot).slice(7) + ".lock"));
+      sourceLock.acquire();
+      try {
+        const next = new WorkspaceManager(store, this.paths).register(workspace.name, config.root, config.profiles, {
+          refreshCopy: true,
+          onRegistered: (registered, previous) => {
+            if (previous !== undefined) ledger.retireGeneration(previous);
+            ledger.initializeGeneration(registered);
+          },
+        });
+        runtime.generation = next.workspace.generation;
+        runtime.copyRoot = next.copyRoot;
+        return { workspaceId, generation: next.workspace.generation, previousGeneration: generation, strategy };
+      } finally {
+        sourceLock.release();
+      }
+    } finally {
+      release(stopped);
     }
   }
 
@@ -2427,6 +2604,9 @@ export class Daemon {
         return this.opencodeNativeEvidence.qualify(this.nativeEvidenceExecutable(), this.configuredOpencodeProtocol);
       case "workspace.list":
         return { workspaces: this.workspaceSummaries() };
+      case "workspace.reconcile":
+        return this.reconcileWorkspace(payload["workspaceId"] as WorkspaceId, payload["generation"] as number,
+          payload["strategy"] as "adopt_unchanged" | "replace_copy");
       case "artifact.handoffTarget": {
         const artifact = store.getArtifact(payload["artifactId"] as ArtifactId, principal);
         const run = this.requireRunAccessible(store, principal, artifact.runId);
@@ -2439,16 +2619,10 @@ export class Daemon {
         if (run.state !== "completed" || session.workspaceGeneration !== workspace.generation) {
           throw new ZBridgeError("POLICY_REVOKED", "任务未完成或工作区代际已经变化");
         }
-        return {
-          workspaceRoot: workspace.canonicalRoot,
-          runId: run.runId,
-          artifact: {
-            artifactId: artifact.artifactId,
-            internalPath: artifact.internalPath,
-            bytes: artifact.bytes,
-            sha256: artifact.sha256,
-          },
-        } satisfies WorkspacePatchHandoffTarget;
+        if (this.requireScheduler().isWorkspaceBusy(workspace.workspaceId)) {
+          throw new ZBridgeError("SESSION_BUSY", "工作副本仍在执行或核对");
+        }
+        return this.requireArtifacts().handoffTarget(artifact, workspace);
       }
       case "run.get": {
         const runId =

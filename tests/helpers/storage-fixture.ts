@@ -91,6 +91,7 @@ export interface BootstrapOptions {
   readonly ownerId?: Principal["principalId"];
   readonly sessionId?: SessionId;
   readonly profiles?: readonly WorkspaceProfile[];
+  readonly canonicalRoot?: string;
   /** 传 null 表示保持未绑定（OC-03 由 adapter 先建后端会话再绑定）。 */
   readonly backendSessionId?: string | null;
 }
@@ -106,7 +107,7 @@ export function bootstrap(store: BridgeStore, options: BootstrapOptions = {}): F
   const workspace = store.createWorkspace({
     workspaceId: WORKSPACE_ID,
     name: "oc02-fixture",
-    canonicalRoot: "/tmp/oc02-fixture",
+    canonicalRoot: options.canonicalRoot ?? "/tmp/oc02-fixture",
     profiles: options.profiles ?? ["review", "edit"],
     at,
   });

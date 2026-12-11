@@ -100,3 +100,20 @@ test("应用前保留外部更改的模式并拒绝被替换的源目录", (t) =
   assert.match(result.detail, /WORKSPACE_NOT_ALLOWED/);
   assert.equal(readFileSync(target, "utf8"), "old\n");
 });
+
+test("补丁许可绑定计划时的普通文件，即使同字节替换也拒绝", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-patch-identity-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const target = join(root, "file.txt");
+  writeFileSync(target, "old\n");
+  const patch = renderWorkspacePatch([{ path: "file.txt", before: "old\n", after: "new\n" }]);
+  const plan = planWorkspacePatch(root, patch);
+  renameSync(target, join(root, "original.txt"));
+  writeFileSync(target, "old\n");
+
+  const result = applyPatch(plan);
+  assert.equal(result.state, "failed");
+  assert.deepEqual(result.written, []);
+  assert.equal(readFileSync(target, "utf8"), "old\n");
+  assert.equal(readFileSync(join(root, "original.txt"), "utf8"), "old\n");
+});

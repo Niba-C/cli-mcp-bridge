@@ -147,7 +147,7 @@ export interface SchedulerOptions {
    * 由 daemon 提供；单元测试不传即保持原始 prompt，避免影响既有断言。
    */
   readonly patchPrompt?: string;
-  readonly commandPrompt?: (backendId: BackendId, workspaceId: WorkspaceId, requested?: AutomaticOperations) => string;
+  readonly commandPrompt?: (backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile, requested?: AutomaticOperations) => string;
   readonly onCompleted?: (
     runId: RunId, context: CompletedRunContext, automaticOperations: AutomaticOperations | undefined,
   ) => void | Promise<void>;
@@ -662,6 +662,8 @@ export class Scheduler {
 
   private async runItem(active: ActiveExecution): Promise<void> {
     const runId = active.runId;
+    let baselineCaptured = false;
+    let artifactsCaptured = false;
     try {
       const run = this.store.runs.require(runId);
       const session = this.store.sessions.require(run.sessionId);
@@ -695,6 +697,7 @@ export class Scheduler {
       // 派发前最后一刻：daemon 在这里捕获工作副本基线（diff 工件的对照点）。
       if (this.runtime.beforeDispatch !== undefined) {
         await this.runtime.beforeDispatch(handle, runId);
+        baselineCaptured = true;
         if (guard() === "cancelled") {
           this.cancelUndispatched(runId, "CANCELLED_BEFORE_DISPATCH");
           return;
@@ -704,7 +707,7 @@ export class Scheduler {
       // 它自己负责 pre-send 过期检查、发送证据落库与 unknown 收敛。
       // OC-10-03：仅 review 在派发时拼接补丁协议，不进入受理回执的 requestHash。
       const patchPrompt = run.profile === "review" ? this.options.patchPrompt : undefined;
-      const commandPrompt = this.options.commandPrompt?.(run.backendId, workspace.workspaceId, active.automaticOperations);
+      const commandPrompt = this.options.commandPrompt?.(run.backendId, workspace.workspaceId, run.profile, active.automaticOperations);
       const dispatchPrompt = [patchPrompt, commandPrompt, active.contextPrompt, active.prompt].filter(Boolean).join("\n\n");
       active.dispatched = true;
       await handle.coordinator.run({ runId, prompt: dispatchPrompt, deadlineAt: run.deadlineAt, model });
@@ -722,6 +725,7 @@ export class Scheduler {
         }
       }
       await this.runtime.captureArtifacts?.(runId);
+      artifactsCaptured = true;
       this.settleRun(runId, snapshot.state);
       this.onEvent(`run settled: ${runId} -> ${snapshot.state}`);
     } catch (error) {
@@ -732,6 +736,9 @@ export class Scheduler {
         if (current !== null && isTerminalRunState(current.state)) return;
       }
       this.handleExecutionFailure(active, error);
+    } finally {
+      if (active.stopExecution !== null) await active.stopExecution;
+      if (baselineCaptured && !artifactsCaptured) await this.runtime.captureArtifacts?.(runId);
     }
   }
 

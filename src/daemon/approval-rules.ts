@@ -2,6 +2,8 @@ import { codebuddyReviewPath } from "../backend/codebuddy/review-read.ts";
 import { prepareNativeDeleteCommand } from "../backend/native-delete.ts";
 import { MAX_VISIBLE_NATIVE_ARGUMENTS, nativeFileTarget } from "../backend/native-write.ts";
 import type { ApprovalSummary } from "../contracts/approval.ts";
+import type { NativeWriteValidation } from "../contracts/native-write.ts";
+import { validateNativeWriteApproval } from "../backend/opencode/v2-native-edit.ts";
 import { approvalRuleInput, type ApprovalRuleInput, type WorkspaceApprovalPolicy } from "../contracts/approval-rule.ts";
 import type { ProductConfig, WorkspaceConfig } from "../contracts/config.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
@@ -18,7 +20,6 @@ const COMMON_RULES: readonly ApprovalRuleInput[] = (["read", "glob", "grep"] as 
   backendId: "codebuddy", profile: "review", tool, selector: "glob", path: "**", effect: "allow",
 }));
 
-const OPENCODE_EDIT_TOOLS = { write: "write", edit: "edit", apply_patch: "delete", bash: "delete" } as const;
 const SDK_EDIT_TOOLS = { Write: "write", Edit: "edit", Bash: "delete" } as const;
 const REVIEW_TOOLS = { Read: "read", Glob: "glob", Grep: "grep" } as const;
 
@@ -34,17 +35,18 @@ function fileTarget(
   backendId: BackendId, workspace: WorkspaceConfig, root: string, approval: ApprovalSummary, args: Record<string, unknown>,
 ): ApprovalRuleTarget | null {
   const rawTool = approval.toolName;
-  const tool = backendId === "opencode" ? lookup(OPENCODE_EDIT_TOOLS, rawTool) : lookup(SDK_EDIT_TOOLS, rawTool);
+  if (backendId === "opencode") return null;
+  const tool = lookup(SDK_EDIT_TOOLS, rawTool);
   if (tool === undefined || args["tool"] !== rawTool || approval.targetPaths.length !== 1) return null;
-  const writeEnabled = backendId === "opencode" ? workspace.nativeWritePreview : workspace[`${backendId}WritePreview`];
+  const writeEnabled = workspace[`${backendId}WritePreview`];
   if ((tool === "delete" ? workspace[`${backendId}NativeDeletePreview`] : writeEnabled) !== true) return null;
-  const filePath = args[backendId === "opencode" || tool === "delete" ? "filePath" : "file_path"];
+  const filePath = args[tool === "delete" ? "filePath" : "file_path"];
   if (typeof filePath !== "string") return null;
   try {
     const { targetPath } = nativeFileTarget(filePath, root);
     if (targetPath !== approval.targetPaths[0]) return null;
     // Bash can only reach this path for the existing single-file deletion preview.
-    if (rawTool === "bash" || rawTool === "Bash") {
+    if (rawTool === "Bash") {
       const { tool: _tool, filePath: _filePath, previousContent: _previousContent, ...input } = args;
       const preview = prepareNativeDeleteCommand(input, root, rawTool);
       if (preview?.argumentsText !== approval.argumentsText) return null;
@@ -180,8 +182,12 @@ export class ApprovalRules {
   private target(
     approval: ApprovalSummary, { workspace, config, root, backendId, profile }: {
       workspace: Workspace; config: WorkspaceConfig; root: string; backendId: BackendId; profile: WorkspaceProfile;
-    },
+    }, nativeWrite?: NativeWriteValidation,
   ): ApprovalRuleTarget | null {
+    if (backendId === "opencode" && profile === "edit") {
+      const validation = config.nativeWritePreview === true ? validateNativeWriteApproval(approval, root, nativeWrite) : null;
+      return validation === null ? null : { backendId, profile, tool: validation.tool, path: validation.targetPath };
+    }
     if (approval.argumentsText.length > MAX_VISIBLE_NATIVE_ARGUMENTS) return null;
     const args = parseApprovalObject(approval.argumentsText);
     if (args === null) return null;
@@ -193,23 +199,23 @@ export class ApprovalRules {
       ? null : { backendId, profile, tool, path };
   }
 
-  preview(approval: ApprovalSummary): ApprovalRulePreview | null {
+  preview(approval: ApprovalSummary, nativeWrite?: NativeWriteValidation): ApprovalRulePreview | null {
     const context = this.context(approval);
     if (context === null) return null;
-    const target = this.target(approval, context);
+    const target = this.target(approval, context, nativeWrite);
     if (target === null) return null;
     const parsed = approvalRuleInput.safeParse({ ...target, selector: "exact", effect: "allow" });
     if (!parsed.success) return null;
     return { rule: parsed.data, workspaceName: context.workspace.name };
   }
 
-  decide(approval: ApprovalSummary): ToolApprovalPolicy {
+  decide(approval: ApprovalSummary, nativeWrite?: NativeWriteValidation): ToolApprovalPolicy {
     const context = this.context(approval);
     if (context === null) return null;
     const { workspace, config, backendId, root, profile } = context;
     const rules = this.store.approvalRules;
     const policy = rules.getPolicy(workspace.workspaceId, workspace.generation);
-    const target = this.target(approval, context);
+    const target = this.target(approval, context, nativeWrite);
     if (target !== null) {
       let rule = profile === "edit" || rules.reviewEnabled(workspace.workspaceId, workspace.generation)
         ? matchApprovalRule(target, rules.list(workspace.workspaceId, workspace.generation)) : null;
@@ -222,11 +228,11 @@ export class ApprovalRules {
       }
     }
     if (backendId !== "qoder" && config[`${backendId}AutoApproval`] !== undefined) {
-      const legacy = backendId === "opencode" ? decideOpencodeToolApproval(config, profile, approval)
+      const legacy = backendId === "opencode" ? decideOpencodeToolApproval(config, profile, approval, root, nativeWrite)
         : decideCodebuddyToolApproval(config, root, profile, approval);
       return legacy === "deny" && target !== null && policy.legacyMiss === "ask" ? { kind: "ask" } : legacy;
     }
     if (this.config.approvalReviewer?.enabled === false || target === null || !config.modelApprovalBackends?.includes(backendId)) return null;
-    return fileReview(approval, target, root);
+    return fileReview(approval, target, root, nativeWrite);
   }
 }

@@ -62,7 +62,7 @@ export function canonicalPath(path: string): string {
   for (;;) {
     try {
       if (existsSync(cursor)) {
-        const real = realpathSync(cursor);
+        const real = realpathSync.native(cursor);
         return segments.length === 0 ? real : resolve(real, ...segments.reverse());
       }
     } catch {
@@ -144,6 +144,9 @@ export interface WorkerIsolationContext {
   readonly dataRoot: string;
   /** 工作副本根：工具唯一可写的项目目录。 */
   readonly workspaceRoot: string;
+  /** 当前工作区的规范化源根，以及同一守护进程登记的其它源根。 */
+  readonly canonicalRoot?: string;
+  readonly protectedSourceRoots?: readonly string[];
   /**
    * **本会话**的状态目录（session 级），不是整棵 `backends/`。
    *
@@ -201,6 +204,8 @@ export function buildWorkerIsolationPolicy(context: WorkerIsolationContext): Sea
     ),
     ...(context.configFiles ?? []),
     ...(context.extraDenyRead ?? []),
+    ...(context.canonicalRoot === undefined ? [] : [context.canonicalRoot]),
+    ...(context.protectedSourceRoots ?? []),
   ];
   return {
     denyReadRoots,

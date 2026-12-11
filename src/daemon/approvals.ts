@@ -7,6 +7,7 @@
  * 换代/重启后旧审批一律不可复用；已终结 run 的迟到决定不能复活任何执行。
  */
 import type { ApprovalAnswer, BackendApprovalRequest } from "../contracts/backend.ts";
+import type { NativeWriteValidation } from "../contracts/native-write.ts";
 import type { ApprovalRuleMatch } from "../contracts/approval.ts";
 import type { ApprovalRule, ApprovalRuleInput } from "../contracts/approval-rule.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
@@ -71,15 +72,16 @@ export class DaemonApprovalQueue {
   private readonly waiters = new Map<ApprovalId, Waiter>();
   private readonly byBackendRequest = new Map<string, ApprovalId>();
   private readonly backendRequestByApproval = new Map<ApprovalId, string>();
+  private readonly nativeWriteByApproval = new Map<ApprovalId, NativeWriteValidation>();
   private readonly reviewing = new Map<ApprovalId, { readonly runId: RunId; readonly controller: AbortController }>();
-  private readonly automaticDecision: ((approval: Approval) => ToolApprovalPolicy) | undefined;
-  private readonly previewRule: ((approval: Approval) => ApprovalRulePreview | null) | undefined;
+  private readonly automaticDecision: ((approval: Approval, nativeWrite?: NativeWriteValidation) => ToolApprovalPolicy) | undefined;
+  private readonly previewRule: ((approval: Approval, nativeWrite?: NativeWriteValidation) => ApprovalRulePreview | null) | undefined;
   private readonly reviewer: ApprovalReviewer | undefined;
 
   constructor(
     store: BridgeStore,
-    automaticDecision?: (approval: Approval) => ToolApprovalPolicy,
-    previewRule?: (approval: Approval) => ApprovalRulePreview | null,
+    automaticDecision?: (approval: Approval, nativeWrite?: NativeWriteValidation) => ToolApprovalPolicy,
+    previewRule?: (approval: Approval, nativeWrite?: NativeWriteValidation) => ApprovalRulePreview | null,
     reviewer?: ApprovalReviewer,
   ) {
     this.store = store;
@@ -94,13 +96,14 @@ export class DaemonApprovalQueue {
     if (key === undefined) return;
     this.byBackendRequest.set(key, approval.approvalId);
     this.backendRequestByApproval.set(approval.approvalId, key);
+    if (request.nativeWrite !== undefined) this.nativeWriteByApproval.set(approval.approvalId, request.nativeWrite);
   }
 
   /** Fixed rules take priority over independent review, including an explicit ask. */
   waitForDecision(request: BackendApprovalRequest): Promise<ApprovalAnswer> {
     const key = backendRequestKey(request);
     const approvalId = key === undefined ? undefined : this.byBackendRequest.get(key);
-    if (approvalId === undefined) {
+    if (approvalId === undefined || this.nativeWriteByApproval.get(approvalId)?.digest !== request.nativeWrite?.digest) {
       return Promise.resolve({ decision: "channel_lost", actor: "channel_lost" });
     }
     const alreadyWaiting = this.waiters.has(approvalId);
@@ -108,7 +111,7 @@ export class DaemonApprovalQueue {
     if (alreadyWaiting || this.automaticDecision === undefined || !this.waiters.has(approvalId)) return pending;
     try {
       const approval = this.store.approvals.require(approvalId);
-      const decision = this.automaticDecision(approval);
+      const decision = this.automaticDecision(approval, this.nativeWriteByApproval.get(approvalId));
       if (decision === null) return pending;
       if (typeof decision === "string" || "decision" in decision) {
         this.applyAutomaticDecision(approval, decision, "static_preauthorization");
@@ -146,7 +149,7 @@ export class DaemonApprovalQueue {
       const result = await reviewer.review(candidate.descriptor, summary.expiresAt, controller.signal)
         .catch(() => ({ verdict: "defer" as const, reason: "unavailable" as const }));
       if (controller.signal.aborted || !this.waiters.has(approvalId)) return;
-      const current = this.automaticDecision?.(approval) ?? null;
+      const current = this.automaticDecision?.(approval, this.nativeWriteByApproval.get(approvalId)) ?? null;
       if (current !== null && (typeof current === "string" || "decision" in current)) {
         this.applyAutomaticDecision(approval, current, "static_preauthorization");
       } else if (current?.kind === "ask") {
@@ -206,6 +209,7 @@ export class DaemonApprovalQueue {
       this.byBackendRequest.delete(key);
     }
     this.backendRequestByApproval.delete(approvalId);
+    this.nativeWriteByApproval.delete(approvalId);
     for (const resolve of waiter?.resolvers ?? []) resolve(answer);
   }
 
@@ -299,7 +303,7 @@ export class DaemonApprovalQueue {
     // 落库失败（含已过期）时**绝不**把 allow_once 交给等待者。
     let remember: ApprovalRuleInput | undefined;
     if (input.decision === "allow_always") {
-      remember = this.previewRule?.(approval)?.rule;
+      remember = this.previewRule?.(approval, this.nativeWriteByApproval.get(approval.approvalId))?.rule;
       if (remember === undefined) throw new ZBridgeError("POLICY_REVOKED", "该请求不能保存为工作区规则，仍可逐项决定");
     }
     const decision = input.decision === "allow_always" ? "allow_once" : input.decision;
@@ -351,7 +355,7 @@ export class DaemonApprovalQueue {
   list(): readonly ApprovalListItem[] {
     return this.store.listPendingApprovals().filter(({ approvalId }) => !this.reviewing.has(approvalId)).map((approval) => {
       const waitlisted = this.waiters.has(approval.approvalId);
-      const remember = waitlisted ? this.previewRule?.(approval) : null;
+      const remember = waitlisted ? this.previewRule?.(approval, this.nativeWriteByApproval.get(approval.approvalId)) : null;
       return {
         approvalId: approval.approvalId,
         runId: approval.summary.runId,

@@ -59,6 +59,7 @@ import { ServiceRepository } from "./repositories/service.ts";
 import { SessionRepository } from "./repositories/session.ts";
 import { ToolReceiptRepository, type ToolReceipt } from "./repositories/toolreceipt.ts";
 import { WorkspaceRepository } from "./repositories/workspace.ts";
+import { WorkspaceWriteRepository } from "./repositories/workspace-write.ts";
 import {
   WorkerProcessRepository,
   type WorkerProcessRecord,
@@ -216,6 +217,7 @@ export class BridgeStore {
   readonly ids: IdFactory;
 
   readonly workspaces: WorkspaceRepository;
+  readonly workspaceWrites: WorkspaceWriteRepository;
   readonly services: ServiceRepository;
   readonly sessions: SessionRepository;
   readonly runs: RunRepository;
@@ -235,6 +237,7 @@ export class BridgeStore {
     this.clock = options.now ?? (() => new Date().toISOString());
     this.ids = options.ids ?? defaultIdFactory;
     this.workspaces = new WorkspaceRepository(connection, this.ids);
+    this.workspaceWrites = new WorkspaceWriteRepository(connection);
     this.services = new ServiceRepository(connection);
     this.sessions = new SessionRepository(connection, this.ids, this.workspaces, this.services);
     this.runs = new RunRepository(connection);

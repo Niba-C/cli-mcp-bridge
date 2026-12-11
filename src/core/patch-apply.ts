@@ -20,21 +20,25 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
-  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
   realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
-  type Stats,
+  type BigIntStats,
 } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { ZBridgeError } from "../contracts/errors.ts";
-import { assertPatchTargetAllowed, assertRelativeTargetPath, OperationRejectedError, type OperationTarget } from "../contracts/operation.ts";
+import { assertPatchTargetAllowed, OPERATION_LIMITS, OperationRejectedError, type OperationTarget } from "../contracts/operation.ts";
 import type { PatchFileOp } from "../contracts/patch.ts";
+import { checkedDirectoryIdentity, readCheckedFile } from "./checked-file.ts";
 
 /** 明确「没写成」的错误码；其余归入 unknown，不假装知道结果。 */
 const DEFINITE_FAILURE_CODES: ReadonlySet<string> = new Set([
@@ -78,6 +82,8 @@ export interface PatchPlan {
   readonly root: string;
   readonly rootIdentity: { readonly dev: number; readonly ino: number };
   readonly entries: readonly PatchPlanEntry[];
+  readonly fileIdentities: ReadonlyMap<string, string | null>;
+  readonly parentIdentities: ReadonlyMap<string, string>;
   /** 需要新建的目录（已校验都在 root 内）。 */
   readonly directories: readonly string[];
 }
@@ -114,71 +120,65 @@ export function sha256OfText(text: string): string {
 export function resolveWorkspaceRoot(root: string): string {
   let real: string;
   try {
-    real = realpathSync(root);
+    real = realpathSync.native(root);
   } catch {
     throw new ZBridgeError("BACKEND_UNAVAILABLE", "工作副本不存在，无法应用补丁");
   }
-  let stat: Stats;
   try {
-    stat = lstatSync(real);
-  } catch {
-    throw new ZBridgeError("BACKEND_UNAVAILABLE", "工作副本不可读，无法应用补丁");
+    if (!lstatSync(root).isDirectory()) throw new Error("Indirect root");
+    checkedDirectoryIdentity(real);
+  } catch (error) {
+    throw new ZBridgeError("BACKEND_UNAVAILABLE", "无法确认工作区根目录身份", {
+      cause: error instanceof Error ? error : undefined,
+    });
   }
-  if (!stat.isDirectory()) throw new ZBridgeError("BACKEND_UNAVAILABLE", "工作副本根不是目录");
   return real;
 }
 
-function isInside(candidate: string, ancestor: string): boolean {
-  return candidate === ancestor || candidate.startsWith(`${ancestor}${sep}`);
-}
-
-/**
- * 逐级确认父目录：已存在的必须是真实目录（不能是 symlink），
- * 不存在的记为待创建。任何一级逃逸出 root 都拒绝。
- */
-function checkParentDirectory(realRoot: string, absoluteTarget: string): { readonly create: readonly string[] } {
-  const parent = dirname(absoluteTarget);
-  const rel = relative(realRoot, parent);
-  if (rel === "") return { create: [] };
-  if (rel.startsWith("..") || rel.startsWith(`..${sep}`)) {
-    throw new ZBridgeError("UNAUTHORIZED", "目标路径逃逸出工作副本，拒绝写入");
+/** Check all existing parent directories and identify missing directories for creation. */
+function checkParentDirectory(realRoot: string, absoluteTarget: string): {
+  readonly create: readonly string[];
+  readonly identities: ReadonlyMap<string, string>;
+} {
+  const from = relative(realRoot, dirname(absoluteTarget));
+  if (isAbsolute(from) || from === ".." || from.startsWith(`..${sep}`)) {
+    throw new ZBridgeError("UNAUTHORIZED", "目标路径逃逸出工作区");
   }
   const create: string[] = [];
+  const identities = new Map([[realRoot, checkedDirectoryIdentity(realRoot)]]);
   let cursor = realRoot;
-  for (const segment of rel.split(sep)) {
-    if (segment === "" || segment === "." || segment === "..") {
-      throw new ZBridgeError("UNAUTHORIZED", "目标路径含非法段，拒绝写入");
-    }
-    cursor = join(cursor, segment);
-    let stat: Stats | null;
-    try {
-      stat = lstatSync(cursor);
-    } catch {
-      stat = null;
-    }
-    if (stat === null) {
-      create.push(cursor);
-      continue;
-    }
-    if (stat.isSymbolicLink()) {
-      throw new ZBridgeError("UNAUTHORIZED", "目标路径经过符号链接，拒绝写入", { details: { segment } });
-    }
-    if (!stat.isDirectory()) {
-      throw new ZBridgeError("POLICY_REVOKED", "目标路径的父级不是目录，基线已变化");
-    }
+  for (const component of from.split(sep).filter(Boolean)) {
+    cursor = join(cursor, component);
+    const entry = lstatSync(cursor, { throwIfNoEntry: false });
+    if (entry === undefined) create.push(cursor);
+    else if (entry.isSymbolicLink()) throw new ZBridgeError("UNAUTHORIZED", "目标路径经过符号链接");
+    else if (!entry.isDirectory() || create.length > 0) throw new ZBridgeError("POLICY_REVOKED", "目标父目录类型或身份已变化");
+    else identities.set(cursor, checkedDirectoryIdentity(cursor));
   }
-  // 已存在部分必须 realpath 后仍在 root 内（防止调用方传进来的 root 本身是链接）。
-  let realParent: string;
+  return { create, identities };
+}
+
+function readPatchFile(path: string, expectedParent: string | undefined): ReturnType<typeof readCheckedFile> {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    throw new ZBridgeError("UNAUTHORIZED", "目标是符号链接，拒绝读写");
+  }
   try {
-    realParent = realpathSync(parent);
-  } catch {
-    // 父目录还不存在：由 create 列表负责创建，上面的逐级检查已排除逃逸。
-    return { create };
+    const opened = readCheckedFile(path, OPERATION_LIMITS.maxContentBytes);
+    if (opened !== null && expectedParent !== opened.parentIdentity) throw new Error("Parent identity changed");
+    return opened;
+  } catch (error) {
+    throw new ZBridgeError("POLICY_REVOKED", "无法确认目标文件的类型、身份或字节上限", {
+      cause: error instanceof Error ? error : undefined,
+    });
   }
-  if (!isInside(realParent, realRoot)) {
-    throw new ZBridgeError("UNAUTHORIZED", "目标路径 realpath 逃逸出工作副本，拒绝写入");
-  }
-  return { create };
+}
+
+function fileIdentity(stat: BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+}
+
+function matchesParents(expected: ReadonlyMap<string, string>, actual: ReadonlyMap<string, string>): boolean {
+  return [...actual].every(([path, identity]) => expected.get(path) === identity);
 }
 
 /**
@@ -198,6 +198,8 @@ export function planPatch(input: {
   const targets = new Map(input.targets.map((target) => [target.path, target]));
   const entries: PatchPlanEntry[] = [];
   const directories: string[] = [];
+  const fileIdentities = new Map<string, string | null>();
+  const parentIdentities = new Map([[realRoot, checkedDirectoryIdentity(realRoot)]]);
 
   for (const file of input.files) {
     try {
@@ -218,25 +220,18 @@ export function planPatch(input: {
     }
     const expected = Object.hasOwn(input.baselineFiles, file.path) ? input.baselineFiles[file.path] : target.baseSha256;
     const absolute = join(realRoot, file.path);
-    const { create } = checkParentDirectory(realRoot, absolute);
+    const { create, identities } = checkParentDirectory(realRoot, absolute);
     for (const dir of create) if (!directories.includes(dir)) directories.push(dir);
-
-    let stat: Stats | null;
-    try {
-      stat = lstatSync(absolute);
-    } catch {
-      stat = null;
-    }
-    if (stat !== null && stat.isSymbolicLink()) {
-      throw new ZBridgeError("UNAUTHORIZED", "目标是符号链接，拒绝写入", { details: { path: file.path } });
-    }
-    if (stat !== null && !stat.isFile()) {
-      throw new ZBridgeError("POLICY_REVOKED", "目标不是普通文件，基线已变化", { details: { path: file.path } });
+    for (const [dir, identity] of identities) {
+      const earlier = parentIdentities.get(dir);
+      if (earlier !== undefined && earlier !== identity) throw new ZBridgeError("POLICY_REVOKED", "目标父目录身份已改变");
+      parentIdentities.set(dir, identity);
     }
 
-    // 一次读盘同时得到基线与 diff 用的原文：两处必须来自同一份字节。
-    const oldBuffer = stat === null ? null : readFileSync(absolute);
+    const opened = create.length === 0 ? readPatchFile(absolute, identities.get(dirname(absolute))) : null;
+    const oldBuffer = opened?.bytes ?? null;
     const actualSha256 = oldBuffer === null ? null : sha256Hex(oldBuffer);
+    fileIdentities.set(file.path, opened === null ? null : fileIdentity(opened.stat));
 
     if (file.kind === "add") {
       if (actualSha256 !== null) {
@@ -261,7 +256,7 @@ export function planPatch(input: {
       path: file.path,
       baseSha256: expected ?? null,
       actualSha256,
-      actualMode: stat?.mode ?? null,
+      actualMode: opened === null ? null : Number(opened.stat.mode),
       newSha256,
       bytes: content === null ? 0 : Buffer.byteLength(content, "utf8"),
       action: file.kind === "add" ? "create" : file.kind === "update" ? "replace" : "delete",
@@ -271,7 +266,7 @@ export function planPatch(input: {
     });
   }
 
-  return { root: realRoot, rootIdentity: { dev, ino }, entries, directories };
+  return { root: realRoot, rootIdentity: { dev, ino }, entries, directories, fileIdentities, parentIdentities };
 }
 
 function errorCode(error: unknown): string {
@@ -283,54 +278,68 @@ function errorCode(error: unknown): string {
 }
 
 /** 写临时文件再 rename：单文件层面不会留下半截内容。 */
-function writeAtomic(absolutePath: string, content: string, options?: AtomicWriteOptions): void {
-  const temp = join(
-    dirname(absolutePath),
-    `.zbridge-tmp-${randomBytes(8).toString("hex")}`,
-  );
+function writeAtomic(absolutePath: string, content: string, options: AtomicWriteOptions): void {
+  const parent = dirname(absolutePath);
+  const parentIdentity = checkedDirectoryIdentity(parent);
+  const temp = join(parent, `.zbridge-tmp-${randomBytes(8).toString("hex")}`);
+  const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, options.mode);
+  const opened = fstatSync(fd, { bigint: true });
+  const sameEntry = (path: string): boolean => {
+    const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    return stat?.isFile() === true && stat.dev === opened.dev && stat.ino === opened.ino;
+  };
   try {
-    writeFileSync(temp, Buffer.from(content, "utf8"), { mode: options?.mode ?? 0o600, flag: "wx" });
-    if (options?.preserveMode === true) chmodSync(temp, options.mode);
-    options?.beforePublish();
-    if (options?.exclusive === true) linkSync(temp, absolutePath);
+    if (!sameEntry(temp) || checkedDirectoryIdentity(parent) !== parentIdentity) {
+      throw new Error("Patch parent or temporary file changed before writing");
+    }
+    writeFileSync(fd, Buffer.from(content, "utf8"));
+    if (options.preserveMode) fchmodSync(fd, options.mode);
+    options.beforePublish();
+    if (!sameEntry(temp) || checkedDirectoryIdentity(parent) !== parentIdentity) {
+      throw new Error("Patch parent or temporary file changed before publishing");
+    }
+    if (options.exclusive) linkSync(temp, absolutePath);
     else renameSync(temp, absolutePath);
+    if (!sameEntry(absolutePath) || checkedDirectoryIdentity(parent) !== parentIdentity) {
+      throw new Error("Patch target changed while publishing");
+    }
   } finally {
+    closeSync(fd);
     try {
-      unlinkSync(temp);
+      if (checkedDirectoryIdentity(parent) === parentIdentity && sameEntry(temp)) unlinkSync(temp);
     } catch {
-      // 清理失败不掩盖原始错误；残留的临时文件以 .zbridge-tmp- 前缀可辨认。
+      // Preserve the original failure.
     }
   }
 }
 
-function recheckSourceRoot(plan: PatchPlan): void {
-  const stat = lstatSync(plan.root);
-  if (!stat.isDirectory() || stat.dev !== plan.rootIdentity.dev || stat.ino !== plan.rootIdentity.ino) {
-    throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "登记源目录在应用期间发生变化");
+function recheckRoot(plan: PatchPlan): void {
+  try {
+    if (checkedDirectoryIdentity(plan.root) === plan.parentIdentities.get(plan.root)) return;
+  } catch {
+    // Report missing, replaced or indirect roots consistently.
   }
+  throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "登记目录在应用期间发生变化");
 }
 
-/** The registered source can change outside the daemon during a handoff. */
-function recheckTarget(plan: PatchPlan, entry: PatchPlanEntry): Stats | null {
-  recheckSourceRoot(plan);
-  if (checkParentDirectory(plan.root, entry.absolutePath).create.length > 0) {
-    throw new ZBridgeError("POLICY_REVOKED", "目标目录在应用期间发生变化");
+function recheckTarget(
+  plan: PatchPlan, entry: PatchPlanEntry, parentIdentities: ReadonlyMap<string, string>,
+): ReturnType<typeof readCheckedFile> {
+  recheckRoot(plan);
+  assertPatchTargetAllowed(entry.path);
+  if (join(plan.root, entry.path) !== entry.absolutePath) throw new ZBridgeError("UNAUTHORIZED", "目标路径与计划不一致");
+  const { create, identities } = checkParentDirectory(plan.root, entry.absolutePath);
+  if (create.length > 0 || !matchesParents(parentIdentities, identities)) {
+    throw new ZBridgeError("POLICY_REVOKED", "目标父目录已改变");
   }
-  let stat: Stats | null;
-  try {
-    stat = lstatSync(entry.absolutePath);
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") throw error;
-    stat = null;
-  }
-  if (stat !== null && !stat.isFile()) {
-    throw new ZBridgeError("POLICY_REVOKED", "目标在应用期间变成了非普通文件");
-  }
-  const actual = stat === null ? null : sha256Hex(readFileSync(entry.absolutePath));
-  if (actual !== entry.actualSha256 || (stat?.mode ?? null) !== entry.actualMode) {
+  const opened = readPatchFile(entry.absolutePath, identities.get(dirname(entry.absolutePath)));
+  const sha = opened === null ? null : sha256Hex(opened.bytes);
+  const mode = opened === null ? null : Number(opened.stat.mode);
+  const identity = opened === null ? null : fileIdentity(opened.stat);
+  if (sha !== entry.actualSha256 || mode !== entry.actualMode || identity !== plan.fileIdentities.get(entry.path)) {
     throw new ZBridgeError("POLICY_REVOKED", "目标文件在应用期间发生变化");
   }
-  return stat;
+  return opened;
 }
 
 /**
@@ -340,36 +349,31 @@ function recheckTarget(plan: PatchPlan, entry: PatchPlanEntry): Stats | null {
 export function applyPatch(plan: PatchPlan, options?: { readonly sourceHandoff: true }): PatchApplyOutcome {
   const written: string[] = [];
   try {
-    const realRoot = resolveWorkspaceRoot(plan.root);
-    if (realRoot !== plan.root) {
-      return {
-        state: "unknown",
-        written,
-        failedPath: null,
-        detail: "工作副本根在计划后发生变化，结果不明",
-      };
-    }
+    recheckRoot(plan);
+    const parentIdentities = new Map(plan.parentIdentities);
     for (const dir of plan.directories) {
-      if (!isInside(dir, realRoot)) {
-        return { state: "failed", written, failedPath: null, detail: "待创建目录逃逸出工作副本，拒绝执行" };
+      const { create, identities } = checkParentDirectory(plan.root, dir);
+      if (create.length > 0 || !matchesParents(parentIdentities, identities)) {
+        throw new ZBridgeError("POLICY_REVOKED", "待新建目录的父目录已改变");
       }
-      if (options?.sourceHandoff === true) {
-        recheckSourceRoot(plan);
-        if (checkParentDirectory(realRoot, dir).create.length > 0) {
-          throw new ZBridgeError("POLICY_REVOKED", "待新建目录的父目录在应用期间发生变化");
-        }
-      }
-      mkdirSync(dir, { recursive: false, mode: options?.sourceHandoff === true ? 0o777 : 0o700 });
+      mkdirSync(dir, { mode: options?.sourceHandoff === true ? 0o777 : 0o700 });
+      parentIdentities.set(dir, checkedDirectoryIdentity(dir));
     }
     for (const entry of plan.entries) {
-      const verify = options?.sourceHandoff === true ? () => recheckTarget(plan, entry) : undefined;
-      const stat = verify?.();
+      const verify = () => recheckTarget(plan, entry, parentIdentities);
+      const opened = verify();
       if (entry.action === "delete") {
         unlinkSync(entry.absolutePath);
+        const after = checkParentDirectory(plan.root, entry.absolutePath);
+        if (after.create.length > 0 || !matchesParents(parentIdentities, after.identities) ||
+            lstatSync(entry.absolutePath, { throwIfNoEntry: false }) !== undefined) {
+          throw new Error("Patch target changed while deleting");
+        }
       } else {
-        writeAtomic(entry.absolutePath, entry.content ?? "", verify === undefined ? undefined : {
-          mode: stat ? stat.mode & 0o777 : 0o666,
-          preserveMode: stat !== null && stat !== undefined,
+        const sourceHandoff = options?.sourceHandoff === true;
+        writeAtomic(entry.absolutePath, entry.content ?? "", {
+          mode: sourceHandoff ? Number((opened?.stat.mode ?? 0o666n) & 0o777n) : 0o600,
+          preserveMode: sourceHandoff && opened !== null,
           beforePublish: verify,
           exclusive: entry.action === "create",
         });
@@ -392,20 +396,13 @@ export function applyPatch(plan: PatchPlan, options?: { readonly sourceHandoff: 
 
 /** 核对一个文件的当前实际哈希；目标不存在返回 null。符号链接与非普通文件抛错。 */
 export function currentFileSha256(root: string, path: string): string | null {
-  assertRelativeTargetPath(path);
+  assertPatchTargetAllowed(path);
   const realRoot = resolveWorkspaceRoot(root);
   const absolute = join(realRoot, path);
-  let stat: Stats;
-  try {
-    stat = lstatSync(absolute);
-  } catch {
-    return null;
-  }
-  if (stat.isSymbolicLink()) {
-    throw new ZBridgeError("UNAUTHORIZED", "目标是符号链接，拒绝核对", { details: { path } });
-  }
-  if (!stat.isFile()) throw new ZBridgeError("POLICY_REVOKED", "目标不是普通文件", { details: { path } });
-  return sha256Hex(readFileSync(absolute));
+  const { create, identities } = checkParentDirectory(realRoot, absolute);
+  if (create.length > 0) return null;
+  const opened = readPatchFile(absolute, identities.get(dirname(absolute)));
+  return opened === null ? null : sha256Hex(opened.bytes);
 }
 
 // ---------------------------------------------------------------- diff 工件

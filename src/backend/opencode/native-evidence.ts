@@ -8,7 +8,12 @@ const implementationFiles = [
   "./discovery.ts", "./v2-client.ts", "./v2-native-edit.ts", "./http.ts", "../native-write.ts",
   "../../core/seatbelt.ts", "../../core/workspace-patch.ts", "../../daemon/daemon.ts",
   "../../daemon/scheduler.ts", "../../daemon/approvals.ts", "../../daemon/approval-rules.ts",
-  "../../daemon/protocol.ts",
+  "../../daemon/protocol.ts", "../../core/checked-file.ts", "../../contracts/native-write.ts",
+  "../../contracts/backend.ts", "../../daemon/workspacemgr.ts", "../../daemon/file-approval-review.ts",
+  "../../daemon/automatic-approval.ts", "../../daemon/workspace-write-manifest.ts",
+  "../../daemon/workspace-write-ledger.ts", "../../daemon/artifacts.ts", "../../daemon/operations.ts",
+  "../../core/patch-apply.ts", "../../contracts/operation.ts", "../../storage/store.ts",
+  "../../storage/repositories/workspace-write.ts", "../../storage/migrations.ts",
 ];
 
 function implementationDigest(): string {
@@ -64,7 +69,8 @@ export class OpenCodeNativeEvidence {
   async qualify(executable: string, protocol: string | null) {
     if (this.#checking) throw missingEvidence();
     this.#verified = null;
-    if (protocol !== "v2" || implementationDigest() !== this.#implementation) throw missingEvidence();
+    const implementationSha256 = implementationDigest();
+    if (protocol !== "v2" || implementationSha256 !== this.#implementation) throw missingEvidence();
     this.#checking = true;
     try {
       const path = realpathSync(executable);
@@ -73,15 +79,19 @@ export class OpenCodeNativeEvidence {
       const before = sha256();
       const { probeNativeWrite } = await import("./native-probe.mjs");
       const result = await probeNativeWrite(path);
-      if (result.blocker || result.cases.length !== 3 ||
-          !["deny", "cancel", "approve"].every((decision, index) =>
-            result.cases[index]?.decision === decision && result.cases[index]?.pass === true)) {
-        return { ...result, qualified: false };
-      }
       if (realpathSync(executable) !== path || executableIdentity(path) !== identity || sha256() !== before ||
-          implementationDigest() !== this.#implementation) throw missingEvidence();
+          implementationDigest() !== implementationSha256) throw missingEvidence();
+      const evidence = { ...result, binarySha256: before, implementationSha256 };
+      const cases = ["write", "edit"].flatMap((tool) => ["deny", "cancel", "expire", "approve"].map((decision) => ({ tool, decision })));
+      if (result.blocker || result.cases.length !== cases.length ||
+          !cases.every(({ tool, decision }, index) => {
+            const actual = result.cases[index];
+            return actual?.tool === tool && actual.decision === decision && actual.pass === true;
+          })) {
+        return { ...evidence, qualified: false };
+      }
       this.#verified = { executable: path, identity, sha256: before };
-      return { ...result, qualified: true, binarySha256: before };
+      return { ...evidence, qualified: true };
     } finally {
       this.#checking = false;
     }

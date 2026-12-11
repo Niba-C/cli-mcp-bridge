@@ -66,9 +66,11 @@ test("CodeBuddy 自动应用补丁后可在 MCP 审核并从登记源根核对�
     return snapshot.state === "completed" && (await harness.status())["activeRunId"] === null ? true : null;
   });
   const result = await call<{ artifacts: ArtifactMeta[] }>("agent_result", { runId });
-  assert.ok(result.artifacts.some(({ label }) => label === "workspace-diff"));
+  const diff = result.artifacts.find(({ label }) => label === "workspace-diff");
+  assert.ok(diff);
   const patch = result.artifacts.find(({ label }) => label === "workspace-patch");
-  assert.ok(patch);
+  const diagnosis = patch === undefined ? await call<{ page: TextPage }>("artifact_read", { artifactId: diff.artifactId }) : undefined;
+  assert.ok(patch, diagnosis?.page.text);
   const { artifactId, sha256 } = patch;
   assert.notEqual(patch.truncated, true);
   let offset = 0;
@@ -117,7 +119,13 @@ test("CodeBuddy 自动应用补丁后可在 MCP 审核并从登记源根核对�
   }
   assert.match(apply({ cwd: harness.altWorkspaceDir }).stderr, /WORKSPACE_NOT_ALLOWED/);
   assert.match(apply({ sha256: "0".repeat(64) }).stderr, /POLICY_REVOKED/);
-  assert.equal(JSON.parse(apply({ check: true }).stdout).state, "ready");
+  const check = apply({ check: true });
+  assert.equal(check.status, 0, check.stderr);
+  const ready = JSON.parse(check.stdout);
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.workspaceId, workspace.workspaceId);
+  assert.equal(ready.workspaceGeneration, 1);
+  assert.equal(ready.sha256, sha256);
   assert.equal(readFileSync(source, "utf8"), "baseline\n");
   writeFileSync(source, "user edit after dispatch\n");
   assert.match(apply().stderr, /POLICY_REVOKED/);
@@ -146,7 +154,11 @@ test("CodeBuddy 自动应用补丁后可在 MCP 审核并从登记源根核对�
   assert.equal(results.filter(({ status }) => status === 0).length, 1, JSON.stringify(results));
   const receipt = results.find(({ status }) => status === 0)!;
   assert.match(results.find(({ status }) => status !== 0)!.stderr, /SESSION_BUSY|POLICY_REVOKED/);
-  assert.deepEqual(JSON.parse(receipt.stdout).written, ["seed.txt"]);
+  const applied = JSON.parse(receipt.stdout);
+  assert.equal(applied.workspaceId, workspace.workspaceId);
+  assert.equal(applied.workspaceGeneration, ready.workspaceGeneration);
+  assert.equal(applied.sha256, sha256);
+  assert.deepEqual(applied.written, ["seed.txt"]);
   assert.equal(readFileSync(source, "utf8"), "changed\n");
   assert.equal(readFileSync(join(harness.workspaceDir, "keep.txt"), "utf8"), "existing user edit\n");
   assert.match(apply().stderr, /POLICY_REVOKED/);

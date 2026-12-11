@@ -134,6 +134,7 @@ export const CLIENT_KINDS = [
 export const OPERATOR_KINDS = [
   "ping",
   "workspace.list",
+  "workspace.reconcile",
   "run.get",
   "approval.list",
   "approval.decide",
@@ -174,6 +175,11 @@ const runGetPayload = z
 export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freeze({
     ping: z.strictObject({}),
     "workspace.list": z.strictObject({}),
+    "workspace.reconcile": z.strictObject({
+      workspaceId: workspaceIdInput,
+      generation: z.number().int().min(1),
+      strategy: z.enum(["adopt_unchanged", "replace_copy"]),
+    }),
     "session.create": z.strictObject({
       workspaceSlug: z.string().regex(SLUG_RE),
       profile: z.enum(WORKSPACE_PROFILES).default("review"),

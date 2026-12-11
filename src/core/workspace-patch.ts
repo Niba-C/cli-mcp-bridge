@@ -15,7 +15,7 @@ const targetsSchema = z.array(z.strictObject({
   after: hash,
 })).min(1).max(OPERATION_LIMITS.maxTargets);
 
-type Target = z.infer<typeof targetsSchema>[number];
+export type WorkspacePatchTarget = Readonly<z.infer<typeof targetsSchema>[number]>;
 
 export interface WorkspacePatchChange {
   readonly path: string;
@@ -23,7 +23,7 @@ export interface WorkspacePatchChange {
   readonly after: string | null;
 }
 
-function kind(target: Target): PatchFileKind {
+function kind(target: WorkspacePatchTarget): PatchFileKind {
   return target.before === null ? "add" : target.after === null ? "delete" : "update";
 }
 
@@ -37,7 +37,7 @@ export function workspacePatchText(buffer: Buffer): string | null {
   }
 }
 
-function validateTargets(targets: readonly Target[]): void {
+function validateTargets(targets: readonly WorkspacePatchTarget[]): void {
   const paths = new Set(targets.map(({ path }) => path));
   if (!targetsSchema.safeParse(targets).success || paths.size !== targets.length) {
     throw new ZBridgeError("INVALID_ARGUMENT", "工作区补丁的文件清单无效");
@@ -90,7 +90,7 @@ interface DiffCursor {
   index: number;
 }
 
-function takeFileDiff(cursor: DiffCursor, target: Target, oldText: string): string {
+function takeFileDiff(cursor: DiffCursor, target: WorkspacePatchTarget, oldText: string): string {
   const expectedOld = target.before === null ? "/dev/null" : "a/" + target.path;
   const expectedNew = target.after === null ? "/dev/null" : "b/" + target.path;
   if (cursor.lines[cursor.index++] !== "--- " + expectedOld || cursor.lines[cursor.index++] !== "+++ " + expectedNew) {
@@ -155,8 +155,10 @@ export function matchesFileDiffPreview(patch: string, file: string, before: stri
   }
 }
 
-/** Rebuild the exact reviewed changes using the current source's verified baseline. */
-export function planWorkspacePatch(root: string, patch: string): PatchPlan {
+function parseWorkspacePatch(patch: string): {
+  readonly lines: readonly string[];
+  readonly targets: readonly WorkspacePatchTarget[];
+} {
   let lines = patch.split("\n");
   // A manually applied patch already publishes a report. Its unified diff can
   // carry the same verified file manifest without publishing duplicate text.
@@ -178,17 +180,40 @@ export function planWorkspacePatch(root: string, patch: string): PatchPlan {
   const targets = targetsSchema.safeParse(parsed);
   if (!targets.success) return invalidDiff();
   validateTargets(targets.data);
+  return { lines, targets: targets.data };
+}
+
+export function workspacePatchTargets(patch: string): readonly WorkspacePatchTarget[] {
+  return parseWorkspacePatch(patch).targets;
+}
+
+export function sameWorkspacePatchTargets(
+  expected: readonly WorkspacePatchTarget[], actual: readonly WorkspacePatchTarget[],
+): boolean {
+  if (expected.length !== actual.length) return false;
+  const byPath = new Map(expected.map((target) => [target.path, target]));
+  return byPath.size === expected.length && new Set(actual.map(({ path }) => path)).size === actual.length &&
+    actual.every(({ path, before, after }) => {
+      const target = byPath.get(path);
+      return target !== undefined && target.before === before && target.after === after;
+    });
+}
+
+/** Rebuild the exact reviewed changes using the current source's verified baseline. */
+export function planWorkspacePatch(root: string, patch: string): PatchPlan {
+  const { lines, targets } = parseWorkspacePatch(patch);
   const plan = planPatch({
     root,
-    files: targets.data.map((target) => ({ path: target.path, kind: kind(target), content: null })),
-    targets: targets.data.map(({ path, before }) => ({ path, baseSha256: before })),
+    files: targets.map((target) => ({ path: target.path, kind: kind(target), content: null })),
+    targets: targets.map(({ path, before }) => ({ path, baseSha256: before })),
     baselineFiles: {},
   });
   const cursor: DiffCursor = { lines, index: 2 };
   const entries = plan.entries.map((entry, index) => {
-    const target = targets.data[index]!;
+    const target = targets[index]!;
     const text = takeFileDiff(cursor, target, entry.oldText ?? "");
     if (target.after === null ? text !== "" : sha256OfText(text) !== target.after) return invalidDiff();
+    if (target.after !== null && workspacePatchText(Buffer.from(text, "utf8")) !== text) return invalidDiff();
     const content = target.after === null ? null : text;
     return { ...entry, content, newSha256: target.after, bytes: Buffer.byteLength(text, "utf8") };
   });

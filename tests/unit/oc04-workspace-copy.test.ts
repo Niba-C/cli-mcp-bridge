@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeStore } from "../../src/storage/index.ts";
 import { resolveDaemonPaths } from "../../src/daemon/layout.ts";
-import { WorkspaceManager } from "../../src/daemon/workspacemgr.ts";
+import { assertWorkspaceWorkerRoots, WorkspaceManager, workspaceSourceRoots } from "../../src/daemon/workspacemgr.ts";
 import { ZBridgeError } from "../../src/contracts/errors.ts";
 
 // 源工作区与仿真的 TMPDIR 互为兄弟目录，二者均位于系统临时目录。
@@ -77,7 +77,10 @@ test("副本排除 .git、凭据与策略配置，不跟随 symlink，正常文�
     writeFileSync(join(source, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n");
     mkdirSync(join(source, "sub"), { recursive: true });
     writeFileSync(join(source, "sub", "a.md"), "A");
-    symlinkSync("/etc/hosts", join(source, "escaped-link"));
+    const outside = join(fixtureRoot, "outside.txt");
+    writeFileSync(outside, "ordinary fixture\n");
+    symlinkSync(outside, join(source, "escaped-link"));
+    writeFileSync(join(source, "sub", ".env.local"), "excluded text\n");
 
     const result = fixture.manager.register("main", source, ["review"]);
     assert.equal(result.generationBumped, false);
@@ -95,6 +98,7 @@ test("副本排除 .git、凭据与策略配置，不跟随 symlink，正常文�
     assert.equal(existsSync(join(copy, "opencode.json")), false, "用户策略配置不得复制");
     assert.equal(existsSync(join(copy, "opencode.jsonc")), false, "opencode.jsonc 不得复制");
     assert.equal(existsSync(join(copy, "escaped-link")), false, "symlink 一律跳过");
+    assert.equal(existsSync(join(copy, "sub", ".env.local")), false);
     fixture.cleanup();
   } catch (error) {
     fixture.cleanup();
@@ -185,5 +189,87 @@ test("$TMPDIR 下的 root 与 HOME 本身仍被拒绝", () => {
   } catch (error) {
     fixture.cleanup();
     throw error;
+  }
+});
+
+test("登记拒绝包含 daemon 数据的源目录，worker 校验覆盖其他已登记源根", () => {
+  const fixture = makeFixture();
+  const source = track(fixture, makeSourceDir("root-check"));
+  const other = track(fixture, makeSourceDir("other-root"));
+  try {
+    assert.throws(() => fixture.manager.register("overlap", fixtureRoot, ["review"]), { code: "WORKSPACE_NOT_ALLOWED" });
+    const sourceAlias = join(fixtureRoot, source.slice(fixtureRoot.length + 1).toUpperCase());
+    const first = fixture.manager.register("main", existsSync(sourceAlias) ? sourceAlias : source, ["review"]).workspace;
+    const second = fixture.manager.register("other", other, ["review"]).workspace;
+    const roots = workspaceSourceRoots([first, second]);
+    assert.deepEqual(roots, [realpathSync(source), realpathSync(other)]);
+    const paths = resolveDaemonPaths(fixture.dataRoot);
+    const state = join(paths.dataRoot, "backends", "session");
+    assert.doesNotThrow(() => assertWorkspaceWorkerRoots(first, paths, state, [], roots));
+    assert.throws(() => assertWorkspaceWorkerRoots(first, paths, join(realpathSync(other), "state"), [], roots),
+      { code: "WORKSPACE_NOT_ALLOWED" });
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("缺失的旧副本不会在原代际重建，明确刷新创建新代际", () => {
+  const fixture = makeFixture();
+  const source = track(fixture, makeSourceDir("missing-copy"));
+  try {
+    writeFileSync(join(source, "seed.txt"), "original\n");
+    const first = fixture.manager.register("main", source, ["review"]);
+    assert.ok(first.copyRoot);
+    rmSync(first.copyRoot, { recursive: true });
+    const reused = fixture.manager.register("main", source, ["review"]);
+    assert.equal(reused.workspace.generation, 1);
+    assert.equal(reused.copy, null);
+    assert.equal(existsSync(first.copyRoot), false);
+    assert.throws(() => assertWorkspaceWorkerRoots(reused.workspace, resolveDaemonPaths(fixture.dataRoot),
+      join(fixture.dataRoot, "session")), { code: "WORKSPACE_NOT_ALLOWED" });
+
+    const refreshed = fixture.manager.register("main", source, ["review"], { refreshCopy: true });
+    assert.equal(refreshed.workspace.generation, 2);
+    assert.ok(refreshed.copyRoot);
+    assert.equal(readFileSync(join(refreshed.copyRoot, "seed.txt"), "utf8"), "original\n");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("登记回调与代际指针同事务，失败后保留原副本和登记", () => {
+  const fixture = makeFixture();
+  const source = track(fixture, makeSourceDir("registration-hook"));
+  try {
+    writeFileSync(join(source, "seed.txt"), "seed\n");
+    assert.throws(() => fixture.manager.register("main", source, ["review"], {
+      onRegistered: (workspace, previous) => {
+        assert.equal(previous, undefined);
+        assert.equal(fixture.store.workspaces.require(workspace.workspaceId).generation, 1);
+        throw new Error("fixture: initial baseline unavailable");
+      },
+    }), /fixture: initial baseline unavailable/);
+    assert.deepEqual(fixture.store.workspaces.list(), []);
+    assert.equal(existsSync(join(fixture.dataRoot, "workspaces", "main-g1")), false);
+
+    const first = fixture.manager.register("main", source, ["review"]);
+    assert.throws(() => fixture.manager.register("main", source, ["review"], {
+      refreshCopy: true,
+      onRegistered: (workspace, previous) => {
+        assert.equal(previous?.workspaceId, first.workspace.workspaceId);
+        assert.equal(previous.generation, 1);
+        assert.equal(workspace.generation, 2);
+        throw new Error("fixture: new baseline unavailable");
+      },
+    }), /fixture: new baseline unavailable/);
+    assert.equal(fixture.store.workspaces.require(first.workspace.workspaceId).generation, 1);
+    assert.ok(first.copyRoot);
+    assert.equal(readFileSync(join(first.copyRoot, "seed.txt"), "utf8"), "seed\n");
+    assert.equal(existsSync(join(fixture.dataRoot, "workspaces", "main-g2")), false);
+    assert.equal(fixture.manager.register("main", source, ["review"], {
+      onRegistered: () => assert.fail("A reused generation must keep its baseline"),
+    }).reused, true);
+  } finally {
+    fixture.cleanup();
   }
 });

@@ -10,6 +10,7 @@
  * - 发送证据、终态、observedModel 都以「结构化消息」为准，CLI 退出码与
  *   进程存活只是观察项，不充当成功判据。
  */
+import { hasValidNativeWriteDigest, type NativeWriteValidation } from "../../contracts/native-write.ts";
 import type { InputAnswer, QuestionSchema } from "../../contracts/input.ts";
 
 export const CODEBUDDY_STEER_MAX_CHARS = 8_000;
@@ -94,6 +95,7 @@ export type WorkerReport =
       readonly argumentsText: string;
       readonly targetPaths: readonly string[];
       readonly requestKind: "tool_permission";
+      readonly nativeWrite?: NativeWriteValidation;
     }
   | {
       readonly kind: "input_requested";
@@ -157,6 +159,8 @@ export function decodeWorkerReport(line: string): WorkerReport | null {
   try {
     const value = JSON.parse(line) as Record<string, unknown>;
     if (typeof value["kind"] !== "string") return null;
+    if (Object.hasOwn(value, "nativeWrite") && (value["kind"] !== "approval_requested" ||
+        !hasValidNativeWriteDigest(value["nativeWrite"]))) return null;
     return value as unknown as WorkerReport;
   } catch {
     return null;

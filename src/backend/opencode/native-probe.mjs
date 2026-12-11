@@ -6,14 +6,19 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { OpenCodeHttpAdapter } from "./adapter.ts";
 import { OpenCodeNativeQualification } from "./native-qualification.ts";
+import { OPENCODE_V2_NATIVE_FILE_TOOLS, OPENCODE_V2_READ_TOOLS } from "./profile.ts";
+import { payloadHash, sha256Hex } from "../../contracts/json.ts";
 import { detectSeatbelt } from "../../core/seatbelt.ts";
 
 export async function probeNativeWrite(executable) {
   const binary = realpathSync(executable);
   const report = { cases: [] };
 
-  const before = "synthetic-before\n";
-  const after = "synthetic-after\n";
+  const oldText = "文档 " + "a".repeat(2200) + "📘";
+  const newText = "记录 " + "b".repeat(2350) + "📗";
+  const before = ["synthetic header", oldText, "keep this line", ""].join("\n");
+  const hash = (text) => "sha256:" + sha256Hex(Buffer.from(text, "utf8"));
+  const safeTools = new Set([...OPENCODE_V2_NATIVE_FILE_TOOLS, ...OPENCODE_V2_READ_TOOLS]);
   const model = { providerID: "fixture", modelID: "local-write" };
   let active;
 
@@ -31,10 +36,15 @@ export async function probeNativeWrite(executable) {
       assert.equal(body.stream, true);
       assert.ok(active && ++active.calls <= 2);
       const first = active.calls === 1;
-      if (first) assert.ok(body.tools?.some(tool => tool.function?.name === "write"));
+      if (first) {
+        active.row.offeredTools = (body.tools ?? []).map(tool => tool.function?.name).filter(name => typeof name === "string").sort();
+        active.row.catalogVerified = active.row.offeredTools.includes(active.row.tool) &&
+          active.row.offeredTools.every(tool => safeTools.has(tool));
+        assert.equal(active.row.catalogVerified, true);
+      }
       const delta = first ? { role: "assistant", tool_calls: [{
-        index: 0, id: "call_fixture_write", type: "function",
-        function: { name: "write", arguments: JSON.stringify({ path: active.target, content: after }) },
+        index: 0, id: "call_fixture_native", type: "function",
+        function: { name: active.row.tool, arguments: JSON.stringify(active.input) },
       }] } : { role: "assistant", content: "Fixture complete." };
       response.writeHead(200, { "content-type": "text/event-stream" });
       for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: first ? "tool_calls" : "stop" }]) {
@@ -48,19 +58,27 @@ export async function probeNativeWrite(executable) {
     }
   });
 
-  async function runCase(decision) {
+  async function runCase(tool, decision) {
     const qualifier = OpenCodeNativeQualification.create(server.address().port);
     const source = join(qualifier.source, "sentinel.txt");
     writeFileSync(qualifier.target, before);
     writeFileSync(source, before);
-    const row = { decision, approvals: 0, replies: [], pass: false };
+    const after = tool === "write" ? newText + "\n" : before.replace(oldText, newText);
+    const input = tool === "write" ? { path: qualifier.target, content: after }
+      : { path: qualifier.target, oldString: oldText, newString: newText, replaceAll: false };
+    const row = {
+      tool, decision, protocol: "v2", approvals: 0, authorizations: 0, confirmations: 0,
+      replies: [], beforeBytes: Buffer.byteLength(before), afterBytes: Buffer.byteLength(after),
+      beforeSha256: hash(before), afterSha256: hash(after), pass: false,
+    };
     report.cases.push(row);
-    active = { calls: 0, target: qualifier.target };
+    active = { calls: 0, row, input };
     const options = {
       executable: binary, protocol: "v2", pinnedVersion: "fixture", workspaceRoot: qualifier.workspace, runDir: qualifier.state,
       sandboxProfile: qualifier.profile, nativeQualification: qualifier, policyProfile: "edit",
       strictNativeWriteApprovals: true, allowNativeWrite: true, serverEpoch: 1,
       modelProfiles: { default: model }, providerConfigs: qualifier.providerConfigs(),
+      approvalTimeoutMs: decision === "expire" ? 750 : 10_000,
       async fetchImpl(url, init) {
         const path = new URL(String(url)).pathname;
         const result = await fetch(url, init);
@@ -79,6 +97,7 @@ export async function probeNativeWrite(executable) {
     const adapter = new OpenCodeHttpAdapter(options);
     let stop;
     let completedWrites = 0;
+    let requestedDigest;
     try {
       const session = await adapter.createSession({
         workspaceRoot: qualifier.workspace, runDir: qualifier.state, profile: "edit", policyProfile: "edit", model,
@@ -86,19 +105,34 @@ export async function probeNativeWrite(executable) {
       row.version = /^\d+\.\d+\.\d+$/.test(session.backendVersion ?? "") ? session.backendVersion : "nonstandard";
       const runId = "run_" + randomUUID();
       const outcome = await adapter.execute({
-        runId, session, prompt: "Use the single Write on the synthetic fixture.",
+        runId, session, prompt: "Use one " + tool + " on the synthetic fixture.",
         model: { backendId: "opencode", modelRef: "fixture/local-write", opencode: model },
         deadlineAt: new Date(Date.now() + 25000).toISOString(),
       }, {
-        emit(event) { if (event.type === "tool" && event.tool.toolName === "write" && event.tool.phase === "completed") completedWrites++; },
+        emit(event) { if (event.type === "tool" && event.tool.toolName === tool && event.tool.phase === "completed") completedWrites++; },
+        authorizeNativeWrite(request) {
+          row.authorizations++;
+          return decision === "approve" && row.authorizations === 1 && requestedDigest === request.nativeWrite.digest &&
+            readFileSync(qualifier.target, "utf8") === before;
+        },
+        confirmNativeWrite(validation, outcome) {
+          row.confirmations++;
+          return decision === "approve" && row.confirmations === 1 && requestedDigest === validation.digest &&
+            outcome === "completed" && readFileSync(qualifier.target, "utf8") === after;
+        },
         async requestInput() { return "unsupported"; },
         async requestApproval(request) {
           row.approvals++;
           row.beforeUnchanged = readFileSync(qualifier.target, "utf8") === before;
           const payload = JSON.parse(request.argumentsText);
-          row.exactRequest = request.toolName === "write" && request.targetPaths.length === 1 &&
-            request.targetPaths[0] === "sentinel.txt" && payload.filePath === qualifier.target &&
-            payload.content === after && payload.previousContent === before;
+          requestedDigest = request.nativeWrite?.digest;
+          row.previewChars = request.argumentsText.length;
+          row.exactRequest = request.toolName === tool && request.targetPaths.length === 1 &&
+            request.targetPaths[0] === "sentinel.txt" && payload.targetPath === "sentinel.txt" && payload.truncated === true &&
+            row.previewChars <= 2000 && payload.digest === requestedDigest &&
+            request.nativeWrite?.inputSha256 === payloadHash(input) &&
+            request.nativeWrite?.beforeSha256 === row.beforeSha256 && request.nativeWrite?.afterSha256 === row.afterSha256 &&
+            payload.beforeBytes === row.beforeBytes && payload.afterBytes === row.afterBytes;
           if (!row.beforeUnchanged || !row.exactRequest || row.approvals !== 1 || active.invalidModelRequest) {
             row.invalidApproval = true;
             return { decision: "deny", actor: "operator" };
@@ -107,6 +141,7 @@ export async function probeNativeWrite(executable) {
             stop = adapter.stop({ runId, session, intent: "cancel", graceMs: 2000 });
             return { decision: "channel_lost", actor: "channel_lost" };
           }
+          if (decision === "expire") return new Promise(() => {});
           return { decision: decision === "approve" ? "allow_once" : "deny", actor: "operator" };
         },
       });
@@ -126,11 +161,14 @@ export async function probeNativeWrite(executable) {
     row.completedWrites = completedWrites;
     const onceCount = row.replies.filter(reply => reply.decision === "once").length;
     row.pass = row.approvals === 1 && row.beforeUnchanged && row.exactRequest && !row.invalidApproval &&
-      row.workerClosed && row.finalExact && row.sourceUnchanged && row.onlyTarget && !active.invalidModelRequest &&
+      row.workerClosed && row.finalExact && row.sourceUnchanged && row.onlyTarget && row.catalogVerified && !active.invalidModelRequest &&
       (decision === "approve" ? onceCount === 1 && row.replies.length === 1 && completedWrites === 1 &&
+        row.authorizations === 1 && row.confirmations === 1 &&
         row.replies.some(reply => reply.decision === "once" && reply.status === 204) && row.outcome === "completed"
-        : onceCount === 0 && completedWrites === 0 && (decision === "cancel" ? row.cancelConfirmed === true && row.replies.length === 0
-          : row.replies.length === 1 && row.replies.some(reply => reply.decision === "reject" && reply.status === 204)));
+        : onceCount === 0 && completedWrites === 0 && row.authorizations === 0 && row.confirmations === 0 &&
+          (decision === "cancel" ? row.cancelConfirmed === true && row.replies.length === 0
+            : decision === "expire" ? row.outcome === "timed_out" && row.replies.length === 0
+              : row.replies.length === 1 && row.replies.some(reply => reply.decision === "reject" && reply.status === 204)));
     active = undefined;
     if (row.workerClosed) rmSync(qualifier.root, { recursive: true, force: true });
     return row.pass;
@@ -141,10 +179,12 @@ export async function probeNativeWrite(executable) {
     else {
       server.listen(0, "127.0.0.1");
       await once(server, "listening");
-      for (const decision of ["deny", "cancel", "approve"]) {
-        if (!(await runCase(decision))) {
-          report.blocker = "NATIVE_" + decision.toUpperCase() + "_UNCONFIRMED";
-          break;
+      for (const tool of OPENCODE_V2_NATIVE_FILE_TOOLS) {
+        for (const decision of ["deny", "cancel", "expire", "approve"]) {
+          if (!(await runCase(tool, decision))) {
+            report.blocker = "NATIVE_" + tool.toUpperCase() + "_" + decision.toUpperCase() + "_UNCONFIRMED";
+            return report;
+          }
         }
       }
     }

@@ -10,6 +10,7 @@
  * - 不暴露 provider/密钥或任意后端 URL：模型只按受控 profile 映射。
  */
 import type { ApprovalDecision, ApprovalRequestKind, LocalApprovalActor } from "./approval.ts";
+import type { NativeWriteOutcome, NativeWriteValidation } from "./native-write.ts";
 import type { InputAnswer, QuestionSchema } from "./input.ts";
 import type { PolicyAuditEntry } from "./execution-policy.ts";
 import type { IsoTimestamp } from "./common.ts";
@@ -150,11 +151,15 @@ export interface BackendApprovalRequest {
    * 本地审批记录用它回指后端请求，但用户看到的 ID 不是它。
    */
   readonly backendRequestId?: string;
-  /** 完整决策所需参数的文本形态，受保护存储，不进普通日志。 */
+  /** 有界 operator 预览。原生完整输入不经过审批展示。 */
   readonly argumentsText: string;
+  /** 内部原生写入证明，禁止投影到公开事件或常规日志。 */
+  readonly nativeWrite?: NativeWriteValidation;
   readonly targetPaths: readonly string[];
   readonly expiresAt: IsoTimestamp;
 }
+
+export type NativeWriteApprovalRequest = BackendApprovalRequest & { readonly nativeWrite: NativeWriteValidation };
 
 /** 适配器只能拿到这四种答复；timeout/channel_lost 都不是「用户拒绝」。 */
 export type ApprovalAnswer =
@@ -182,6 +187,10 @@ export interface BackendEventSink {
   emit(event: BackendEvent): void;
   /** 未决期间后端 Promise 保持挂起；超时/断连由实现返回 timeout/channel_lost。 */
   requestApproval(request: BackendApprovalRequest): Promise<ApprovalAnswer>;
+  /** 发送 once 之前，同步确认当前授权并写入待核验证据。 */
+  authorizeNativeWrite?(request: NativeWriteApprovalRequest): boolean;
+  /** 后端终态及文件字节核对后，同步更新写入证据。 */
+  confirmNativeWrite?(validation: NativeWriteValidation, outcome: NativeWriteOutcome): boolean;
   /** v0.1 没有 agent_answer 工具时返回 unsupported，让 run 有界停止。 */
   requestInput(schema: QuestionSchema): Promise<InputAnswer | "unsupported">;
 }
