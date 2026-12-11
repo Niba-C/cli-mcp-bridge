@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { fetchOnlineModelCatalog, OnlineCatalogError } from "../../src/cli/model-catalog.ts";
+import { resolveCodebuddySystemSdk } from "../../src/backend/codebuddy/system-sdk.ts";
 import { isProcessAlive } from "../../src/core/proc.ts";
 
 const SDK = fileURLToPath(new URL("../fixtures/oc09-catalog-lifecycle.mjs", import.meta.url));
@@ -70,12 +71,15 @@ test("在线目录：损坏响应不得冒充成功空目录", async () => {
   });
 });
 
-test("在线目录 CodeBuddy：锁定的真实 SDK 只做目录握手并回收受控 CLI", async () => {
+test("在线目录 CodeBuddy：实际系统 SDK 只做目录握手并回收受控 CLI", async () => {
   await scenario("ok", "codebuddy", async (root, log, input) => {
     const executable = join(root, "catalog-cli.mjs");
     copyFileSync(fileURLToPath(new URL("../fixtures/oc09-codebuddy-catalog-cli.mjs", import.meta.url)), executable);
     chmodSync(executable, 0o755);
-    const result = await fetchOnlineModelCatalog({ backendId: "codebuddy", executable, authFile: input.authFile, timeoutMs: 5_000 });
+    const result = await fetchOnlineModelCatalog({
+      backendId: "codebuddy", executable, authFile: input.authFile, timeoutMs: 5_000,
+      testSdkModuleId: resolveCodebuddySystemSdk(executable),
+    });
     assert.deepEqual(result.models, ["actual-sdk-catalog-model"]);
     const requests = log().filter((row) => row["kind"] === "request");
     assert.ok(requests.length > 0, "真实 SDK 必须发起握手");

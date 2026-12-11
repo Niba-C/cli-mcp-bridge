@@ -16,17 +16,21 @@
  *   SCENARIO:bg-writer       → 正常取消后 CLI 子进程仍继续写 marker（正常取消静止取证）
  *   SCENARIO:iterate-throw   → init 后迭代抛出无结构终态异常（必须保持 unknown）
  *   SCENARIO:iterate-max-turns / :iterate-budget / :iterate-exec-error
- *                            → 抛真实 ExecutionError（保留 subtype 映射）
+ *                            → 抛出具备 SDK 终态字段的错误（保留 subtype 映射）
  * 另外 spawn 一个受控 fake CLI 子进程（真实子进程边界：owned_pids 观察与回收）。
  * 记录收到的 options 供断言（--fake-log <path> 落盘 JSON）。
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { fileURLToPath } from "node:url";
 
-const { ExecutionError } = await import(
-  fileURLToPath(new URL("../../node_modules/@tencent-ai/agent-sdk/lib/errors.js", import.meta.url))
-);
+class ExecutionError extends Error {
+  constructor(errors, subtype) {
+    super(errors.join("\n"));
+    this.name = "ExecutionError";
+    this.errors = errors;
+    this.subtype = subtype;
+  }
+}
 
 // 日志路径由调用侧经 CODEBUDDY_CONFIG_DIR 推导（worker argv 不透传测试参数）：
 // <stateRoot>/config → <stateRoot>/fake-sdk.json

@@ -12,6 +12,8 @@ npm run check:release
 
 `npm run test:soak` 为单独的长时测试，不属于默认套件。测试目录中的 fake key/token 是固定假值，不可用于任何服务。
 
+CodeBuddy 目录集成测试使用系统安装的 SDK 与本地模拟 CLI 握手，无需登录。运行机需能通过 Node 所用的系统安装前缀解析 SDK。普通 CodeBuddy worker 测试使用独立的模拟 SDK。
+
 `check:release` 检查源码发布目录、包身份、依赖锁文件、私有文件模式和若干高置信凭据模式。它不联网，不读取用户账号配置，也不能识别所有服务商 token 或替代人工审查。上传后建议再开启 GitHub Secret scanning / Push protection 和私密漏洞报告；这些是仓库设置，不由本地脚本自动开启。
 
 ## 真实模型验收
