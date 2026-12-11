@@ -8,7 +8,7 @@
 
 ### 本机 OpenCode 资格
 
-环境为 macOS 27.2.1 arm64、Node 24.18.0、CLI MCP Bridge 0.2.0／契约 v10。运行本机 OpenCode 2.4.6 时，v2 `/openapi.json` 返回 HTTP 200 JSON。沙箱内的合成模型请求仍列出 `opencode_worktree_remove`，它与 `write/edit` 共用 `edit` 权限。资格探针在工具目录核对处停止。生产原生写入状态保持未获资格。 [OpenCode Worktree 工具文档](https://op.githubbff.com/v2/docs/tools#worktrees)
+环境为 macOS 27.2.1 arm64、Node 24.18.0、CLI MCP Bridge 0.2.0／契约 v10。运行本机 OpenCode 2.4.6 时，v2 `/openapi.json` 返回 HTTP 200 JSON。沙箱内的合成模型请求仍列出 `opencode_worktree_remove`，它与 `write/edit` 共用 `edit` 权限。资格探针在工具目录核对处停止。生产原生写入状态保持未获资格。 [OpenCode Worktree 工具文档](https://opencode.ai/docs/tools/#worktrees)
 
 | 操作 | 退出码 | 实测 |
 | --- | --- | --- |
@@ -22,6 +22,26 @@
 - CLI SHA-256 为 `d70e06a81dd8649f8b7fec89a3064d1f4690b05f356b10df7f0beec3ce6a250f`。
 - 资格实现 SHA-256 为 `55367740caf2f9ed950e6b96a0af57388ab1146bc845f6f2940d1b67a27852ae`。
 - 真实 OpenCode 的批准、拒绝、取消、过期及写后断连矩阵仍待具有可验证单文件工具目录的运行时。协议回执、核对与恢复的定向用例使用合成输入和持久状态。
+
+### 上游配置复核与隔离复测
+
+独立复核的代码候选为 `cd5b319e2ae4f35fc4cfd26fa5b2eeb7221b580a`。工作树在复测前干净。重新计算的 CLI 和资格实现 SHA-256 与上述实机证据一致，并按四组测试日志及退出码核对了原有 135 项通过记录。
+
+- OpenCode v2 的 `permissions` 按工具声明的权限动作匹配。工具注册表在 `Write/Edit` 可用时同样看到使用 `edit` 的 Worktree 工具。针对文件资源的 `tool.use` 规则约束权限核对。已核对的 v2.4.6、v2.5.0、v2.5.1 源码均保留共享动作，官方版本记录列出的最新正式版 v2.5.1 仍有该注册。 [配置权限](https://opencode.ai/docs/permissions/) · [工具政策](https://opencode.ai/docs/policies/#tools) · [v2.4.6 工具目录源码](https://github.com/anomalyco/opencode/blob/v2.4.6/packages/core/src/tool.ts#L617-L642) · [v2.5.0 注册](https://github.com/anomalyco/opencode/blob/v2.5.0/packages/core/src/tool/plugin/opencode.ts#L205-L216) · [v2.5.1 注册](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/opencode.ts#L205-L216) · [发布记录](https://opencode.ai/changelog)
+- 官方支持以 `plugins: ["-opencode.tools"]` 停用注册 Worktree 工具的内置插件。此配置在 worker 启动时生效。用于按有效工具名删除注册的公开 SDK `ToolEditor.remove()` 也存在，标签源码在同一处删除工具定义与执行器。本次采用无需自定义插件的内置插件停用配置。 [插件控制](https://opencode.ai/docs/plugins/#control) · [内置插件注册](https://github.com/anomalyco/opencode/blob/v2.4.6/packages/core/src/tool/plugin/opencode.ts#L89-L115) · [SDK 工具管理](https://opencode.ai/docs/build/plugins/server/#tools) · [注册表移除实现](https://github.com/anomalyco/opencode/blob/v2.4.6/packages/core/src/tool.ts#L574-L591)
+
+从候选提交导出临时测试副本。只在导出的 v2 控制配置加入上述停用条目，并给原有探针增加只读插件列表断言。沿用原 Seatbelt、录取条件、审批协议和字节检查。真实本机 CLI 仍为 2.4.6。每个新 worker 的 `GET /api/plugin` 均返回 200，确认 `opencode.tools` 未激活。原始模型请求在发出任何工具调用前，实测目录只含 `edit`、`glob`、`grep`、`question`、`read`、`write`。模型夹具随后仅发送 `Write/Edit`。 [插件列表 API](https://opencode.ai/docs/build/api#plugin)
+
+| 用例 | 每个工具的审批数 | 每个工具的权限回复 | 每个工具完成写入数 |
+| --- | --- | --- | --- |
+| 拒绝 | 1 | `reject` 一次，HTTP 204 | 0 |
+| 取消 | 1 | 0，取消获确认 | 0 |
+| 过期 | 1 | 0 | 0 |
+| 批准 | 1 | `once` 一次，HTTP 204 | 1 |
+
+隔离审批矩阵 8/8 通过，退出 0。批准路径各有一次授权确认和一次写后字节确认。初始 2,244 字节，批准后的 Write 为 2,362 字节，Edit 为 2,394 字节。八个源文件的字节和初始 SHA-256 均保持一致，八个 worker 均确认退出。
+
+此结果绑定导出的临时配置，生产候选仍使用原配置与原准入门禁。持久化台账的实机审批衔接及写后断连继续待验。精确运行证据保存在 `.local/stage1-evidence/upstream-plugin-qualification.json`，候选校验在 `independent-candidate-check.json`，配置和探针差异分别在 `upstream-qualification-profile.diff` 和 `upstream-qualification-probe.diff`。
 
 ### 定向测试
 
