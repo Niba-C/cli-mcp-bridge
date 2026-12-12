@@ -7,6 +7,7 @@
  * env、路径、后端 URL 或凭据字段——strict schema 会把这类注入当未知字段拒绝。
  */
 import { z } from "zod";
+import { CODEBUDDY_NATIVE_WRITE_MODES } from "../contracts/native-write.ts";
 import { approvalRuleInput } from "../contracts/approval-rule.ts";
 import { ZBridgeError, type ErrorCode } from "../contracts/errors.ts";
 import { agentAnswerInput, agentStartInput, agentSteerInput, automaticOperationsInput, contextArtifactIdsInput } from "../contracts/tools.ts";
@@ -156,6 +157,7 @@ export const OPERATOR_KINDS = [
   "daemon.status",
   "management.status",
   "opencode.native.qualify",
+  "codebuddy.native.qualify",
   "daemon.shutdown",
 ] as const;
 
@@ -263,6 +265,7 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
     // management.status 只对 operator socket 开放，返回加载摘要与配置指纹（不含内容）。
     "management.status": z.strictObject({}),
     "opencode.native.qualify": z.strictObject({}),
+    "codebuddy.native.qualify": z.strictObject({ mode: z.enum(CODEBUDDY_NATIVE_WRITE_MODES) }),
     "daemon.shutdown": z.strictObject({}),
   });
 

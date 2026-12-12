@@ -711,6 +711,8 @@ export class Scheduler {
       const dispatchPrompt = [patchPrompt, commandPrompt, active.contextPrompt, active.prompt].filter(Boolean).join("\n\n");
       active.dispatched = true;
       await handle.coordinator.run({ runId, prompt: dispatchPrompt, deadlineAt: run.deadlineAt, model });
+      // 后端可以先结束轮次，停止确认仍在回收进程。终态之后才能结算副本基线。
+      if (active.stopExecution !== null) await active.stopExecution;
       this.runtime.onRunSettled(handle, runId);
       this.approvals.sweepRun(runId);
       const snapshot = this.store.getRunSnapshot(runId);

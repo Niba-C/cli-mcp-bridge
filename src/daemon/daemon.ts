@@ -13,7 +13,8 @@ import { OpenCodeNativeQualification } from "../backend/opencode/native-qualific
  * - daemon 只回收自己启动、且身份确认的 worker/后代；证据不足一律 unknown 并阻塞会话。
  */
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { OpenCodeHttpAdapter } from "../backend/opencode/adapter.ts";
 import type { WorkerCommand } from "../backend/opencode/worker.ts";
 import type { ProcessTableRead } from "../core/proc.ts";
@@ -22,12 +23,16 @@ import { OpenCodeWorker, serveCommandForProtocol } from "../backend/opencode/wor
 import { ensureBackendRuntime, hasBackendRuntime, registerBackendRuntime } from "../backend/registry.ts";
 import { resolveCodebuddySystemSdk } from "../backend/codebuddy/system-sdk.ts";
 import { CodebuddyAdapter } from "../backend/codebuddy/adapter.ts";
+import { codebuddyNativeWritePolicy, type CodebuddyNativeWriteMode } from "../backend/codebuddy/native-write.ts";
+import {
+  CodebuddyNativeEvidence, prepareCodebuddyNativeFixture, type CodebuddyNativeQualificationOptions,
+} from "../backend/codebuddy/native-qualification.ts";
 import { QoderAdapter } from "../backend/qoder/adapter.ts";
 import { QODER_LIVE_SESSION_PREFIX } from "../backend/qoder/protocol.ts";
 import { SdkRunCoordinator } from "../backend/registry.ts";
 import { OpenCodeRunCoordinator } from "../backend/opencode/coordinator.ts";
 import { nativeAwareApprovalPayloadHash, type NativeWriteOutcome, type NativeWriteValidation } from "../contracts/native-write.ts";
-import { validateNativeWriteApproval } from "../backend/opencode/v2-native-edit.ts";
+import { validateNativeWriteApproval } from "../backend/native-write.ts";
 import {
   buildModelGate,
   parseModelRef,
@@ -56,6 +61,7 @@ import {
 import { CONTRACT_VERSION, OPENCODE_ADAPTER_ID, type BackendId } from "../contracts/version.ts";
 import {
   buildWorkerIsolationPolicy,
+  canonicalPath,
   controlChannelIsolationStatus,
   resolveIsolationRuntime,
   writeIsolationProfile,
@@ -114,6 +120,8 @@ export interface DaemonOptions {
   readonly testBackendCommand?: { readonly fixturePath: string; readonly scenario: string };
   /** 本机验收夹具的 loopback 模型端口。仅供直接构造的合成测试 daemon。 */
   readonly testOpenCodeModelPort?: number;
+  /** 仅供直接构造的合成测试 daemon，禁止连接其他模型地址。 */
+  readonly testCodebuddyNativeFixturePort?: number;
   /**
    * **仅供离线测试**：SDK 后端（codebuddy/qoder）的 worker 注入 fake SDK 模块。
    * 生产路径未提供时对应后端不可选择（assertBackendSelectable 拒绝）。
@@ -312,7 +320,12 @@ export class Daemon {
   private readonly runtimes = new Map<WorkspaceId, WorkspaceRuntime>();
   private readonly editRuntimes = new Map<SessionId, OpencodeRuntime>();
   /** OC-09：SDK 后端运行时按产品会话独立（key = backendId:sessionId）。 */
-  private readonly sdkRuntimes = new Map<string, { readonly handle: RuntimeHandle; workspaceId: WorkspaceId; generation: number }>();
+  private readonly sdkRuntimes = new Map<string, {
+    readonly handle: RuntimeHandle;
+    readonly workspaceId: WorkspaceId;
+    readonly generation: number;
+    readonly nativeEvidenceRef?: string;
+  }>();
   private lastRecovery: RecoverySummary | null = null;
   private running = false;
   private shuttingDown = false;
@@ -516,12 +529,12 @@ export class Daemon {
       // OC-10-03：受控补丁协议说明随派发注入；受理回执的 requestHash 不含这段文本。
       patchPrompt: patchInstruction(),
       commandPrompt: (backendId, workspaceId, profile, requested) =>
-        this.usesCodebuddyControlledPatch(backendId) || (backendId === "opencode" && profile === "edit")
+        this.usesCodebuddyControlledPatch(backendId) || ((backendId === "opencode" || backendId === "codebuddy") && profile === "edit")
         ? "" : this.controlledCommands?.instruction(backendId, workspaceId, requested?.temporaryCommand) ?? "",
       onCompleted: async (runId, context, requested) => {
         const run = store.runs.require(runId);
         if (!this.isolation.enforced || this.usesCodebuddyControlledPatch(run.backendId) ||
-            (run.backendId === "qoder" && run.profile !== "review")) return;
+            (run.backendId !== "opencode" && run.profile !== "review")) return;
         const session = store.sessions.require(run.sessionId);
         const workspace = store.workspaces.require(session.workspaceId);
         const config = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
@@ -560,8 +573,8 @@ export class Daemon {
   private assertAutomaticOperationsAllowed(
     backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile, requested: AutomaticOperations,
   ): void {
-    if (backendId === "opencode" && profile === "edit") {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "OpenCode edit 仅开放原生单文件写入；受控操作使用 review 会话");
+    if ((backendId === "opencode" || backendId === "codebuddy") && profile === "edit") {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "edit 仅开放单文件变更，受控操作使用 review 会话");
     }
     if (this.usesCodebuddyControlledPatch(backendId)) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 受控补丁仅允许 operator 审批后应用");
@@ -728,6 +741,7 @@ export class Daemon {
   }
 
   private readonly opencodeNativeEvidence = new OpenCodeNativeEvidence();
+  private readonly codebuddyNativeEvidence = new CodebuddyNativeEvidence();
   private discoveredOpencode: { protocol: OpenCodeProtocol; executable: string } | null = null;
   private opencodeDiscovery: Promise<void> | null = null;
 
@@ -905,16 +919,18 @@ export class Daemon {
       mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       if (backendId === "codebuddy" && entry.adapter === "codebuddy-sdk") {
         const { executable, controlledPatchSdkFile } = entry;
-        const controlledPatch = codebuddyControlledPatchEnabled(entry);
-
         registerBackendRuntime("codebuddy", async (context) => {
           if (!isId("session", context.sessionId)) throw new ZBridgeError("INVALID_ARGUMENT", "CodeBuddy 会话 ID 不合法");
           const store = this.requireStore();
           const session = store.sessions.require(context.sessionId);
-          const strictNativeWriteApprovals = session.profile === "edit";
-          const sdkModuleId = testSdkModuleId ?? resolveCodebuddySystemSdk(executable, controlledPatchSdkFile ?? entry.sdkFile);
           const workspace = store.workspaces.require(session.workspaceId);
+          const controlledPatch = session.profile === "review" && codebuddyControlledPatchEnabled(entry);
           const workspaceConfig = this.options.config.workspaces.find((item) => item.id === workspace.name);
+          const nativeMode = session.profile === "edit" ? this.codebuddyWorkspaceNativeMode(workspaceConfig) : null;
+          if (session.profile === "edit" && nativeMode === null) throw this.codebuddyNativeUnavailable();
+          const evidence = nativeMode === null ? null : this.codebuddyNativeEvidence.require(this.codebuddyQualificationOptions(nativeMode));
+          const sdkModuleId = evidence?.sdkModuleId ??
+            testSdkModuleId ?? resolveCodebuddySystemSdk(executable, controlledPatch ? controlledPatchSdkFile ?? entry.sdkFile : entry.sdkFile);
           const server = store.beginServerInstance({
             serviceEpoch: this.serviceEpoch,
             backendId: "codebuddy",
@@ -928,18 +944,33 @@ export class Daemon {
             sessionStateRoot,
             { canonicalRoot: workspace.canonicalRoot, ...(controlledPatch ? { extraDenyWrite: [sessionWorkspaceRoot] } : {}) },
           );
+          const fixturePort = this.codebuddyFixtureModelPort();
+          const nativeFixture = fixturePort === undefined || sandboxProfile === null ? undefined
+            : await prepareCodebuddyNativeFixture(sessionStateRoot, sandboxProfile, fixturePort, entry.models.default);
+          const profileDigest = sandboxProfile === null ? null : privateFileDigest(sandboxProfile);
+          const assertNativeRuntime = () => {
+            if (nativeMode === null || evidence === null) throw this.codebuddyNativeUnavailable();
+            if (sandboxProfile === null || !profileDigest?.startsWith("raw:") || privateFileDigest(sandboxProfile) !== profileDigest) {
+              this.codebuddyNativeEvidence.invalidate(nativeMode);
+              throw this.codebuddyNativeUnavailable();
+            }
+            if (this.codebuddyNativeEvidence.require(this.codebuddyQualificationOptions(nativeMode)).evidenceRef !== evidence.evidenceRef) {
+              throw this.codebuddyNativeUnavailable();
+            }
+          };
+          if (nativeMode !== null) assertNativeRuntime();
           const adapter = new CodebuddyAdapter({
-            executable,
+            executable: evidence?.executable ?? executable,
             stateRoot: sessionStateRoot,
             workspaceRoot: sessionWorkspaceRoot,
             sandboxProfile,
             serverEpoch: server.serverEpoch,
             approvalMode: entry.approvals.mode,
-            strictNativeWriteApprovals,
+            ...(nativeMode === null ? {} : { nativeWriteMode: nativeMode, nativeExpectedCliVersion: evidence?.cliVersion }),
+            ...(nativeFixture === undefined ? {} : { nativeFixture }),
             controlledPatch,
-            allowNativeWrite: strictNativeWriteApprovals && workspaceConfig?.codebuddyWritePreview === true,
-            allowNativeDelete: strictNativeWriteApprovals && workspaceConfig?.codebuddyNativeDeletePreview === true,
-            allowAutomaticApproval: sandboxProfile !== null,
+            allowNativeWrite: nativeMode !== null,
+            allowAutomaticApproval: nativeMode === null && sandboxProfile !== null,
             manageReviewReads: () => session.profile === "review" && sandboxProfile !== null &&
               this.approvalRules().manageReviewReads(store.workspaces.require(session.workspaceId)),
             approvalTimeoutMs: this.options.config.limits.approvalTimeoutMs,
@@ -954,8 +985,8 @@ export class Daemon {
                 pid: info.pid,
                 pgid: info.pgid,
                 processIdentity: info.processIdentity,
-                executable,
-                runDir: stateDir,
+                executable: evidence?.executable ?? executable,
+                runDir: sessionStateRoot,
                 backendId: "codebuddy",
               });
             },
@@ -975,10 +1006,27 @@ export class Daemon {
               }
             },
           });
+          const policyVersion = nativeMode === null ? "oc09-sdk-v1" : codebuddyNativeWritePolicy(nativeMode).policyVersion;
           return {
             adapter,
-            coordinator: new SdkRunCoordinator(adapter, store, this.approvals, "oc09-sdk-v1", (message) => this.options.onEvent?.(message), {
-              onBeforeTerminal: (runId, text) => this.intakePatchText(runId, text, !strictNativeWriteApprovals, !controlledPatch),
+            coordinator: new SdkRunCoordinator(adapter, store, this.approvals, policyVersion, (message) => this.options.onEvent?.(message), {
+              ...(nativeMode === null ? {} : { nativeWrite: {
+                assertRuntime: assertNativeRuntime,
+                authorize: (runId, request, approvalId) => {
+                  assertNativeRuntime();
+                  if (!adapter.isWorkerAlive ||
+                      (adapter.observedCliVersion !== null && adapter.observedCliVersion !== evidence?.cliVersion) ||
+                      adapter.backendSessionId !== request.nativeWrite.backendSessionId ||
+                      (nativeMode !== "both" && nativeMode !== request.nativeWrite.tool)) return false;
+                  return this.authorizeNativeWrite(runId, request, approvalId, workspace, sessionStateRoot, "codebuddy");
+                },
+                confirm: (runId, validation, outcome) => {
+                  try { assertNativeRuntime(); }
+                  catch { return this.confirmNativeWrite(runId, validation, "unknown"); }
+                  return this.confirmNativeWrite(runId, validation, outcome);
+                },
+              } }),
+              onBeforeTerminal: (runId, text) => this.intakePatchText(runId, text, nativeMode === null, nativeMode === null && !controlledPatch),
               requestInput: (runId, question) => this.requireRunInputs().wait(runId, question),
               cancelInput: (runId) => this.runInputs?.cancel(runId),
             }),
@@ -1223,7 +1271,8 @@ export class Daemon {
     this.assertBackendSelectable(backendId);
     const registered = this.profileWorkspace(this.requireStore().workspaces.require(workspaceId));
     if (registered === null) throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "workspace 未在本次 daemon 生命周期内登记");
-    const admission = this.profileAdmission(backendId, registered, profile, () => this.checkOpenCodeNativeWrite(false));
+    const admission = this.profileAdmission(backendId, registered, profile,
+      () => this.checkOpenCodeNativeWrite(false), (mode) => this.checkCodebuddyNativeWrite(mode, false));
     if (admission.state !== "available") throw admission.error;
   }
 
@@ -1251,10 +1300,80 @@ export class Daemon {
     }
   }
 
-  /** 受理、派发及能力查询共用门禁；OpenCode 协议探测由调用方的执行入口负责。 */
+  private codebuddyNativeUnavailable(): ZBridgeError {
+    return new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生变更需要当前 CLI、SDK 和隔离策略的有效验收", {
+      details: { reason: "codebuddy_native_qualification_missing" },
+    });
+  }
+
+  private codebuddyWorkspaceNativeMode(config: WorkspaceConfig | undefined): CodebuddyNativeWriteMode | null {
+    if (config?.codebuddyWritePreview !== true || config.codebuddyNativeDeletePreview === true) return null;
+    return config.codebuddyNativeWriteMode ?? "both";
+  }
+
+  private codebuddyFixtureModelPort(): number | undefined {
+    const port = this.options.testCodebuddyNativeFixturePort;
+    if (port === undefined) return undefined;
+    const entry = this.options.config.backends.codebuddy;
+    const tempRoots = [canonicalPath(tmpdir()), canonicalPath("/private/tmp")];
+    const isTemporary = (path: string) => tempRoots.some((root) => canonicalPath(path).startsWith(root + sep));
+    if (!Number.isInteger(port) || port < 1024 || port > 65_535 || !this.isolation.enforced ||
+        this.options.testSdkModuleIds?.codebuddy !== undefined ||
+        entry?.adapter !== "codebuddy-sdk" || entry.models.default !== "fixture-stage2-codebuddy" ||
+        entry.models.allowed.length !== 1 || !isTemporary(this.paths.dataRoot) ||
+        !this.options.config.workspaces.every(({ root }) => isTemporary(root))) {
+      throw new ZBridgeError("INVALID_ARGUMENT", "CodeBuddy 合成模型只允许在隔离的临时验收环境使用");
+    }
+    return port;
+  }
+
+  private codebuddyQualificationOptions(mode: CodebuddyNativeWriteMode): CodebuddyNativeQualificationOptions {
+    const entry = this.options.config.backends.codebuddy;
+    try {
+      if (!this.isolation.enforced || this.options.testSdkModuleIds?.codebuddy !== undefined ||
+          entry?.adapter !== "codebuddy-sdk" || !entry.enabled ||
+          entry.auth.mode !== "cli-login" || entry.approvals.mode !== "operator") throw this.codebuddyNativeUnavailable();
+      const protectedSourceRoots = this.protectedSourceRoots();
+      const configFiles = this.controlPlaneFiles();
+      return {
+        executable: entry.executable,
+        sdkModuleId: resolveCodebuddySystemSdk(entry.executable, entry.sdkFile),
+        mode,
+        protectedSourceRoots: [this.paths.dataRoot, ...protectedSourceRoots],
+        configFiles,
+        isolationKey: payloadHash({
+          serviceEpoch: this.serviceEpoch,
+          dataRoot: this.paths.dataRoot,
+          isolation: this.options.config.isolation,
+          backend: backendEntryFingerprint(entry),
+          fixturePort: this.codebuddyFixtureModelPort() ?? null,
+          protectedSourceRoots: [...protectedSourceRoots].sort(),
+          configFiles: configFiles.map(canonicalPath).sort(),
+        }),
+      };
+    } catch (error) {
+      this.codebuddyNativeEvidence.invalidate();
+      throw error;
+    }
+  }
+
+  private checkCodebuddyNativeWrite(mode: CodebuddyNativeWriteMode, readOnly: boolean): ZBridgeError | null {
+    try {
+      const options = this.codebuddyQualificationOptions(mode);
+      if (readOnly) this.codebuddyNativeEvidence.check(options);
+      else this.codebuddyNativeEvidence.require(options);
+      return null;
+    } catch (error) {
+      if (error instanceof ZBridgeError) return this.codebuddyNativeUnavailable();
+      throw error;
+    }
+  }
+
+  /** 受理、派发及能力查询共用门禁。能力查询只检查既有证据。 */
   private profileAdmission(
     backendId: BackendId, { workspace, config, copyAvailable }: ProfileWorkspace, profile: WorkspaceProfile,
     checkNativeWrite: () => ZBridgeError | null,
+    checkCodebuddyNative: (mode: CodebuddyNativeWriteMode) => ZBridgeError | null,
   ): ProfileAdmission {
     const reject = (reason: string, message: string, state: "unavailable" | "unverified" = "unavailable"): ProfileAdmission => ({
       state,
@@ -1262,10 +1381,9 @@ export class Daemon {
     });
     const controlledPatch = this.usesCodebuddyControlledPatch(backendId);
     const protocol = this.configuredOpencodeProtocol;
-    if (profile === "edit" && backendId === "codebuddy") {
-      return reject("codebuddy_native_qualification_missing", controlledPatch
-        ? "CodeBuddy 受控补丁使用 review 工作副本，并要求可用的 Seatbelt"
-        : "当前 CodeBuddy 系统 SDK 尚无与所选 CLI 绑定的原生变更验收，请使用受控补丁");
+    const codebuddyMode = this.codebuddyWorkspaceNativeMode(config);
+    if (profile === "edit" && backendId === "codebuddy" && codebuddyMode === null) {
+      return reject("codebuddy_native_qualification_missing", "CodeBuddy 原生变更需要工作区显式开启写入预览，受控补丁使用 review");
     }
     if (profile === "edit" && backendId === "opencode" && (protocol === "v1" || config.opencodeNativeDeletePreview === true)) {
       return reject("opencode_native_qualification_missing", "OpenCode 原生变更缺少当前运行时的行为验收，请使用受控补丁");
@@ -1291,6 +1409,10 @@ export class Daemon {
       if (protocol === null) return reject("opencode_protocol_unverified", "OpenCode 协议尚未验证", "unverified");
       if (config.nativeWritePreview !== true) return { state: "available", mode: "patch" };
       const error = checkNativeWrite();
+      return error === null ? { state: "available", mode: "native_write" } : { state: "unverified", error };
+    }
+    if (backendId === "codebuddy" && codebuddyMode !== null) {
+      const error = checkCodebuddyNative(codebuddyMode);
       return error === null ? { state: "available", mode: "native_write" } : { state: "unverified", error };
     }
     if (config.qoderWritePreview === true || config.qoderNativeDeletePreview === true) return { state: "available", mode: "preview" };
@@ -1336,14 +1458,20 @@ export class Daemon {
    * 已持久化的会话可以更换 worker；无持久化的 Qoder 会话依赖原 worker。
    */
   private async ensureSdkRuntime(backendId: BackendId, workspaceId: WorkspaceId, workspaceGeneration: number, sessionId: SessionId): Promise<RuntimeHandle> {
-    if (backendId === "qoder") {
-      const session = this.requireStore().sessions.require(sessionId);
-      if (session.backendSessionId?.startsWith(QODER_LIVE_SESSION_PREFIX) === true) this.assertQoderLiveSession(session);
+    const session = this.requireStore().sessions.require(sessionId);
+    if (backendId === "qoder" && session.backendSessionId?.startsWith(QODER_LIVE_SESSION_PREFIX) === true) {
+      this.assertQoderLiveSession(session);
     }
     const key = `${backendId}:${sessionId}`;
+    const workspace = this.requireStore().workspaces.require(workspaceId);
+    const mode = backendId === "codebuddy" && session.profile === "edit"
+      ? this.codebuddyWorkspaceNativeMode(this.options.config.workspaces.find(({ id }) => id === workspace.name)) : null;
+    const nativeEvidenceRef = mode === null ? undefined
+      : this.codebuddyNativeEvidence.require(this.codebuddyQualificationOptions(mode)).evidenceRef;
     const cached = this.sdkRuntimes.get(key);
     if (cached !== undefined) {
-      if (cached.workspaceId === workspaceId && cached.generation === workspaceGeneration && cached.handle.adapter.isWorkerAlive) {
+      if (cached.workspaceId === workspaceId && cached.generation === workspaceGeneration &&
+          cached.nativeEvidenceRef === nativeEvidenceRef && cached.handle.adapter.isWorkerAlive) {
         return cached.handle;
       }
       this.sdkRuntimes.delete(key);
@@ -1378,7 +1506,7 @@ export class Daemon {
       workspaceId,
       workspaceGeneration,
     };
-    this.sdkRuntimes.set(key, { handle, workspaceId, generation: workspaceGeneration });
+    this.sdkRuntimes.set(key, { handle, workspaceId, generation: workspaceGeneration, nativeEvidenceRef });
     return handle;
   }
 
@@ -1505,7 +1633,7 @@ export class Daemon {
       onAuthorizeNativeWrite: (runId, request, approvalId) => {
         if (!allowNativeWrite || !sandboxReady || !adapter.isWorkerAlive || sandboxProfile === null ||
             request.serverEpoch !== serverEpoch || this.checkOpenCodeNativeWrite(false) !== null) return false;
-        return this.authorizeNativeWrite(runId, request, approvalId, workspace, runDir);
+        return this.authorizeNativeWrite(runId, request, approvalId, workspace, runDir, "opencode");
       },
       onConfirmNativeWrite: (runId, validation, outcome) => this.confirmNativeWrite(runId, validation, outcome),
       policyVersion: "oc04-controlled-v1",
@@ -1654,6 +1782,7 @@ export class Daemon {
 
   private authorizeNativeWrite(
     runId: RunId, request: NativeWriteApprovalRequest, approvalId: ApprovalId, dispatchedWorkspace: Workspace, stateRoot: string,
+    backendId: "opencode" | "codebuddy",
   ): boolean {
     const store = this.requireStore();
     const run = store.runs.require(runId);
@@ -1664,8 +1793,9 @@ export class Daemon {
     const validation = request.nativeWrite;
     const active = this.requireScheduler().activeRuntimeFor(runId);
     const now = Date.parse(store.now());
-    if (this.shuttingDown || run.backendId !== "opencode" || run.profile !== "edit" || run.state !== "running" ||
-        active?.serverEpoch !== request.serverEpoch || active.workspaceGeneration !== workspace.generation ||
+    if (this.shuttingDown || run.backendId !== backendId || run.profile !== "edit" || run.state !== "running" ||
+        (backendId === "codebuddy" && approval.decisionActor !== "operator") ||
+        active?.backendId !== backendId || active.serverEpoch !== request.serverEpoch || active.workspaceGeneration !== workspace.generation ||
         workspace.copyRoot === null || run.backendAttemptId !== request.attemptId || now >= Date.parse(run.deadlineAt) ||
         approval.state !== "approved" || now >= Date.parse(summary.expiresAt) ||
         summary.runId !== runId || summary.sessionId !== session.sessionId || summary.workspaceId !== workspace.workspaceId ||
@@ -1675,10 +1805,11 @@ export class Daemon {
         workspace.generation !== dispatchedWorkspace.generation || workspace.copyRoot !== dispatchedWorkspace.copyRoot ||
         summary.payloadHash !== nativeAwareApprovalPayloadHash(request, summary.attemptId, summary.serverEpoch)) return false;
     assertWorkspaceAllowed(this.principal(), workspace.workspaceId);
-    this.assertProfileAllowed("opencode", workspace.workspaceId, "edit");
+    this.assertProfileAllowed(backendId, workspace.workspaceId, "edit");
     assertWorkspaceWorkerRoots(workspace, this.paths, stateRoot, [], this.protectedSourceRoots());
     const server = store.services.requireActiveServer(request.serverEpoch);
-    if (server.backendProtocol !== "v2" || validateNativeWriteApproval(summary, workspace.copyRoot, validation) === null) return false;
+    if (server.backendId !== backendId || (backendId === "opencode" && server.backendProtocol !== "v2") ||
+        validateNativeWriteApproval(summary, workspace.copyRoot, validation, backendId === "codebuddy" ? "sandbox_write" : "tool_permission") === null) return false;
     if (approval.decisionActor === "static_preauthorization") {
       const current = this.approvalRules().decide(summary, validation);
       const allowed = typeof current === "string"
@@ -2631,6 +2762,9 @@ export class Daemon {
         }
         await this.ensureOpencodeProtocol();
         return this.opencodeNativeEvidence.qualify(this.nativeEvidenceExecutable(), this.configuredOpencodeProtocol);
+      case "codebuddy.native.qualify":
+        this.assertBackendSelectable("codebuddy");
+        return this.codebuddyNativeEvidence.qualify(this.codebuddyQualificationOptions(payload["mode"] as CodebuddyNativeWriteMode));
       case "workspace.list":
         return { workspaces: this.workspaceSummaries() };
       case "workspace.reconcile":
@@ -2791,13 +2925,18 @@ export class Daemon {
       if (nativeWriteError === undefined) nativeWriteError = this.checkOpenCodeNativeWrite(true);
       return nativeWriteError;
     };
+    const codebuddyErrors = new Map<CodebuddyNativeWriteMode, ZBridgeError | null>();
+    const checkCodebuddyNative = (mode: CodebuddyNativeWriteMode) => {
+      if (!codebuddyErrors.has(mode)) codebuddyErrors.set(mode, this.checkCodebuddyNativeWrite(mode, true));
+      return codebuddyErrors.get(mode) ?? null;
+    };
     const summaries: BackendStatusSummary[] = [];
     for (const id of ["opencode", "codebuddy", "qoder"] as const) {
       const entry = this.options.config.backends[id];
       if (entry === undefined) continue;
       const backendError = this.backendSelectionError(id);
       const combinations = registered.map((context) => ({
-        context, capability: this.workspaceCapability(id, context, backendError, checkNativeWrite),
+        context, capability: this.workspaceCapability(id, context, backendError, checkNativeWrite, checkCodebuddyNative),
       }));
       const workspaces = combinations.map(({ capability }) => capability);
       const profiles = WORKSPACE_PROFILES.filter((profile) => workspaces.some((row) => row.profiles.includes(profile)));
@@ -2813,11 +2952,13 @@ export class Daemon {
       const observedVersion =
         handles.map((handle) => handle.adapter.observedCliVersion ?? null).find((value): value is string => value !== null) ?? null;
       const approvalMode = entry.adapter === OPENCODE_ADAPTER_ID ? "operator" : entry.approvals.mode;
-      const staticApproval = this.isolation.enforced && active.length > 0 &&
-        (active.some(({ context: { config } }) => config[`${id}AutoApproval`] !== undefined ||
+      const automatic = id === "codebuddy" ? active.filter(({ capability }) => capability.profiles.includes("review")) : active;
+      const staticApproval = this.isolation.enforced && automatic.length > 0 &&
+        (automatic.some(({ context: { config } }) => config[`${id}AutoApproval`] !== undefined ||
           (id === "qoder" && config.qoderCommandTools !== undefined)) ||
-          (approvalMode === "operator" && this.approvalRules().hasAllow(id, active.map(({ context: { workspace }, capability }) => ({
-            workspaceId: workspace.workspaceId, generation: workspace.generation, profiles: capability.profiles,
+          (approvalMode === "operator" && this.approvalRules().hasAllow(id, automatic.map(({ context: { workspace }, capability }) => ({
+            workspaceId: workspace.workspaceId, generation: workspace.generation,
+            profiles: id === "codebuddy" ? ["review"] : capability.profiles,
           })))));
       const execution = nativeApprovalCapability(id, active.length > 0 ? approvalMode : "operator", staticApproval);
       summaries.push({
@@ -2848,12 +2989,17 @@ export class Daemon {
   private workspaceCapability(
     backendId: BackendId, context: ProfileWorkspace, backendError: ZBridgeError | null,
     checkNativeWrite: () => ZBridgeError | null,
+    checkCodebuddyNative: (mode: CodebuddyNativeWriteMode) => ZBridgeError | null,
   ): BackendWorkspaceCapability {
-    const reviewAvailable = backendError === null && this.profileAdmission(backendId, context, "review", checkNativeWrite).state === "available";
-    const edit: ProfileAdmission = backendError === null ? this.profileAdmission(backendId, context, "edit", checkNativeWrite)
+    const reviewAvailable = backendError === null &&
+      this.profileAdmission(backendId, context, "review", checkNativeWrite, checkCodebuddyNative).state === "available";
+    const edit: ProfileAdmission = backendError === null
+      ? this.profileAdmission(backendId, context, "edit", checkNativeWrite, checkCodebuddyNative)
       : { state: "unavailable", error: backendError };
     const editAvailable = edit.state === "available";
     const reason = editAvailable ? null : edit.error.details?.["reason"];
+    const mode = backendId === "codebuddy" && editAvailable && edit.mode === "native_write"
+      ? this.codebuddyWorkspaceNativeMode(context.config) : null;
     return {
       workspaceId: context.workspace.workspaceId,
       profiles: WORKSPACE_PROFILES.filter((profile) => profile === "review" ? reviewAvailable : editAvailable),
@@ -2861,6 +3007,7 @@ export class Daemon {
         state: edit.state,
         mode: editAvailable ? edit.mode : null,
         reason: editAvailable ? null : typeof reason === "string" ? reason : "opencode_native_qualification_missing",
+        ...(mode === null ? {} : { nativeTools: mode === "both" ? ["write", "edit"] as const : [mode] }),
         ...(editAvailable && edit.mode === "preview" ? { preview: {
           write: context.config.qoderWritePreview === true,
           delete: context.config.qoderNativeDeletePreview === true,

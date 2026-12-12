@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { ZBridgeError } from "../../src/contracts/errors.ts";
 import type { RunId } from "../../src/contracts/ids.ts";
+import type { LocalApprovalActor } from "../../src/contracts/approval.ts";
 import { sha256Hex } from "../../src/contracts/json.ts";
 import { checkedDirectoryIdentity, readCheckedFile } from "../../src/core/checked-file.ts";
 import { WorkspaceWriteLedger, type VerifiedFileChange } from "../../src/daemon/workspace-write-ledger.ts";
@@ -18,7 +19,7 @@ function hash(text: string): string {
   return "sha256:" + sha256Hex(Buffer.from(text, "utf8"));
 }
 
-function caseFixture(t: TestContext, legacy = false) {
+function caseFixture(t: TestContext, legacy = false, backend: "opencode" | "codebuddy" = "opencode") {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "zb-write-evidence-")));
   const source = join(dir, "source");
   const copy = join(dir, "copy");
@@ -35,18 +36,18 @@ function caseFixture(t: TestContext, legacy = false) {
   const workspace = store.createWorkspace({ name: "ledger", canonicalRoot: source, copyRoot: copy, profiles: ["edit", "review"] });
   if (!legacy) ledger.initializeGeneration(workspace);
   const { serviceEpoch } = store.beginService({ at: T0 });
-  const { serverEpoch } = store.beginServerInstance({ serviceEpoch, backendId: "opencode", at: T0 });
+  const { serverEpoch } = store.beginServerInstance({ serviceEpoch, backendId: backend, at: T0 });
   const principal = { principalId: PRINCIPAL_ID, allowedWorkspaces: [workspace.workspaceId], role: "owner" } as const;
   let count = 0;
 
   function start({ capture = true, dispatch = true, profile = "edit" }: {
     capture?: boolean; dispatch?: boolean; profile?: "edit" | "review";
   } = {}) {
-    const { sessionId } = store.createSession({ ownerId: principal.principalId, workspaceId: workspace.workspaceId, profile });
+    const { sessionId } = store.createSession({ ownerId: principal.principalId, workspaceId: workspace.workspaceId, profile, backendId: backend });
     const backendSessionId = "session-" + String(++count);
     store.bindSessionBackend(sessionId, backendSessionId, serverEpoch);
     const { run } = store.admitRun({
-      principal, sessionId, profile, model: "fake/model", backend: "opencode", serviceEpoch,
+      principal, sessionId, profile, model: backend === "opencode" ? "fake/model" : "fixture-model", backend, serviceEpoch,
       toolName: "agent_start", clientRequestId: backendSessionId, prompt: "apply synthetic change", deadlineAt: DEADLINE,
     });
     if (capture) ledger.beginRun(run.runId);
@@ -57,13 +58,13 @@ function caseFixture(t: TestContext, legacy = false) {
     return { runId: run.runId, attemptId: intent.attemptId };
   }
 
-  function native(run: ReturnType<typeof start>, toolCallId: string, file: VerifiedFileChange, approved = true) {
+  function native(run: ReturnType<typeof start>, toolCallId: string, file: VerifiedFileChange, approved = true, actor: LocalApprovalActor = "operator") {
     const approval = store.createApproval({
       runId: run.runId, attemptId: run.attemptId, serverEpoch, requestKind: "sandbox_write", toolName: "write",
       toolCallId, argumentsText: "bounded summary", targetPaths: [file.path], payloadHash: hash("approval-" + toolCallId),
       policyVersion: "test-write-v1", expiresAt: DEADLINE,
     });
-    store.recordLocalApprovalDecision(approval.approvalId, approved ? "allow_once" : "deny");
+    store.recordLocalApprovalDecision(approval.approvalId, approved ? "allow_once" : "deny", undefined, actor);
     const checked = readCheckedFile(join(copy, file.path), 256 * 1024);
     const stat = checked?.stat;
     return {
@@ -287,6 +288,28 @@ test("transport loss holds a durable permission and rejects queued writes, late 
   assert.throws(() => fx.ledger.handoff(artifact), blocked("write_receipt_unknown"));
   assert.deepEqual(fx.ledger.finishNative({ ...allowed, outcome: "completed" }), { ok: false, reason: "write_receipt_unknown" });
   assert.equal(fx.store.workspaceWrites.listWrites(run.runId).length, 1);
+  assert.equal(readFileSync(join(fx.copy, "seed.txt"), "utf8"), AFTER);
+  assert.equal(readFileSync(join(fx.source, "seed.txt"), "utf8"), SEED);
+});
+
+test("CodeBuddy requires the operator and withholds delivery after a lost receipt", (t) => {
+  const fx = caseFixture(t, false, "codebuddy");
+  const run = fx.start();
+  const change = { path: "seed.txt", before: hash(SEED), after: hash(AFTER) };
+  const automatic = fx.native(run, "automatic", change, true, "static_preauthorization");
+  assert.throws(() => fx.ledger.beginNative(automatic), blocked("native_approval_stale"));
+
+  const input = fx.native(run, "operator", change);
+  fx.ledger.beginNative(input);
+  writeFileSync(join(fx.copy, "seed.txt"), AFTER);
+  fx.reopen();
+  fx.store.recoverPendingRuns();
+  fx.ledger.recoverPending(true);
+
+  assert.equal(fx.store.runs.require(run.runId).state, "unknown");
+  assert.deepEqual(fx.ledger.finishRun(run.runId), { ok: false, reason: "write_receipt_missing" });
+  assert.throws(() => fx.ledger.assertReady(fx.workspace), blocked("write_receipt_lost"));
+  assert.deepEqual(fx.ledger.finishNative({ ...input, outcome: "completed" }), { ok: false, reason: "write_receipt_unknown" });
   assert.equal(readFileSync(join(fx.copy, "seed.txt"), "utf8"), AFTER);
   assert.equal(readFileSync(join(fx.source, "seed.txt"), "utf8"), SEED);
 });

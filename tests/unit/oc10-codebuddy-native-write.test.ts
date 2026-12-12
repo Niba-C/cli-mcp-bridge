@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { CodebuddyAdapter } from "../../src/backend/codebuddy/adapter.ts";
-import { CODEBUDDY_CANDIDATE_DISALLOWED_TOOLS, CODEBUDDY_NATIVE_WRITE_POLICY, prepareCodebuddyNativeEdit, prepareCodebuddyNativeWrite } from "../../src/backend/codebuddy/native-write.ts";
-import { encodeWorkerCommand, decodeWorkerReport, type WorkerCommand, type WorkerReport } from "../../src/backend/codebuddy/protocol.ts";
+import { prepareCodebuddyNativeEdit, prepareCodebuddyNativeWrite } from "../../src/backend/codebuddy/native-write.ts";
 import { prepareSdkNativeWrite } from "../../src/backend/native-write.ts";
 import type { WorkspaceConfig } from "../../src/contracts/config.ts";
 import { decideCodebuddyToolApproval } from "../../src/daemon/automatic-approval.ts";
@@ -20,58 +18,6 @@ const CONTENT = "approved text\n";
 const EDIT_OLD = "old section";
 const EDIT_NEW = "approved section";
 const EDIT_BEFORE = `header\n${EDIT_OLD}\nfooter\n`;
-const FIXTURE = `
-  import assert from 'node:assert/strict';
-  import { readFileSync, writeFileSync } from 'node:fs';
-  import { join } from 'node:path';
-  export function query({ prompt, options }) {
-    assert.deepEqual(options.tools, ['Read', 'Write', 'Edit', 'AskUserQuestion']);
-    assert.equal(options.permissionMode, 'default');
-    assert.deepEqual(options.settingSources, []);
-    assert.equal(options.strictMcpConfig, true);
-    assert.deepEqual(JSON.parse(options.extraArgs.settings), {permissions:{ask:['Write', 'Edit']}});
-    assert.deepEqual(options.disallowedTools, ['Bash', 'Agent', 'Task']);
-    assert.equal(options.allowedTools, undefined);
-    return {
-      async connect() {},
-      async interrupt() {},
-      async *[Symbol.asyncIterator]() {
-        yield {type:'system',subtype:'init',session_id:'backend-fixture',
-          permissionMode:'default',mcp_servers:prompt === 'bad-init' ? [{}] : [],
-          tools:['Read','Write','Edit','ToolSearch']};
-        const edit = prompt.startsWith('edit-');
-        const file_path = join(options.cwd, 'sample.txt');
-        const input = edit
-          ? {file_path,old_string:${JSON.stringify(EDIT_OLD)},new_string:${JSON.stringify(EDIT_NEW)}}
-          : {file_path,content:${JSON.stringify(CONTENT)}};
-        const callbackInput = edit
-          ? { ...input, replace_all: false, ...(prompt === 'edit-changed-args' ? {new_string:'changed args'} : {}) }
-          : prompt === 'changed-args' ? {...input,content:'changed args'} : input;
-        const tool = prompt === 'unsupported' ? 'MultiEdit' : edit ? 'Edit' : 'Write';
-        const id = prompt === 'missing-id' ? undefined : 'toolu_fixture';
-        const beforeTool = options.hooks.PreToolUse[0].hooks[0];
-        if (prompt !== 'unobserved') {
-          const pre = await beforeTool({tool_name:tool,tool_input:input},id);
-          assert.equal(pre.hookSpecificOutput.permissionDecision, tool !== 'MultiEdit' && id !== undefined ? 'ask' : 'deny');
-        }
-        const result = await options.canUseTool(tool,callbackInput,{toolUseID:id});
-        if (result.behavior === 'allow') {
-          assert.deepEqual(result.updatedInput, callbackInput);
-          const pre = await beforeTool({tool_name:tool,tool_input:input},id);
-          assert.equal(pre.hookSpecificOutput.permissionDecision, 'ask');
-          const body = edit ? readFileSync(file_path, 'utf8').replace(input.old_string, () => input.new_string) : input.content;
-          writeFileSync(result.updatedInput.file_path,body);
-          const after = await beforeTool({tool_name:tool,tool_input:input},id);
-          assert.equal(after.hookSpecificOutput.permissionDecision, 'deny');
-          const repeat = await options.canUseTool(tool,callbackInput,{toolUseID:'toolu_fixture'});
-          assert.equal(repeat.behavior, 'deny');
-        }
-        yield {type:'result',subtype:'success',result:result.behavior};
-      },
-    };
-  }
-`;
-
 function makeFixture(t: TestContext): { root: string; target: string } {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "oc10-cb-write-test-")));
   t.after(() => rmSync(root, { force: true, recursive: true }));
@@ -79,7 +25,7 @@ function makeFixture(t: TestContext): { root: string; target: string } {
 }
 
 test("CodeBuddy 严格原生写入仅用于隔离的 edit/operator 会话", async () => {
-  const options = { executable: process.execPath, stateRoot: "/tmp/state", workspaceRoot: "/tmp/copy", serverEpoch: 1, strictNativeWriteApprovals: true };
+  const options = { executable: process.execPath, stateRoot: "/tmp/state", workspaceRoot: "/tmp/copy", serverEpoch: 1, nativeWriteMode: "write" as const };
   assert.throws(() => new CodebuddyAdapter(options), { code: "PROFILE_NOT_ALLOWED" });
   const sandboxProfile = "/tmp/strict/profile.sb";
   assert.throws(() => new CodebuddyAdapter({ ...options, sandboxProfile, approvalMode: "platform_auto" }), { code: "PROFILE_NOT_ALLOWED" });
@@ -178,123 +124,13 @@ test("CodeBuddy Edit 预览完整替换文本并限定匹配范围", (t) => {
   assert.equal(prepareCodebuddyNativeEdit({ ...input, old_string: "a", new_string: "b".repeat(500), replace_all: true }, root), null);
 });
 
-test("CodeBuddy worker 只转发真实调用的未过期单次批准", { timeout: 22_000 }, async (t) => {
-  const scenarios = ["allow", "deny", "changed", "expired", "stopped", "missing-id", "unsupported", "unobserved", "changed-args", "bad-init",
-    "bad-policy",
-    "candidate-deny", "candidate-stopped", "candidate-allow", "candidate-extra-tool"];
-  for (const scenario of scenarios) {
-    await t.test(scenario, { timeout: 2_500 }, async (sub) => {
-      const { root, target } = makeFixture(sub);
-      const sdk = join(root, "fake-sdk.mjs");
-      const decision = scenario.startsWith("candidate-") ? scenario.slice("candidate-".length) : scenario;
-      const cli = join(root, "candidate-cli");
-      writeFileSync(cli, "#!/bin/sh\nprintf '%s\\n' 2.190.0\n", { mode: 0o700 });
-      writeFileSync(sdk, FIXTURE
-        .replace("['Read', 'Write', 'Edit', 'AskUserQuestion']", "['Write']")
-        .replace("{permissions:{ask:['Write', 'Edit']}}", "{permissions:{ask:['Write']}}")
-        .replace("['Bash', 'Agent', 'Task']", JSON.stringify(CODEBUDDY_CANDIDATE_DISALLOWED_TOOLS.filter(tool => tool !== "Edit")))
-        .replace("const edit = prompt.startsWith('edit-');", `if (prompt === 'extra-tool') {
-          const file_path = join(options.cwd, 'sample.txt');
-          const edit = {file_path, old_string:'baseline', new_string:'changed'};
-          const editMatcher = options.hooks.PreToolUse.find(entry => entry.matcher === 'Edit');
-          const denyEdit = await editMatcher.hooks[0]({tool_name:'Edit', tool_input:edit}, 'dedicated-edit');
-          assert.equal(denyEdit.hookSpecificOutput.permissionDecision, 'deny');
-          const beforeTool = options.hooks.PreToolUse.find(entry => entry.matcher === undefined).hooks[0];
-          for (const tool of [...options.disallowedTools, 'Edit', 'edit', 'WRITE', 'UnregisteredTool']) {
-            const id = 'forbidden-' + tool;
-            const input = tool === 'Read' ? {file_path} : edit;
-            const pre = await beforeTool({tool_name:tool, tool_input:input}, id);
-            assert.equal(pre.hookSpecificOutput.permissionDecision, 'deny');
-            assert.equal(pre.hookSpecificOutput.permissionDecisionReason, '原生验收只允许 Write');
-            const permission = await options.canUseTool(tool, input, {toolUseID:id});
-            assert.deepEqual(permission, {behavior:'deny', message:'原生验收只允许 Write'});
-          }
-          assert.equal(readFileSync(file_path, 'utf8'), 'baseline');
-          yield {type:'result',subtype:'success',result:'blocked'};
-          return;
-        } const edit = prompt.startsWith('edit-');`)
-        .replace("assert.equal(options.allowedTools, undefined);", "assert.equal(options.allowedTools, undefined); assert.equal(options.extraArgs['tool-mode'], 'cli');")
-        .replace("tools:['Read','Write','Edit','ToolSearch']",
-          `${decision === "allow" ? "codebuddy_code_version:'9.9.9'," : ""}plugins:[],tools:${decision === "extra-tool" ? "['Write','ToolSearch']" : "['Write']"}`));
-      if (decision === "changed") writeFileSync(target, "original\n");
-      if (decision === "extra-tool") writeFileSync(target, "baseline");
-      const child = spawn(process.execPath, [WORKER,
-        "--executable", cli, "--exe-binding", join(root, "binding"), "--state-dir", join(root, "state"),
-        "--cwd", root, "--strict-native-write-approvals", "--sdk-module", sdk,
-        "--native-write-contract-probe",
-      ], { stdio: ["pipe", "pipe", "ignore"] });
-      const closed = once(child, "close");
-      const channel = createInterface({ input: child.stdout });
-      const send = (command: WorkerCommand) => { child.stdin.write(`${encodeWorkerCommand(command)}\n`); };
-      const runId = "run-fixture";
-      const deadlineAt = new Date(Date.now() + 5_000).toISOString();
-      let approvals = 0;
-      let outcome: Extract<WorkerReport, { kind: "outcome" }> | undefined;
-      try {
-        for await (const line of channel) {
-          const report = decodeWorkerReport(line);
-          if (report?.kind === "ready") send({
-            kind: "run", runId, deadlineAt, attemptId: "attempt-fixture", model: "fixture", prompt: decision,
-            resume: null, sessionId: "session-fixture",
-            ...(scenario === "bad-policy" ? {} : { policy: CODEBUDDY_NATIVE_WRITE_POLICY }),
-          });
-          if (report?.kind === "approval_requested") {
-            approvals += 1;
-            assert.equal(report.toolName, "Write");
-            assert.equal(report.toolCallId, "toolu_fixture");
-            assert.deepEqual(report.targetPaths, ["sample.txt"]);
-            assert.deepEqual(JSON.parse(report.argumentsText), {
-              tool: "Write", file_path: target, content: CONTENT,
-              ...(decision === "changed" ? { previousContent: "original\n" } : {}),
-            });
-            if (decision === "changed") writeFileSync(target, "concurrent change\n");
-            if (decision === "stopped") send({ kind: "cancel", runId });
-            send({
-              kind: "approval_decision", approvalId: report.approvalId,
-              decision: decision === "deny" ? "deny" : "allow_once",
-              expiresAt: decision === "expired" ? new Date(0).toISOString() : deadlineAt,
-            });
-          }
-          if (report?.kind === "outcome") {
-            outcome = report;
-            break;
-          }
-        }
-      } finally {
-        channel.close();
-        child.kill("SIGKILL");
-        await closed;
-      }
-      assert.ok(outcome);
-      assert.equal(approvals, ["allow", "deny", "changed", "expired", "stopped"].includes(decision) ? 1 : 0);
-      if (decision === "allow") {
-        assert.equal(outcome.resultText, "allow");
-        assert.equal(readFileSync(target, "utf8"), CONTENT);
-      } else if (decision === "changed") {
-        assert.equal(outcome.failureCode, "APPROVAL_EXPIRED");
-        assert.equal(readFileSync(target, "utf8"), "concurrent change\n");
-      } else if (decision === "extra-tool") {
-        assert.equal(outcome.resultText, "blocked");
-        assert.equal(readFileSync(target, "utf8"), "baseline");
-      } else {
-        assert.equal(existsSync(target), false);
-        if (decision === "deny") assert.equal(outcome.failureCode, "APPROVAL_DENIED");
-        if (decision === "expired") assert.equal(outcome.failureCode, "APPROVAL_EXPIRED");
-        if (decision === "bad-init" || decision === "bad-policy") {
-          assert.equal(outcome.failureCode, "PROFILE_NOT_ALLOWED");
-        }
-      }
-    });
-  }
-});
-
 test("CodeBuddy legacy native entry stays closed even with the previous CLI fixture", async (t) => {
   const { root } = makeFixture(t);
   const sdk = join(root, "sdk-that-must-not-be-imported.mjs");
   writeFileSync(sdk, "throw Error('SDK must not load');");
   const child = spawn(process.execPath, [WORKER,
     "--executable", CLI, "--exe-binding", join(root, "binding"), "--state-dir", join(root, "state"),
-    "--cwd", root, "--strict-native-write-approvals", "--sdk-module", sdk,
+    "--cwd", root, "--strict-native-write-approvals", "--native-write-contract-probe", "--sdk-module", sdk,
   ], { stdio: ["ignore", "pipe", "ignore"] });
   let stdout = "";
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });

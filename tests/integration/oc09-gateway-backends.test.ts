@@ -242,7 +242,8 @@ test("OpenCode 验收绑定当前 CLI 并在每次能力查询中只读检查一
     load(url, context, nextLoad) {
       if (url !== probe) return nextLoad(url, context);
       return { shortCircuit: true, format: "module", source: `export async function probeNativeWrite() {
-        return { cases: ["deny", "cancel", "approve"].map(decision => ({ decision, pass: true })) };
+        return { cases: ["write", "edit"].flatMap(tool => ["deny", "cancel", "expire", "approve"].map(decision =>
+          ({ tool, decision, pass: true, pluginVerified: true, catalogVerified: true }))) };
       }` };
     },
   });

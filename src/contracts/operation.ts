@@ -76,6 +76,7 @@ export interface WorkspaceEditCapability {
   readonly mode: WorkspaceEditMode | null;
   readonly reason: string | null;
   readonly preview?: { readonly write: boolean; readonly delete: boolean };
+  readonly nativeTools?: readonly ("write" | "edit")[];
 }
 
 /** 当前主体可见工作区与一个后端的准入结果。只投影登记 ID 与公开能力。 */

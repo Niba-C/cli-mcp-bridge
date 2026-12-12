@@ -10,7 +10,7 @@
 
 宿主运行时验证基线：macOS、Node.js 24.18.0。桥接自身的依赖由 `package-lock.json` 固定。Windows 的进程管理及 IPC 不适用，Linux 尚未验收，因此当前不声明跨平台支持。
 
-CodeBuddy SDK 的 CLI 路径绑定使用指向已安装二进制的 `.exe` 符号链接。普通运行和模型目录探测会分别校验所需的 SDK 接口。CLI 2.190.0 与 SDK 0.3.311 的隔离候选通过了原生 Write 的拒绝、取消和批准三项验收。生产原生 Write 仍关闭。独立模型审批保留已验证的运行时门禁。
+CodeBuddy SDK 的 CLI 路径绑定使用指向已安装二进制的 `.exe` 符号链接。普通运行和模型目录探测会分别校验所需的 SDK 接口。CodeBuddy 原生 Write/Edit 按工具组合，对实际 CLI、SDK 和隔离策略进行验收。只有当前 daemon 中对应组合的有效资格可开放已登记的编辑预览。独立模型审批保留已验证的运行时门禁。
 
 Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置和会话目录独立；CLI 本机登录由 SDK 复用。运行时显式绑定用户安装的 CLI，不下载替代版本。
 
@@ -20,7 +20,7 @@ Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置
 
 ## 审批与协作
 
-单文件变更和测试命令在 macOS Seatbelt 工作副本中执行。OpenCode、CodeBuddy 和 `operator` 模式的 Qoder 可使用通用和工作区规则处理原生文件变更。CodeBuddy 也可在审查模式对读取和搜索使用本地规则。Qoder 的 `platform_auto` 审查模式由平台决定。 [分层自动审批](USAGE.md#分层自动审批)
+单文件变更和测试命令在 macOS Seatbelt 工作副本中执行。OpenCode 和 `operator` 模式的 Qoder 可使用通用和工作区规则处理原生文件变更。CodeBuddy 的原生变更每次由操作员批准，审查模式的读取和搜索继续使用本地规则。Qoder 的 `platform_auto` 审查模式由平台决定。 [分层自动审批](USAGE.md#分层自动审批)
 
 OpenCode v2 的原生写入预览须为当前运行时通过隔离资格验证。OpenCode 和 Qoder 的相应预览能在审批中展示 UTF-8 文本的精确局部替换。OpenCode 2.x 的删除可通过受控补丁交付。OpenCode 2.4.3 和 Qoder 1.1.78 已用真实模型验证放行、拒绝及补丁交付。CodeBuddy 2.173.0 通过了局部编辑和补丁交付回归。
 

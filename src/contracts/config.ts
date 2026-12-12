@@ -18,6 +18,7 @@
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, resolve as resolvePath, sep } from "node:path";
 import { z } from "zod";
+import { CODEBUDDY_NATIVE_WRITE_MODES } from "./native-write.ts";
 import {
   CONFIG_SCHEMA_VERSION,
   OPENCODE_ADAPTER_ID,
@@ -152,6 +153,7 @@ const workspaceConfigV3Schema = workspaceConfigSchema.extend({
   opencodeAutoApproval: autoApprovalSchema.optional(),
   opencodeCommandTools: commandToolsSchema.optional(),
   codebuddyWritePreview: z.boolean().optional(),
+  codebuddyNativeWriteMode: z.enum(CODEBUDDY_NATIVE_WRITE_MODES).optional(),
   codebuddyNativeDeletePreview: z.boolean().optional(),
   codebuddyAutoApproval: autoApprovalSchema.optional(),
   codebuddyCommandTools: commandToolsSchema.optional(),
@@ -546,6 +548,9 @@ export function validateConfigObject(
     const codebuddy = config.backends.codebuddy;
     if (workspace.modelApprovalBackends !== undefined && reviewer === undefined) {
       issues.push(`workspaces.${workspace.id}.modelApprovalBackends: 需要配置 approvalReviewer`);
+    }
+    if (workspace.codebuddyNativeWriteMode !== undefined && workspace.codebuddyWritePreview !== true) {
+      issues.push(`workspaces.${workspace.id}.codebuddyNativeWriteMode: 需要显式开启 codebuddyWritePreview`);
     }
     const codebuddyPreview = workspace.codebuddyWritePreview === true ? "codebuddyWritePreview"
       : workspace.codebuddyNativeDeletePreview === true ? "codebuddyNativeDeletePreview" : null;

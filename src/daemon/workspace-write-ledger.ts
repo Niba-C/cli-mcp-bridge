@@ -186,7 +186,7 @@ export class WorkspaceWriteLedger {
     });
   }
 
-  /** Commit the single-use permission before sending any OpenCode reply. */
+  /** Record the single-use permission before instructing the backend to execute. */
   beginNative(input: NativeStart): void {
     const issue = this.store.transaction(() => {
       const { run, session, workspace } = this.runWorkspace(input.runId);
@@ -195,7 +195,8 @@ export class WorkspaceWriteLedger {
       const { summary } = approval;
       const intent = this.store.getDispatchIntent(input.attemptId);
       const at = this.store.now();
-      if (run.profile !== "edit" || run.backendId !== "opencode" || run.state !== "running" ||
+      if (run.profile !== "edit" || (run.backendId !== "opencode" && run.backendId !== "codebuddy") || run.state !== "running" ||
+          (run.backendId === "codebuddy" && approval.decisionActor !== "operator") ||
           run.backendAttemptId !== input.attemptId || Date.parse(at) >= Date.parse(run.deadlineAt) ||
           intent?.runId !== input.runId || intent.phase === "not_sent" || session.serverEpoch !== summary.serverEpoch ||
           approval.state !== "approved" || summary.runId !== input.runId || summary.sessionId !== session.sessionId ||

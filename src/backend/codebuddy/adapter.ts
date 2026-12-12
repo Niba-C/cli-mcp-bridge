@@ -23,6 +23,7 @@ import type {
   TurnOutcome,
   TurnSpec,
 } from "../../contracts/backend.ts";
+import type { NativeWriteValidation } from "../../contracts/native-write.ts";
 import type { SessionSpec } from "../../contracts/backend.ts";
 import { resolveCodebuddySystemSdk } from "./system-sdk.ts";
 import { isProcessAlive, ownedProcesses, processIdentity, readProcessTable } from "../../core/proc.ts";
@@ -37,7 +38,11 @@ import {
   type NativeApprovalMode,
 } from "../../contracts/execution-policy.ts";
 import { CODEBUDDY_REVIEW_DISALLOWED_TOOLS } from "./mapping.ts";
-import { codebuddyNativeFilePolicy } from "./native-write.ts";
+import {
+  codebuddyNativeWritePolicy, isCodebuddyNativeWriteMode, type CodebuddyNativeWriteMode,
+} from "./native-write.ts";
+import { codebuddyNativeEnv, codebuddyNativeFixtureEnv, type CodebuddyNativeFixture } from "./native-fixture.ts";
+import { nativeWriteBaselineMatches, nativeWritePreview, nativeWriteResultMatches } from "../native-write.ts";
 import { sdkApprovalExpiresAt } from "../sdk-approval.ts";
 import {
   decodeWorkerReport,
@@ -68,10 +73,12 @@ export interface CodebuddyAdapterOptions {
    * 不给（或 null）保持历史行为，daemon 侧必须报告「未隔离」而不是默认已隔离。
    */
   readonly sandboxProfile?: string | null;
-  /** 严格原生文本写入试验入口，仅供隔离的 edit 会话使用。 */
+  /** Deprecated native mode flag. Requests using this flag alone are rejected. */
   readonly strictNativeWriteApprovals?: boolean;
-  /** Live qualification only. No configuration or daemon path enables this candidate. */
-  readonly nativeWriteContractProbe?: boolean;
+  readonly nativeWriteMode?: CodebuddyNativeWriteMode;
+  readonly nativeExpectedCliVersion?: string;
+  /** Programmatic synthetic fixture. Product configuration cannot select its network. */
+  readonly nativeFixture?: CodebuddyNativeFixture;
   readonly allowNativeWrite?: boolean;
   readonly allowNativeDelete?: boolean;
   readonly allowAutomaticApproval?: boolean;
@@ -104,6 +111,10 @@ interface PendingRun {
   timer: NodeJS.Timeout;
   /** 本轮 assistant 消息观测到的模型；缺失时保持 null，不用配置值回填。 */
   observedModel: string | null;
+  stopping: boolean;
+  readonly requestedNative: Set<string>;
+  readonly nativeCalls: Map<string, NativeWriteValidation>;
+  nativeUnconfirmed: boolean;
 }
 
 type SteerState = Extract<WorkerReport, { kind: "steer_result" }>["state"];
@@ -132,27 +143,27 @@ export class CodebuddyAdapter implements ManagedAdapter {
   private readonly policy: CbPolicyWire;
 
   constructor(options: CodebuddyAdapterOptions) {
+    if (options.allowNativeDelete === true || ((options.strictNativeWriteApprovals === true || options.allowNativeWrite === true) &&
+        options.nativeWriteMode === undefined)) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生文件变更需要显式的受控工具模式");
+    }
+    if (options.nativeWriteMode !== undefined && (!isCodebuddyNativeWriteMode(options.nativeWriteMode) ||
+        !options.sandboxProfile?.trim() || (options.approvalMode ?? "operator") !== "operator" ||
+        options.allowNativeWrite === false || options.allowAutomaticApproval === true || options.controlledPatch === true)) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 精确原生文件变更要求执行隔离和逐次 operator 审批");
+    }
+    if (options.nativeFixture !== undefined && (!options.sandboxProfile?.trim() ||
+        !Number.isInteger(options.nativeFixture.ipcPort) || options.nativeFixture.ipcPort < 1024 || options.nativeFixture.ipcPort > 65535)) {
+      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 合成夹具要求执行隔离及有效回环端口");
+    }
     if (options.controlledPatch === true && (!options.sandboxProfile?.trim() ||
-      (options.approvalMode ?? "operator") !== "operator" || options.strictNativeWriteApprovals === true ||
-      options.allowNativeWrite === true || options.allowNativeDelete === true)) {
+        (options.approvalMode ?? "operator") !== "operator")) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 受控补丁要求独立隔离、operator 和只读工具");
     }
-    if (options.strictNativeWriteApprovals === true &&
-      (!options.sandboxProfile?.trim() || (options.approvalMode ?? "operator") !== "operator")) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生写入预览要求执行隔离及 operator 审批");
-    }
-    if (options.nativeWriteContractProbe === true &&
-        (options.strictNativeWriteApprovals !== true || options.allowNativeWrite !== true ||
-         options.allowNativeDelete === true || options.sdkModuleId === undefined)) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 新版原生写入验收要求严格写入策略及显式 SDK");
-    }
     this.options = options;
-    if (options.allowNativeDelete === true && options.strictNativeWriteApprovals !== true) {
-      throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生删除要求文件变更审批策略");
-    }
-    this.policy = options.strictNativeWriteApprovals === true ? codebuddyNativeFilePolicy(options.allowNativeDelete === true) : resolveExecutionPolicy(
-      this.backendId, options.approvalMode ?? "operator", CODEBUDDY_REVIEW_DISALLOWED_TOOLS,
-    );
+    this.policy = options.nativeWriteMode === undefined
+      ? resolveExecutionPolicy(this.backendId, options.approvalMode ?? "operator", CODEBUDDY_REVIEW_DISALLOWED_TOOLS)
+      : codebuddyNativeWritePolicy(options.nativeWriteMode);
   }
 
   get isWorkerAlive(): boolean {
@@ -186,7 +197,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
     const now = this.options.now?.() ?? new Date().toISOString();
     return {
       adapterId: "codebuddy-sdk",
-      policyProfile: this.options.strictNativeWriteApprovals === true ? "edit" : "review",
+      policyProfile: this.options.nativeWriteMode === undefined ? "review" : "edit",
       runDirRef: "codebuddy-sdk-worker",
       versions: {
         adapter: { support: "supported", verifiedAt: null, evidenceRef: null,
@@ -219,7 +230,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
     if (this.options.controlledPatch === true && (spec.profile !== "review" || spec.policyProfile !== "review")) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 受控补丁使用 review 会话");
     }
-    if (this.options.strictNativeWriteApprovals === true && (spec.profile !== "edit" || spec.policyProfile !== "edit")) {
+    if (this.options.nativeWriteMode !== undefined && (spec.profile !== "edit" || spec.policyProfile !== "edit")) {
       throw new ZBridgeError("PROFILE_NOT_ALLOWED", "CodeBuddy 原生写入预览仅支持 edit 会话");
     }
     // 会话 ID 由产品生成（SDK 支持自定义 sessionId 创建）；首轮 query 时物化。
@@ -243,6 +254,8 @@ export class CodebuddyAdapter implements ManagedAdapter {
     const outcomePromise = new Promise<TurnOutcome>((resolve, reject) => {
       const grace = this.options.deadlineGraceMs ?? WORKER_STARTUP_TIMEOUT_MS;
       const timer = setTimeout(() => {
+        const active = this.pending.get(spec.runId);
+        if (active !== undefined) this.abandonNativeWrites(active);
         this.pending.delete(spec.runId);
         // 超时回收必须先完成再让调用方看到失败：调度器在这一步之后释放
         // 全局活动位置，异步回收会造成旧 run 与下一 run 重叠。
@@ -251,7 +264,10 @@ export class CodebuddyAdapter implements ManagedAdapter {
           (error: unknown) => reject(error instanceof Error ? error : new Error("worker 超时回收失败")),
         );
       }, grace + Math.max(1, Date.parse(spec.deadlineAt) - Date.now()));
-      const entry: PendingRun = { spec, sink, resolve, reject, timer, observedModel: null };
+      const entry: PendingRun = {
+        spec, sink, resolve, reject, timer, observedModel: null, stopping: false,
+        requestedNative: new Set(), nativeCalls: new Map(), nativeUnconfirmed: false,
+      };
       this.pending.set(spec.runId, entry);
     });
 
@@ -265,6 +281,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
       model: spec.model.modelRef,
       deadlineAt: spec.deadlineAt,
       attemptId: spec.attemptId ?? spec.runId,
+      serverEpoch: this.options.serverEpoch,
       resume,
       sessionId: resume === null ? this.pendingSessionId(spec) : null,
       policy: this.policy,
@@ -314,6 +331,8 @@ export class CodebuddyAdapter implements ManagedAdapter {
 
   async stop(spec: import("../../contracts/backend.ts").StopSpec): Promise<StopOutcome> {
     const startedAt = this.options.now?.() ?? new Date().toISOString();
+    const pending = this.pending.get(spec.runId);
+    if (pending !== undefined) pending.stopping = true;
     this.send({ kind: spec.intent === "cancel" ? "cancel" : "interrupt", runId: spec.runId });
     // 先等终态 report：outcome 只说明迭代结束，不说明 SDK/CLI 已停止执行。
     const settled = await this.waitRunSettled(spec.runId, spec.graceMs);
@@ -355,6 +374,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const pending of this.pending.values()) pending.stopping = true;
     for (const pending of this.pendingSteers.values()) pending.settle("unconfirmed");
     const worker = this.worker;
     if (worker !== null && worker.exitCode === null) {
@@ -391,11 +411,10 @@ export class CodebuddyAdapter implements ManagedAdapter {
       `${this.options.stateRoot}/config`,
       "--cwd",
       this.options.workspaceRoot,
-      ...(this.options.strictNativeWriteApprovals === true ? ["--strict-native-write-approvals"] : []),
+      ...(this.options.nativeWriteMode === undefined ? [] : ["--native-write-mode", this.options.nativeWriteMode]),
+      ...(this.options.nativeExpectedCliVersion === undefined ? [] : ["--native-expected-cli-version", this.options.nativeExpectedCliVersion]),
+      ...(this.options.nativeFixture === undefined ? [] : ["--native-fixture-port", String(this.options.nativeFixture.ipcPort)]),
       ...(this.options.controlledPatch === true ? ["--controlled-patch"] : []),
-      ...(this.options.nativeWriteContractProbe === true ? ["--native-write-contract-probe"] : []),
-      ...(this.options.controlledPatch === true || this.options.allowNativeWrite === false ? ["--no-native-write"] : []),
-      ...(this.options.allowNativeDelete === true ? ["--native-delete-preview"] : []),
       "--sdk-module", sdkModule,
     ];
     // OC-10-05：有 profile 就把整棵 worker 树（worker → CLI → 工具子进程）包进 Seatbelt。
@@ -403,6 +422,12 @@ export class CodebuddyAdapter implements ManagedAdapter {
       this.options.sandboxProfile === undefined || this.options.sandboxProfile === null
         ? { executable: process.execPath, args: workerArgs }
         : wrapWithSandbox(this.options.sandboxProfile, { executable: process.execPath, args: workerArgs });
+    const env = this.options.nativeFixture !== undefined
+      ? codebuddyNativeFixtureEnv(this.options.stateRoot, this.options.nativeFixture)
+      : this.options.nativeWriteMode !== undefined ? codebuddyNativeEnv(this.options.stateRoot) : {
+        ...scrubWorkerEnv(process.env),
+        ...(this.options.sandboxProfile == null ? {} : { TMPDIR: sandboxTempDir(this.options.stateRoot) }),
+      };
     const worker = spawn(
       target.executable,
       [...target.args],
@@ -411,15 +436,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
       {
         stdio: ["pipe", "pipe", "pipe"],
         detached: true,
-        // OC-10-05：不再把 daemon 的整个环境（可能含用户 shell 里的各家 API KEY）
-        // 交给 worker → CLI → 工具子进程；只剔除敏感命名，不做白名单（会漏项）。
-        env: {
-          ...scrubWorkerEnv(process.env),
-          // 沙箱内 TMPDIR 必须是本会话可写根（全局 TMPDIR 已不放行）。
-          ...(this.options.sandboxProfile === undefined || this.options.sandboxProfile === null
-            ? {}
-            : { TMPDIR: sandboxTempDir(this.options.stateRoot) }),
-        },
+        env,
       },
     );
     this.worker = worker;
@@ -449,6 +466,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
       for (const [runId, pending] of this.pending) {
         clearTimeout(pending.timer);
         this.pending.delete(runId);
+        this.abandonNativeWrites(pending);
         pending.reject(new Error("worker 进程提前退出"));
       }
     });
@@ -561,12 +579,32 @@ export class CodebuddyAdapter implements ManagedAdapter {
         });
         return;
       }
+      case "native_write_result": {
+        const evidence = pending.nativeCalls.get(report.toolCallId);
+        if (evidence?.digest !== report.digest || evidence.attemptId !== report.attemptId) return;
+        pending.nativeCalls.delete(report.toolCallId);
+        const outcome = report.outcome === "completed" && (pending.stopping ||
+          !nativeWriteResultMatches(this.options.workspaceRoot, evidence)) ? "unknown" : report.outcome;
+        try {
+          if (pending.sink.confirmNativeWrite?.(evidence, outcome) === true && outcome === "completed") {
+            pending.sink.emit({ type: "tool", tool: {
+              toolCallId: evidence.toolCallId, toolName: evidence.tool, phase: "completed", summary: "CodeBuddy 副本字节已核对",
+            } });
+            return;
+          }
+        } catch {
+          // Keep delivery blocked if the durable receipt could not be written.
+        }
+        pending.nativeUnconfirmed = true;
+        return;
+      }
       case "input_requested": {
         pending.sink.emit({ type: "input_requested", schema: report.schema });
         void this.forwardInput(pending, report);
         return;
       }
       case "outcome": {
+        this.abandonNativeWrites(pending);
         // 终态原因 = worker 的结构化 errors + 期间上报的错误原文（去重、截断）。
         // 只有前者时，CLI 原文（如 Authentication required）会被丢掉，调用方只看到泛化文案。
         const details: string[] = [];
@@ -576,7 +614,7 @@ export class CodebuddyAdapter implements ManagedAdapter {
         }
         const detailText = details.join("; ").slice(0, 500);
         const outcome: TurnOutcome = {
-          kind: report.failureCode !== undefined ? "failed" : report.subtype === "success" && !report.isError ? "completed" : report.subtype === "unknown" ? "unknown" : "failed",
+          kind: pending.nativeUnconfirmed || report.failureCode !== undefined ? "failed" : report.subtype === "success" && !report.isError ? "completed" : report.subtype === "unknown" ? "unknown" : "failed",
           stopReason: report.stopReason === "turn_complete" || report.stopReason === "output_limit" || report.stopReason === "backend_error" ? report.stopReason : report.stopReason === null ? null : `unknown:${report.stopReason}`,
           serverEpoch: this.options.serverEpoch,
           terminalObservedAfterStop: false,
@@ -585,7 +623,9 @@ export class CodebuddyAdapter implements ManagedAdapter {
           usage: report.usage === null
             ? { source: "unavailable", inputTokens: null, outputTokens: null }
             : { source: "backend", inputTokens: report.usage.inputTokens, outputTokens: report.usage.outputTokens },
-          error: report.failureCode !== undefined
+          error: pending.nativeUnconfirmed
+            ? { code: "NATIVE_WRITE_UNCONFIRMED", message: "CodeBuddy 原生文件变更缺少匹配的执行回执和副本字节证据" }
+            : report.failureCode !== undefined
             ? { code: report.failureCode, message: report.failureMessage ?? detailText }
             : report.isError && detailText.length > 0
               ? { code: report.subtype === "unknown" ? "no_structured_result" : report.subtype, message: detailText }
@@ -614,10 +654,24 @@ export class CodebuddyAdapter implements ManagedAdapter {
     }
   }
 
+  private abandonNativeWrites(pending: PendingRun): void {
+    if (pending.nativeCalls.size === 0) return;
+    pending.nativeUnconfirmed = true;
+    for (const validation of pending.nativeCalls.values()) {
+      try {
+        pending.sink.confirmNativeWrite?.(validation, "unknown");
+      } catch {
+        // The persisted pending attempt remains available to recovery.
+      }
+    }
+    pending.nativeCalls.clear();
+  }
+
   private async forwardApproval(pending: PendingRun, report: Extract<WorkerReport, { kind: "approval_requested" }>): Promise<void> {
     const worker = this.worker;
+    const { nativeWrite } = report;
     const request: BackendApprovalRequest = {
-      requestKind: "tool_permission",
+      requestKind: report.requestKind,
       toolName: report.toolName,
       toolCallId: report.toolCallId,
       attemptId: report.attemptId,
@@ -629,16 +683,46 @@ export class CodebuddyAdapter implements ManagedAdapter {
         pending.spec.deadlineAt,
         this.options.approvalTimeoutMs ?? 300_000,
       ),
+      ...(nativeWrite === undefined ? {} : { nativeWrite }),
     };
+    const strict = this.options.nativeWriteMode !== undefined;
+    const current = () => this.worker === worker && this.pending.get(pending.spec.runId) === pending &&
+      this.activeRuns.has(pending.spec.runId) && !pending.stopping;
+    if (strict) {
+      const mode = this.options.nativeWriteMode;
+      if (report.requestKind !== "sandbox_write" || nativeWrite === undefined || (mode !== "both" && nativeWrite.tool !== mode) ||
+          pending.sink.authorizeNativeWrite === undefined || pending.sink.confirmNativeWrite === undefined ||
+          pending.requestedNative.has(report.toolCallId) || nativeWrite.tool !== report.toolName ||
+          nativeWrite.attemptId !== pending.spec.attemptId || nativeWrite.attemptId !== report.attemptId ||
+          nativeWrite.toolCallId !== report.toolCallId || nativeWrite.backendRequestId !== report.approvalId ||
+          nativeWrite.serverEpoch !== this.options.serverEpoch || nativeWrite.backendSessionId !== pending.spec.session.backendSessionId ||
+          this.nativeSessionId !== nativeWrite.backendSessionId ||
+          report.argumentsText !== nativeWritePreview(nativeWrite) || report.targetPaths.length !== 1 ||
+          report.targetPaths[0] !== nativeWrite.targetPath || !current() ||
+          !nativeWriteBaselineMatches(this.options.workspaceRoot, nativeWrite)) {
+        this.send({ kind: "approval_decision", approvalId: report.approvalId, decision: "channel_lost" });
+        return;
+      }
+      pending.requestedNative.add(report.toolCallId);
+    }
     const answer: ApprovalAnswer = await pending.sink.requestApproval(request);
-    if (this.options.strictNativeWriteApprovals === true &&
-      (this.worker !== worker || this.pending.get(pending.spec.runId) !== pending)) return;
-    const decision = answer.decision === "allow_once" && answer.actor !== "operator" &&
-      this.options.allowAutomaticApproval !== true
+    if (strict && !current()) return;
+    let decision = answer.decision === "allow_once" && answer.actor !== "operator" &&
+      (strict || this.options.allowAutomaticApproval !== true)
       ? "channel_lost" : answer.decision;
+    if (strict && nativeWrite !== undefined && decision === "allow_once") {
+      if (!(Date.now() < Date.parse(request.expiresAt)) ||
+          !nativeWriteBaselineMatches(this.options.workspaceRoot, nativeWrite) ||
+          pending.sink.authorizeNativeWrite?.({ ...request, nativeWrite }) !== true) {
+        decision = "channel_lost";
+      } else {
+        pending.nativeCalls.set(nativeWrite.toolCallId, nativeWrite);
+      }
+    }
     this.send({
       kind: "approval_decision", approvalId: report.approvalId, decision,
       expiresAt: request.expiresAt,
+      ...(strict && decision === "allow_once" && nativeWrite !== undefined ? { nativeWriteDigest: nativeWrite.digest } : {}),
     });
   }
 

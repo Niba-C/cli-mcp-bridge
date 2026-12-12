@@ -10,7 +10,7 @@
  * - 发送证据、终态、observedModel 都以「结构化消息」为准，CLI 退出码与
  *   进程存活只是观察项，不充当成功判据。
  */
-import { hasValidNativeWriteDigest, type NativeWriteValidation } from "../../contracts/native-write.ts";
+import { hasValidNativeWriteDigest, type NativeWriteOutcome, type NativeWriteValidation } from "../../contracts/native-write.ts";
 import type { InputAnswer, QuestionSchema } from "../../contracts/input.ts";
 
 export const CODEBUDDY_STEER_MAX_CHARS = 8_000;
@@ -40,6 +40,7 @@ export type WorkerCommand =
       readonly model: string;
       readonly deadlineAt: string;
       readonly attemptId: string;
+      readonly serverEpoch?: number;
       readonly resume: string | null;
       readonly sessionId: string | null;
       /** 缺省按 operator + worker 内置 review 名单处理（旧调用方兼容）。 */
@@ -56,6 +57,7 @@ export type WorkerCommand =
       readonly decision: "allow_once" | "deny" | "timeout" | "channel_lost";
       /** 授权回传到达 worker 时，严格写入仍须处于 operator 所见的期限内。 */
       readonly expiresAt?: string;
+      readonly nativeWriteDigest?: string;
     }
   | { readonly kind: "shutdown" };
 
@@ -94,8 +96,16 @@ export type WorkerReport =
       readonly attemptId: string;
       readonly argumentsText: string;
       readonly targetPaths: readonly string[];
-      readonly requestKind: "tool_permission";
+      readonly requestKind: "tool_permission" | "sandbox_write";
       readonly nativeWrite?: NativeWriteValidation;
+    }
+  | {
+      readonly kind: "native_write_result";
+      readonly runId: string;
+      readonly attemptId: string;
+      readonly toolCallId: string;
+      readonly digest: string;
+      readonly outcome: NativeWriteOutcome;
     }
   | {
       readonly kind: "input_requested";
@@ -161,6 +171,10 @@ export function decodeWorkerReport(line: string): WorkerReport | null {
     if (typeof value["kind"] !== "string") return null;
     if (Object.hasOwn(value, "nativeWrite") && (value["kind"] !== "approval_requested" ||
         !hasValidNativeWriteDigest(value["nativeWrite"]))) return null;
+    if (value["kind"] === "native_write_result" &&
+        (typeof value["runId"] !== "string" || typeof value["attemptId"] !== "string" ||
+         typeof value["toolCallId"] !== "string" || typeof value["digest"] !== "string" ||
+         !["completed", "failed", "unknown"].includes(String(value["outcome"])))) return null;
     return value as unknown as WorkerReport;
   } catch {
     return null;

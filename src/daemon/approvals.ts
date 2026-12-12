@@ -72,6 +72,7 @@ export class DaemonApprovalQueue {
   private readonly waiters = new Map<ApprovalId, Waiter>();
   private readonly byBackendRequest = new Map<string, ApprovalId>();
   private readonly backendRequestByApproval = new Map<ApprovalId, string>();
+  private readonly operatorOnly = new Set<ApprovalId>();
   private readonly nativeWriteByApproval = new Map<ApprovalId, NativeWriteValidation>();
   private readonly reviewing = new Map<ApprovalId, { readonly runId: RunId; readonly controller: AbortController }>();
   private readonly automaticDecision: ((approval: Approval, nativeWrite?: NativeWriteValidation) => ToolApprovalPolicy) | undefined;
@@ -91,11 +92,12 @@ export class DaemonApprovalQueue {
   }
 
   /** coordinator 的 onApprovalRecorded 回调入口：先于决策请求被调用。 */
-  approvalRecorded(approval: Approval, request: BackendApprovalRequest): void {
+  approvalRecorded(approval: Approval, request: BackendApprovalRequest, operatorOnly = false): void {
     const key = backendRequestKey(request);
     if (key === undefined) return;
     this.byBackendRequest.set(key, approval.approvalId);
     this.backendRequestByApproval.set(approval.approvalId, key);
+    if (operatorOnly) this.operatorOnly.add(approval.approvalId);
     if (request.nativeWrite !== undefined) this.nativeWriteByApproval.set(approval.approvalId, request.nativeWrite);
   }
 
@@ -108,7 +110,7 @@ export class DaemonApprovalQueue {
     }
     const alreadyWaiting = this.waiters.has(approvalId);
     const pending = this.wait(approvalId);
-    if (alreadyWaiting || this.automaticDecision === undefined || !this.waiters.has(approvalId)) return pending;
+    if (alreadyWaiting || this.operatorOnly.has(approvalId) || this.automaticDecision === undefined || !this.waiters.has(approvalId)) return pending;
     try {
       const approval = this.store.approvals.require(approvalId);
       const decision = this.automaticDecision(approval, this.nativeWriteByApproval.get(approvalId));
@@ -210,6 +212,7 @@ export class DaemonApprovalQueue {
     }
     this.backendRequestByApproval.delete(approvalId);
     this.nativeWriteByApproval.delete(approvalId);
+    this.operatorOnly.delete(approvalId);
     for (const resolve of waiter?.resolvers ?? []) resolve(answer);
   }
 
@@ -303,6 +306,9 @@ export class DaemonApprovalQueue {
     // 落库失败（含已过期）时**绝不**把 allow_once 交给等待者。
     let remember: ApprovalRuleInput | undefined;
     if (input.decision === "allow_always") {
+      if (this.operatorOnly.has(approval.approvalId)) {
+        throw new ZBridgeError("POLICY_REVOKED", "原生文件变更需要本次 operator 审批");
+      }
       remember = this.previewRule?.(approval, this.nativeWriteByApproval.get(approval.approvalId))?.rule;
       if (remember === undefined) throw new ZBridgeError("POLICY_REVOKED", "该请求不能保存为工作区规则，仍可逐项决定");
     }
@@ -355,7 +361,7 @@ export class DaemonApprovalQueue {
   list(): readonly ApprovalListItem[] {
     return this.store.listPendingApprovals().filter(({ approvalId }) => !this.reviewing.has(approvalId)).map((approval) => {
       const waitlisted = this.waiters.has(approval.approvalId);
-      const remember = waitlisted ? this.previewRule?.(approval, this.nativeWriteByApproval.get(approval.approvalId)) : null;
+      const remember = waitlisted && !this.operatorOnly.has(approval.approvalId) ? this.previewRule?.(approval, this.nativeWriteByApproval.get(approval.approvalId)) : null;
       return {
         approvalId: approval.approvalId,
         runId: approval.summary.runId,

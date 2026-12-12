@@ -7,14 +7,14 @@
  *   留在 src/backend/opencode/，SDK 专用映射留在各自目录；
  * - 工厂由 daemon 在启动时按已加载配置注册；运行期不可动态增删。
  */
-import type { BackendAdapter, BackendEventSink, BackendModelSelection, ModelSelection, StopOutcome } from "../contracts/backend.ts";
-import type { RunId } from "../contracts/ids.ts";
+import type { BackendAdapter, BackendEventSink, BackendModelSelection, ModelSelection, NativeWriteApprovalRequest, StopOutcome } from "../contracts/backend.ts";
+import type { ApprovalId, RunId } from "../contracts/ids.ts";
 import type { InputAnswer, QuestionSchema } from "../contracts/input.ts";
 import type { BackendId } from "../contracts/version.ts";
 import type { IsoTimestamp } from "../contracts/common.ts";
 import { isTerminalRunState, type RunState } from "../contracts/run.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
-import { payloadHash } from "../contracts/json.ts";
+import { hasValidNativeWriteDigest, nativeAwareApprovalPayloadHash, type NativeWriteOutcome, type NativeWriteValidation } from "../contracts/native-write.ts";
 import { AGENT_REPORT_MAX_CHARS } from "../contracts/paging.ts";
 
 /**
@@ -74,6 +74,11 @@ export interface CoordinatorStopInput {
  * 人工批准 → 应用」）。钩子抛错不得影响 run 收敛，实现方自行捕获。
  */
 export interface CoordinatorHooks {
+  readonly nativeWrite?: {
+    assertRuntime(): void;
+    authorize(runId: RunId, request: NativeWriteApprovalRequest, approvalId: ApprovalId): boolean;
+    confirm(runId: RunId, validation: NativeWriteValidation, outcome: NativeWriteOutcome): boolean;
+  };
   readonly onBeforeTerminal?: (runId: RunId, text: string) => void;
   readonly requestInput?: (runId: RunId, question: QuestionSchema) => Promise<InputAnswer | "unsupported">;
   readonly cancelInput?: (runId: RunId) => void;
@@ -110,6 +115,7 @@ export class SdkRunCoordinator implements RunCoordinator {
       // 与 OpenCode 路线一致：会话绑定在 prepareSession 完成后才允许派发。
       throw new ZBridgeError("BACKEND_UNAVAILABLE", "产品会话尚未绑定后端会话，拒绝派发");
     }
+    this.hooks.nativeWrite?.assertRuntime();
     const prepared = this.store.prepareDispatch({
       runId: input.runId,
       backendSessionId: preSession.backendSessionId,
@@ -303,6 +309,9 @@ export class SdkRunCoordinator implements RunCoordinator {
   }
 
   private makeSink(runId: RunId, attemptId: string, serverEpoch: number): BackendEventSink {
+    const native = this.hooks.nativeWrite;
+    const nativeApprovals = new Map<string, ApprovalId>();
+    const authorizedNativeDigests = new Map<string, string>();
     return {
       emit: (event) => {
         // 业务事件经 store 的追加通道（事件上限/字节限额在 store 内收敛）。
@@ -350,11 +359,18 @@ export class SdkRunCoordinator implements RunCoordinator {
         void attemptId;
       },
       requestApproval: async (request) => {
-        if (this.approvals === null) {
+        const validation = request.nativeWrite;
+        if (this.approvals === null || (native !== undefined &&
+            (!hasValidNativeWriteDigest(validation) || request.attemptId !== attemptId || request.serverEpoch !== serverEpoch ||
+              validation.attemptId !== attemptId || validation.serverEpoch !== serverEpoch ||
+              validation.toolCallId !== request.toolCallId || validation.backendRequestId !== request.backendRequestId ||
+              request.requestKind !== "sandbox_write" || request.toolName !== validation.tool ||
+              request.targetPaths.length !== 1 || request.targetPaths[0] !== validation.targetPath ||
+              nativeApprovals.has(request.toolCallId))) || (native === undefined && validation !== undefined)) {
           return { decision: "channel_lost", actor: "channel_lost" } as const;
         }
         this.driveTo(runId, "waiting_approval");
-        let approvalId: import("../contracts/ids.ts").ApprovalId;
+        let approvalId: ApprovalId;
         try {
           const approval = this.store.createApproval({
             runId,
@@ -365,15 +381,7 @@ export class SdkRunCoordinator implements RunCoordinator {
             toolCallId: request.toolCallId,
             argumentsText: request.argumentsText,
             targetPaths: request.targetPaths,
-            payloadHash: payloadHash({
-              kind: request.requestKind,
-              toolName: request.toolName,
-              toolCallId: request.toolCallId,
-              argumentsText: request.argumentsText,
-              targetPaths: [...request.targetPaths],
-              serverEpoch,
-              attemptId,
-            }),
+            payloadHash: nativeAwareApprovalPayloadHash(request, attemptId, serverEpoch),
             policyVersion: this.policyVersion,
             expiresAt: request.expiresAt,
             at: new Date().toISOString(),
@@ -384,8 +392,9 @@ export class SdkRunCoordinator implements RunCoordinator {
           this.resumeIfWaiting(runId);
           return { decision: "channel_lost", actor: "channel_lost" } as const;
         }
+        if (native !== undefined) nativeApprovals.set(request.toolCallId, approvalId);
         try {
-          this.approvals.approvalRecorded(this.store.approvals.require(approvalId), request);
+          this.approvals.approvalRecorded(this.store.approvals.require(approvalId), request, native !== undefined);
         } catch (error) {
           this.onEvent(`sdk approval notify failed: ${runId}: ${error instanceof ZBridgeError ? error.code : String(error)}`);
         }
@@ -429,6 +438,16 @@ export class SdkRunCoordinator implements RunCoordinator {
         this.resumeIfWaiting(runId);
         return answer;
       },
+      authorizeNativeWrite: (request) => {
+        const approvalId = nativeApprovals.get(request.toolCallId);
+        if (approvalId === undefined || authorizedNativeDigests.has(request.toolCallId) ||
+            native?.authorize(runId, request, approvalId) !== true) return false;
+        authorizedNativeDigests.set(request.toolCallId, request.nativeWrite.digest);
+        return true;
+      },
+      confirmNativeWrite: (validation, outcome) => hasValidNativeWriteDigest(validation) &&
+        authorizedNativeDigests.get(validation.toolCallId) === validation.digest &&
+        native?.confirm(runId, validation, outcome) === true,
       requestInput: (schema) => {
         if (this.hooks.requestInput !== undefined) return this.hooks.requestInput(runId, schema);
         this.driveTo(runId, "waiting_input");

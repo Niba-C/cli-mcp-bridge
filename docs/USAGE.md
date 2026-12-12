@@ -89,10 +89,12 @@ cli-mcp-bridge operator decide --data-dir /absolute/private/data \
 | 后端 | 新建及替换 | 删除 |
 |---|---|---|
 | OpenCode | `nativeWritePreview` | `opencodeNativeDeletePreview` |
-| CodeBuddy | `codebuddyWritePreview` | `codebuddyNativeDeletePreview` |
+| CodeBuddy | `codebuddyWritePreview` 和 `codebuddyNativeWriteMode` | 受控补丁 |
 | Qoder | `qoderWritePreview` | `qoderNativeDeletePreview` |
 
-CodeBuddy 默认从系统 CLI 安装解析 SDK，可用 `backends configure codebuddy --sdk-file /absolute/path/to/sdk-entry.js` 指定受信任的入口。受控补丁代写可通过 `--controlled-patch true` 启用，要求 `isolation.mode=auto`、`operator` 审批和 `cli-login`。生产原生 Write 保持关闭。
+CodeBuddy 默认从系统 CLI 安装解析 SDK，可用 `backends configure codebuddy --sdk-file /absolute/path/to/sdk-entry.js` 指定受信任的入口。将工作区的 `codebuddyWritePreview` 设为 `true` 并选择 `codebuddyNativeWriteMode`。可选 `write`、`edit`、`both`，省略时为 `both`。每个模式独立验收。本机操作员对当前 daemon 执行 `cli-mcp-bridge operator qualify-codebuddy-native --mode <write|edit|both> --data-dir <d>`。资格绑定实际 CLI、SDK、桥接实现和隔离策略。重启或身份变更后需要重新验收。每次原生变更需单独人工决定。通过回执和字节核对的变更以工作区补丁交付。
+
+CodeBuddy 的 `review` 会话可使用受控补丁。通过 `--controlled-patch true` 启用受控补丁代写，要求 `isolation.mode=auto`、`operator` 审批和 `cli-login`。
 
 启用 OpenCode v2 的原生写入预览前，对当前 daemon 执行 `cli-mcp-bridge operator qualify-opencode-native --data-dir <d>`。资格验证绑定当前运行条件，缺少通过记录时拒绝开启预览。
 
@@ -139,7 +141,7 @@ cli-mcp-bridge config approval-reviewer off
 }
 ```
 
-在工作区对象添加 `modelApprovalBackends: ["codebuddy", "opencode", "qoder"]`，选用所需后端。文件审批需要 `edit` 和对应的原生写入预览。CodeBuddy 和 Qoder 使用 `approvals.mode="operator"`，让 SDK 在执行前调用桥接。安全检查和显式规则优先。独立允许或拒绝记为 `model_review`，无法判断、无效、不可用或超时交由原人工队列。
+在工作区对象添加 `modelApprovalBackends: ["codebuddy", "opencode", "qoder"]`，选用所需后端。OpenCode 和 Qoder 的文件审批需要 `edit` 和对应的原生写入预览。Qoder 使用 `approvals.mode="operator"`，让 SDK 在执行前调用桥接。CodeBuddy 原生 Write/Edit 由操作员逐次审批。安全检查和显式规则优先。独立允许或拒绝记为 `model_review`，无法判断、无效、不可用或超时交由原人工队列。
 
 独立会话只接收一次性票据、操作类型、文件类别和变更量。原审批的路径、文件内容、命令参数和任务上下文留在本机。
 

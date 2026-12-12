@@ -1,8 +1,10 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import type { ApprovalSummary } from "../contracts/approval.ts";
+import { hasValidNativeWriteDigest, nativeAwareApprovalPayloadHash, type NativeWriteValidation } from "../contracts/native-write.ts";
 import { sha256Hex } from "../contracts/json.ts";
 import { assertPatchTargetAllowed, assertRelativeTargetPath, OPERATION_LIMITS } from "../contracts/operation.ts";
-import { readCheckedFile } from "../core/checked-file.ts";
+import { checkedDirectoryIdentity, readCheckedFile } from "../core/checked-file.ts";
 
 /** operator 预览使用独立上限。SDK 旧审批格式仍受该上限约束。 */
 export const MAX_VISIBLE_NATIVE_ARGUMENTS = 2_000;
@@ -135,5 +137,65 @@ export function prepareSdkNativeEdit(input: unknown, workspaceRoot: string, abso
     return { argumentsText, targetPath: target.targetPath, baselineIdentity: baseline.identity, input: approvedInput, expectedContent: change.content };
   } catch {
     return null;
+  }
+}
+
+export function nativeChangedBytes(before: string, after: string) {
+  const beforeText = Array.from(before);
+  const afterText = Array.from(after);
+  let start = 0;
+  let beforeEnd = beforeText.length;
+  let afterEnd = afterText.length;
+  while (start < beforeEnd && start < afterEnd && beforeText[start] === afterText[start]) start++;
+  while (beforeEnd > start && afterEnd > start && beforeText[beforeEnd - 1] === afterText[afterEnd - 1]) {
+    beforeEnd--;
+    afterEnd--;
+  }
+  return {
+    addedBytes: Buffer.byteLength(afterText.slice(start, afterEnd).join("")),
+    removedBytes: Buffer.byteLength(beforeText.slice(start, beforeEnd).join("")),
+  };
+}
+
+export function nativeWritePreview(validation: NativeWriteValidation): string {
+  const { tool, targetPath, beforeBytes, afterBytes, addedBytes, removedBytes, replacements, digest } = validation;
+  return JSON.stringify({ tool, targetPath, beforeBytes, afterBytes, addedBytes, removedBytes, replacements, digest, truncated: true });
+}
+
+/** Check the same bounded descriptor that the recorded approval commits to. */
+export function validateNativeWriteApproval(
+  approval: ApprovalSummary, workspaceRoot: string, validation?: NativeWriteValidation,
+  expectedKind: "tool_permission" | "sandbox_write" = "tool_permission",
+): NativeWriteValidation | null {
+  if (validation === undefined || !hasValidNativeWriteDigest(validation) || approval.requestKind !== expectedKind ||
+      approval.toolName !== validation.tool || approval.toolCallId !== validation.toolCallId ||
+      approval.attemptId !== validation.attemptId || approval.serverEpoch !== validation.serverEpoch ||
+      approval.targetPaths.length !== 1 || approval.targetPaths[0] !== validation.targetPath ||
+      approval.argumentsText !== nativeWritePreview(validation) ||
+      approval.payloadHash !== nativeAwareApprovalPayloadHash({ ...approval, nativeWrite: validation }, approval.attemptId, approval.serverEpoch)) return null;
+  return nativeWriteBaselineMatches(workspaceRoot, validation) ? validation : null;
+}
+
+export function nativeWriteBaselineMatches(workspaceRoot: string, validation: NativeWriteValidation): boolean {
+  try {
+    const { filePath } = nativeFileTarget(validation.targetPath, workspaceRoot);
+    const baseline = nativeWriteBaseline(filePath, OPERATION_LIMITS.maxContentBytes);
+    return (baseline?.identity ?? null) === validation.baselineIdentity &&
+      (baseline?.sha256 ?? null) === validation.beforeSha256 && (baseline?.bytes ?? 0) === validation.beforeBytes &&
+      checkedDirectoryIdentity(dirname(filePath)) === validation.parentIdentity;
+  } catch {
+    return false;
+  }
+}
+
+/** Confirm bytes independently of the tool's model-facing output. */
+export function nativeWriteResultMatches(workspaceRoot: string, validation: NativeWriteValidation): boolean {
+  try {
+    const { filePath } = nativeFileTarget(validation.targetPath, workspaceRoot);
+    const result = nativeWriteBaseline(filePath, OPERATION_LIMITS.maxContentBytes);
+    return result !== null && result.sha256 === validation.afterSha256 && result.bytes === validation.afterBytes &&
+      result.parentIdentity === validation.parentIdentity;
+  } catch {
+    return false;
   }
 }

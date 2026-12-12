@@ -72,6 +72,29 @@ function setup(automaticDecision?: ConstructorParameters<typeof DaemonApprovalQu
   return { store, queue, approval };
 }
 
+test("逐次人工审批忽略匹配的自动规则，并拒绝保存许可", async () => {
+  let automaticCalls = 0;
+  const { store, queue, approval } = setup(() => {
+    automaticCalls++;
+    return "allow_once";
+  }, { model: "reviewer", review: async () => ({ verdict: "allow", reason: "routine" }) });
+  try {
+    const request = makeRequest(approval);
+    queue.approvalRecorded(approval, request, true);
+    const pending = queue.waitForDecision(request);
+    const binding = { approvalId: approval.approvalId, serverEpoch: 1, attemptId: "att_1", payloadHash: approval.summary.payloadHash };
+    assert.equal(automaticCalls, 0);
+    assert.equal(queue.list()[0]?.remember, undefined);
+    assert.throws(() => queue.decide({ ...binding, decision: "allow_always" }), { code: "POLICY_REVOKED" });
+    queue.decide({ ...binding, decision: "allow_once" });
+    assert.deepEqual(await pending, { decision: "allow_once", actor: "operator" });
+    assert.throws(() => queue.decide({ ...binding, decision: "allow_once" }), { code: "APPROVAL_DENIED" });
+  } finally {
+    queue.sweepAll();
+    store.close();
+  }
+});
+
 const candidate = {
   kind: "review", baseline: "baseline",
   descriptor: { operation: "edit", area: "source", beforeBytes: 100, addedBytes: 3, removedBytes: 3, replacements: 1 },

@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { FakeBackend } from "../../src/backend/fake/index.ts";
 import { ZBridgeError } from "../../src/contracts/errors.ts";
+import type { RunState } from "../../src/contracts/run.ts";
 import { DaemonApprovalQueue } from "../../src/daemon/approvals.ts";
 import { Scheduler, type CompletedRunContext, type RuntimeHandle, type SchedulerOptions } from "../../src/daemon/scheduler.ts";
 import { BridgeStore } from "../../src/storage/index.ts";
@@ -15,6 +16,7 @@ function setup(
   t: TestContext,
   gate?: SchedulerOptions["assertProfileAllowed"],
   overrides: Partial<Pick<SchedulerOptions, "onCompleted" | "assertAutomaticOperationsAllowed" | "limits">> = {},
+  captureArtifacts?: SchedulerOptions["runtime"]["captureArtifacts"],
 ) {
   const store = BridgeStore.openMemory();
   const fixture = bootstrap(store);
@@ -48,6 +50,7 @@ function setup(
       ensure: async () => handle,
       prepareSession: async () => undefined,
       onRunSettled: () => undefined,
+      captureArtifacts,
       closeAll: async () => undefined,
     },
     limits: { activeRuns: 1, queueTtlMs: 1_000, runTimeoutMs: 10_000, queueCapacity: 5, stopGraceMs: 50 },
@@ -113,6 +116,44 @@ test("取消关闭 worker 导致传输异常时等待进程树确认", async (t)
     confirmExit();
     assert.equal((await stopped).state, "cancelled");
   }
+});
+
+test("正常返回的执行等待停止确认后才核对工作副本", async (t) => {
+  const states: RunState[] = [];
+  const { store, scheduler, workspace, handle } = setup(t, undefined, {}, (runId) => {
+    states.push(store.runs.require(runId).state);
+  });
+  let runStarted!: () => void;
+  let finishRun!: () => void;
+  let confirmStop!: () => void;
+  const started = new Promise<void>((resolve) => { runStarted = resolve; });
+  const returning = new Promise<void>((resolve) => { finishRun = resolve; });
+  const stopping = new Promise<void>((resolve) => { confirmStop = resolve; });
+  handle.coordinator.run = async ({ runId }) => {
+    store.transitionRun(runId, "starting");
+    store.transitionRun(runId, "running");
+    runStarted();
+    await returning;
+  };
+  handle.coordinator.stop = async ({ runId }) => {
+    store.transitionRun(runId, "stopping");
+    finishRun();
+    await stopping;
+    store.transitionRun(runId, "cancelled");
+    return { confirmed: true, method: "protocol", settledAt: store.now(), detail: "synthetic confirmation" };
+  };
+  const { runId } = scheduler.submit({ prompt, model, workspaceSlug: workspace.name, clientRequestId: "stop-reconciliation" });
+  await started;
+  const stop = scheduler.stop({ runId, intent: "cancel" });
+  try {
+    await setImmediate();
+    assert.deepEqual(states, []);
+  } finally {
+    confirmStop();
+    assert.equal((await stop).state, "cancelled");
+  }
+  await setImmediate();
+  assert.deepEqual(states, ["cancelled"]);
 });
 
 test("已完成任务在后续排队任务之前取得自动命令执行槽", async (t) => {

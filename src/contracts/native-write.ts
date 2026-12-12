@@ -3,6 +3,8 @@ import type { BackendApprovalRequest } from "./backend.ts";
 import { payloadHash } from "./json.ts";
 import { OPERATION_LIMITS } from "./operation.ts";
 
+export const CODEBUDDY_NATIVE_WRITE_MODES = ["write", "edit", "both"] as const;
+
 export const NATIVE_WRITE_VALIDATION_VERSION = 1;
 export const MAX_NATIVE_WRITE_VALIDATION_BYTES = 4 * 1024;
 const sha256 = z.string().regex(/^sha256:[0-9a-f]{64}$/);

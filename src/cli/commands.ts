@@ -569,6 +569,15 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
     const result = await ipcCall<{ qualified: boolean }>(paths.operatorSocket, "opencode.native.qualify", {}, { timeoutMs: 180_000 });
     return { exitCode: result.qualified ? EXIT.ok : EXIT.precondition, output: JSON.stringify(result, null, 2) };
   }
+  if (sub === "qualify-codebuddy-native") {
+    assertKnownFlags(flags, ["data-dir", "mode", "json"]);
+    const mode = requireString(flags, "mode");
+    if (mode !== "write" && mode !== "edit" && mode !== "both") {
+      throw new UsageError("--mode 只支持 write|edit|both");
+    }
+    const result = await ipcCall<{ qualified: boolean }>(paths.operatorSocket, "codebuddy.native.qualify", { mode }, { timeoutMs: 240_000 });
+    return { exitCode: result.qualified ? EXIT.ok : EXIT.precondition, output: JSON.stringify(result, null, 2) };
+  }
   if (sub === "reconcile-workspace") {
     assertKnownFlags(flags, ["data-dir", "workspace-id", "generation", "strategy"]);
     const strategy = requireString(flags, "strategy");
@@ -726,7 +735,7 @@ async function commandOperator(positional: readonly string[], flags: ParsedArgs[
     return emitJson(flags, result, `state=${String(result.operation["state"])}  ${String(result.operation["resultText"] ?? "")}`);
   }
   throw new UsageError(
-    "用法: zbridge operator <approvals|decide|rules|rule-set|rule-remove|policy-set|common-rules|review-approvals|reconcile-workspace|release|status|operations|operation|approve|deny|apply|verify|cancel> …",
+    "用法: zbridge operator <approvals|decide|rules|rule-set|rule-remove|policy-set|common-rules|review-approvals|qualify-opencode-native|qualify-codebuddy-native|reconcile-workspace|release|status|operations|operation|approve|deny|apply|verify|cancel> …",
   );
 }
 

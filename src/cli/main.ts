@@ -49,6 +49,7 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
   daemon stop --data-dir <d>                通过 operator 通道关停 daemon
   daemon status --data-dir <d> [--json]     查询 daemon 状态
   operator qualify-opencode-native --data-dir <d>  在隔离环境验收本 daemon 的实际 OpenCode CLI
+  operator qualify-codebuddy-native --mode write|edit|both --data-dir <d>  隔离验收实际 CodeBuddy CLI/SDK
   operator reconcile-workspace --workspace-id <id> --generation <n>
            --strategy adopt_unchanged|replace_copy [--data-dir <d>] [--json]
   operator approvals --data-dir <d> [--json]      列出待批审批（operator 通道）
