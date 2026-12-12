@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -94,7 +94,7 @@ function seedForeignEntities(harness: DaemonHarness): SeededEntities {
     // 已撤销工作区：owner 是本主体，但 daemon 配置不再包含它（未登记进 runtimes）。
     const revokedWorkspace = store.createWorkspace({
       name: `sec-revoked-${randomUUID().slice(0, 8)}`,
-      canonicalRoot: join(harness.root, "revoked-source"),
+      canonicalRoot: join(realpathSync.native(harness.root), "revoked-source"),
       profiles: ["review"],
     });
     const revokedSession = store.createSession({
@@ -224,7 +224,7 @@ test("OC-05 访问控制与输入边界（真实 gateway + 种入实体）", asy
     const okStart = await callTool(client, "agent_start", { ...startArgs, contextArtifactIds: [] });
     assert.notEqual(okStart.isError, true);
     runId = String((okStart.structuredContent as Record<string, unknown>)["runId"]);
-    const wait = await callTool(client, "agent_wait", { runs: [{ runId }], returnWhen: "any_terminal", timeoutMs: 25_000 });
+    const wait = await callTool(client, "agent_wait", { runs: [{ runId }], returnWhen: "all_terminal", timeoutMs: 25_000 });
     assert.equal((wait.structuredContent as { runs: Array<{ state: string }> }).runs[0]?.state, "completed");
   });
 
