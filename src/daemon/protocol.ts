@@ -3,14 +3,17 @@
  *
  * 帧格式：NDJSON —— 每行一个 JSON 消息，上限 1 MiB，超限立即断开。
  * 请求由哪条 socket 进来决定身份：`client.sock` 是普通查询/执行通道，
- * `operator.sock` 才有审批决定、解除阻塞和关停权限。请求体里**没有** principal、
- * env、路径、后端 URL 或凭据字段——strict schema 会把这类注入当未知字段拒绝。
+ * `operator.sock` 才有授权、审批决定、解除阻塞和关停权限。strict schema 只在
+ * 指定的工作区请求中接收 workspacePath，并拒绝未知的 principal、env、URL 和凭据字段。
  */
 import { z } from "zod";
 import { CODEBUDDY_NATIVE_WRITE_MODES } from "../contracts/native-write.ts";
 import { approvalRuleInput } from "../contracts/approval-rule.ts";
 import { ZBridgeError, type ErrorCode } from "../contracts/errors.ts";
-import { agentAnswerInput, agentStartInput, agentSteerInput, automaticOperationsInput, contextArtifactIdsInput } from "../contracts/tools.ts";
+import {
+  agentAnswerInput, agentStartByWorkspaceIdInput, agentStartByWorkspacePathInput, agentSteerInput,
+  automaticOperationsInput, contextArtifactIdsInput, workspacePathInput,
+} from "../contracts/tools.ts";
 import { CONTRACT_VERSION } from "../contracts/version.ts";
 import { WORKSPACE_PROFILES } from "../contracts/workspace.ts";
 
@@ -32,6 +35,7 @@ export const SESSION_ID_RE = /^ses_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 export const RUN_ID_RE = /^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const APPROVAL_ID_RE = /^apr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const OPERATION_ID_RE = /^opr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const WORKSPACE_AUTHORIZATION_ID_RE = /^wa_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const workspaceIdInput = z.string().regex(/^ws_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
 const approvalScopeFields = { workspaceId: workspaceIdInput.optional(), generation: z.number().int().min(1).optional() };
@@ -68,7 +72,9 @@ const runStartPayload = z
   });
 
 // 版本先按字符串解析，让 daemon 能在受理前返回结构化的混跑错误。
-const runStartByWorkspaceIdPayload = agentStartInput.safeExtend({ contractVersion: z.string().min(1).max(32) });
+const contractVersionInput = z.string().min(1).max(32);
+const runStartByWorkspaceIdPayload = agentStartByWorkspaceIdInput.safeExtend({ contractVersion: contractVersionInput });
+const runStartByWorkspacePathPayload = agentStartByWorkspacePathInput.safeExtend({ contractVersion: contractVersionInput });
 
 /** MCP agent_wait 的受控等待：最多 8 run、25 秒；超时只结束等待，不停止 run。 */
 const runWaitPayload = z.strictObject({
@@ -120,6 +126,7 @@ export const CLIENT_KINDS = [
   "session.close",
   "run.start",
   "run.startByWorkspaceId",
+  "run.startByWorkspacePath",
   "run.get",
   "run.wait",
   "run.events",
@@ -136,6 +143,10 @@ export const OPERATOR_KINDS = [
   "ping",
   "workspace.list",
   "workspace.reconcile",
+  "workspace.path.authorize",
+  "workspace.path.list",
+  "workspace.path.revoke",
+  "workspace.path.disposition",
   "run.get",
   "approval.list",
   "approval.decide",
@@ -182,6 +193,14 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
       generation: z.number().int().min(1),
       strategy: z.enum(["adopt_unchanged", "replace_copy"]),
     }),
+    "workspace.path.authorize": z.strictObject({ workspacePath: workspacePathInput }),
+    "workspace.path.list": z.strictObject({}),
+    "workspace.path.revoke": z.strictObject({ authorizationId: z.string().regex(WORKSPACE_AUTHORIZATION_ID_RE) }),
+    "workspace.path.disposition": z.strictObject({
+      workspaceId: workspaceIdInput,
+      generation: z.number().int().min(1),
+      disposition: z.enum(["delivered", "abandoned"]),
+    }),
     "session.create": z.strictObject({
       workspaceSlug: z.string().regex(SLUG_RE),
       profile: z.enum(WORKSPACE_PROFILES).default("review"),
@@ -191,6 +210,7 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
     }),
     "run.start": runStartPayload,
     "run.startByWorkspaceId": runStartByWorkspaceIdPayload,
+    "run.startByWorkspacePath": runStartByWorkspacePathPayload,
     "run.get": runGetPayload,
     "run.wait": runWaitPayload,
     "run.events": z.strictObject({

@@ -369,7 +369,8 @@ export interface PathProblem {
  * 路径面的最小拒绝规则。纯字符串判断，不做 realpath（那一步在 fs 校验里做，
  * 因为 realpath 需要磁盘状态、且会引入 TOCTOU，不能拿它当安全边界）。
  */
-export function checkWorkspaceRoot(root: string, home: string = homedir(), tmp: string = tmpdir()): string | null {
+export function checkWorkspaceRoot(root: string, home: string = homedir(), tmp: string = tmpdir(),
+  allowTemporarySubdirectory = false): string | null {
   if (!isAbsolute(root)) return "root 必须是绝对路径";
   if (root.split(sep).includes("..")) return "root 不能包含 .. 段，请写规范化后的绝对路径";
   if (/[*?[\]{}]/.test(root)) return "root 不能包含通配符或 shell 展开字符";
@@ -383,7 +384,7 @@ export function checkWorkspaceRoot(root: string, home: string = homedir(), tmp: 
   }
 
   const tmpResolved = resolvePath(tmp);
-  if (isAncestorOf(tmpResolved, withoutTrailing)) {
+  if (isAncestorOf(tmpResolved, withoutTrailing) && (!allowTemporarySubdirectory || withoutTrailing === tmpResolved)) {
     return "root 不能位于 $TMPDIR 下：该限制来自旧的沙箱假设，OpenCode 路线尚未重新验证，暂保留";
   }
   return null;

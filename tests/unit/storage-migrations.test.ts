@@ -23,7 +23,7 @@ test("migrations 只在首次应用，重复执行不重复写版本", () => {
     const applied = store.appliedMigrations();
     assert.deepEqual(
       applied.map((item) => item.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
     );
     assert.equal(applied[0]?.name, "initial-persistence");
     assert.equal(applied[1]?.name, "oc04-daemon-ownership");
@@ -57,7 +57,7 @@ test("OC-09 v5：默认行确定标记 opencode，新代际可登记其它后端
       // 最新迁移仍保留上述后端归属。
       assert.deepEqual(
         store.appliedMigrations().map((r) => r.version),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
       );
     } finally {
       store.close();
@@ -120,6 +120,10 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
   const downgrade = (dbPath: string, target: 3 | 4): void => {
     const db = new DatabaseSync(dbPath);
     db.exec("BEGIN");
+    db.exec("DROP TABLE workspace_path_dispositions");
+    db.exec("DROP TABLE workspace_path_snapshots");
+    db.exec("DROP TABLE workspace_path_authorizations");
+    db.prepare("DELETE FROM schema_migrations WHERE version = 11").run();
     db.exec("DROP TABLE workspace_write_artifacts");
     db.exec("DROP TABLE workspace_write_files");
     db.exec("DROP TABLE workspace_write_evidence");
@@ -172,8 +176,8 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
     try {
       assert.deepEqual(
         store.appliedMigrations().map((row) => row.version),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        `v${target} 起点应补齐到 v10`,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        `v${target} 起点应补齐到 v11`,
       );
       assert.equal(store.sessions.require(fixture.session.sessionId).backendId, "opencode");
       assert.equal(store.runs.require(runId).backendId, "opencode");

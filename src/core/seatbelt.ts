@@ -25,6 +25,7 @@ import type { ControlChannelIsolationStatus } from "../contracts/backend.ts";
 
 /** 沙箱策略。所有路径在渲染前会被规范化。 */
 export interface SeatbeltPolicy {
+  readonly workspaceReadScope?: { readonly collection: string; readonly allowed: string };
   /** 不可读的目录（控制面：数据库、配置、principal、后端状态）。 */
   readonly denyReadRoots: readonly string[];
   /** 不可写的目录（默认与不可读相同；显式拒绝，不依赖「路径不重叠」这种脆弱假设）。 */
@@ -109,6 +110,14 @@ export function renderSeatbeltProfile(policy: SeatbeltPolicy): string {
     '(allow file-write-data (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))',
     "(allow network*)",
   ];
+
+  const scope = policy.workspaceReadScope;
+  if (scope !== undefined) {
+    const collection = quote(canonicalPath(scope.collection));
+    lines.push(`(deny file-read* (subpath ${collection}))`);
+    lines.push(`(allow file-read-metadata (literal ${collection}))`);
+    lines.push(`(allow file-read*${subpaths([scope.allowed])})`);
+  }
 
   const denyRead = subpaths(policy.denyReadRoots);
   if (denyRead.length > 0) lines.push(`(deny file-read*${denyRead})`);

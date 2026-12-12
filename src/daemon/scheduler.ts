@@ -135,6 +135,7 @@ export interface SchedulerOptions {
     readonly assertBackendSelectable: (backendId: BackendId) => void;
   };
   /** Daemon 按后端和工作区裁决 profile；没有裁决器时只允许 review。 */
+  readonly allowedWorkspaceIds?: () => readonly WorkspaceId[];
   readonly assertProfileAllowed?: (backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile) => void;
   readonly assertAutomaticOperationsAllowed?: (
     backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile, intent: AutomaticOperations,
@@ -146,7 +147,7 @@ export interface SchedulerOptions {
    * OC-10-03：review 派发前追加到 prompt 的受控补丁协议说明。
    * 由 daemon 提供；单元测试不传即保持原始 prompt，避免影响既有断言。
    */
-  readonly patchPrompt?: string;
+  readonly patchPrompt?: string | ((workspaceId: WorkspaceId) => string | undefined);
   readonly commandPrompt?: (backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile, requested?: AutomaticOperations) => string;
   readonly onCompleted?: (
     runId: RunId, context: CompletedRunContext, automaticOperations: AutomaticOperations | undefined,
@@ -502,7 +503,7 @@ export class Scheduler {
     return {
       principalId: this.principalId,
       // 单用户 v1：daemon 服务端持有全部已登记 workspace 的访问权。
-      allowedWorkspaces: this.store.workspaces.list().map((workspace) => workspace.workspaceId),
+      allowedWorkspaces: this.options.allowedWorkspaceIds?.() ?? this.store.workspaces.list().map((workspace) => workspace.workspaceId),
       role: "owner",
     };
   }
@@ -706,7 +707,8 @@ export class Scheduler {
       // coordinator.run 内部：prepareDispatch（possibly_sent 边界）→ HTTP → 终态。
       // 它自己负责 pre-send 过期检查、发送证据落库与 unknown 收敛。
       // OC-10-03：仅 review 在派发时拼接补丁协议，不进入受理回执的 requestHash。
-      const patchPrompt = run.profile === "review" ? this.options.patchPrompt : undefined;
+      const patchPrompt = run.profile !== "review" ? undefined : typeof this.options.patchPrompt === "function"
+        ? this.options.patchPrompt(active.workspaceId) : this.options.patchPrompt;
       const commandPrompt = this.options.commandPrompt?.(run.backendId, workspace.workspaceId, run.profile, active.automaticOperations);
       const dispatchPrompt = [patchPrompt, commandPrompt, active.contextPrompt, active.prompt].filter(Boolean).join("\n\n");
       active.dispatched = true;
@@ -881,6 +883,27 @@ export class Scheduler {
 
   // ---------------------------------------------------------------- 停止与关停
 
+  async revokeWorkspace(workspaceId: WorkspaceId): Promise<boolean> {
+    for (const item of this.items.filter((candidate) => candidate.workspaceId === workspaceId)) {
+      this.items.splice(this.items.indexOf(item), 1);
+      this.cancelUndispatched(item.runId, "WORKSPACE_AUTHORIZATION_REVOKED");
+    }
+    const activeRuns = [...this.active.values()].filter((active) => active.workspaceId === workspaceId);
+    for (const active of activeRuns) {
+      active.cancelRequested = true;
+      active.finalizationAbort.abort();
+    }
+    const runs = this.store.runs.listNonTerminal().filter(({ sessionId }) =>
+      this.store.sessions.require(sessionId).workspaceId === workspaceId);
+    for (const { runId } of runs) this.approvals.sweepRun(runId);
+    const stops = runs.map(({ runId }) => this.stop({ runId, intent: "cancel" }));
+    this.pump();
+    const outcomes = await Promise.allSettled(stops);
+    await Promise.all(activeRuns.map((active) => this.waitForActiveRelease(active)));
+    return !this.isWorkspaceBusy(workspaceId) &&
+      outcomes.every((outcome) => outcome.status === "fulfilled" && outcome.value.confirmed === true);
+  }
+
   async stop(input: { readonly runId?: RunId; readonly clientRequestId?: string; readonly intent: "interrupt" | "cancel" }): Promise<StopReport> {
     let runId = input.runId ?? null;
     if (runId === null && input.clientRequestId !== undefined) {
@@ -949,6 +972,14 @@ export class Scheduler {
     };
   }
 
+  private async waitForActiveRelease(active: ActiveExecution): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, this.limits.stopGraceMs + 1_000);
+      const done = () => { clearTimeout(timer); resolve(); };
+      void active.execution.then(done, done);
+    });
+  }
+
   /** 关停：取消队列（落库）、有界停止活动 run、清空待批。 */
   async shutdown(): Promise<void> {
     if (this.draining) return;
@@ -975,13 +1006,7 @@ export class Scheduler {
       // 停止回执可先于 adapter 的观察循环结束。等它释放 active，再关闭
       // worker，否则 close() 会报 SESSION_BUSY 并留下独占后端进程。
       // 启动或停止路径异常时也只等一个有界窗口，不阻塞 daemon 关停。
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, this.limits.stopGraceMs + 1_000);
-        void active.execution.then(
-          () => { clearTimeout(timer); resolve(); },
-          () => { clearTimeout(timer); resolve(); },
-        );
-      });
+      await this.waitForActiveRelease(active);
     }));
     await this.runtime.closeAll();
   }

@@ -16,9 +16,9 @@ test("每个工具的 schema 都拒绝顶层危险字段", () => {
   }
 });
 
-test("黑名单规模固定：42 个键（改清单必须同步文档与测试）", () => {
-  assert.equal(FORBIDDEN_INPUT_KEYS.length, 42);
-  assert.equal(new Set(FORBIDDEN_INPUT_KEYS).size, 42, "黑名单不允许重复项");
+test("黑名单规模固定：43 个键（改清单必须同步文档与测试）", () => {
+  assert.equal(FORBIDDEN_INPUT_KEYS.length, 43);
+  assert.equal(new Set(FORBIDDEN_INPUT_KEYS).size, FORBIDDEN_INPUT_KEYS.length, "黑名单不允许重复项");
   for (const key of FORBIDDEN_INPUT_KEYS) {
     assert.equal(key, key.toLowerCase(), `${key} 必须是小写无分隔符形式`);
     assert.equal(/[^a-z0-9]/.test(key), false, `${key} 不能含分隔符`);
@@ -76,7 +76,7 @@ test("OC-08：model 只在 agent_start 顶层豁免；其它工具与嵌套位�
     serviceEpoch: 1,
     model: "minimax/MiniMax-M3",
   });
-  assert.equal(agentStartOk.success, true, "agent_start.model 是唯一豁免的顶层字段");
+  assert.equal(agentStartOk.success, true, "agent_start 顶层允许 model");
   // 非字符串形状仍被 schema 拒绝（model 不能变成对象/数组载体）。
   for (const bad of [{ providerID: "x" }, ["a/b"], 42, { env: {} }]) {
     const parsed = agentStartInput.safeParse({

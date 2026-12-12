@@ -15,6 +15,7 @@
  * - 副本目标**排他新建**：目标已存在即拒绝（半成品/历史副本不覆盖）；
  *   源与目标重叠（互相包含）拒绝；复制失败清理半成品。
  */
+import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, type Dirent } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -76,6 +77,8 @@ type RegistrationHook = (workspace: Workspace, previous?: Workspace) => void;
 
 interface RegistrationOptions {
   readonly refreshCopy?: boolean;
+  readonly initializeReservedCopy?: boolean;
+  readonly managedPath?: boolean;
   readonly onRegistered?: RegistrationHook;
 }
 
@@ -149,11 +152,14 @@ function assertSourceLayout(source: string, otherRoots: readonly string[]): void
   for (const root of otherRoots) assertDisjoint(source, canonicalDirectoryCandidate(root));
 }
 
-function validatedSourceRoot(root: string, protectedLayout: readonly string[]): string {
+function validatedSourceRoot(root: string, protectedLayout: readonly string[], allowPrivateTempProject = false): string {
   try {
     const real = realpathSync.native(root);
     checkedDirectoryIdentity(real);
-    const problem = checkWorkspaceRoot(real, undefined, canonicalDirectoryCandidate(tmpdir()));
+    const temporary = canonicalDirectoryCandidate(tmpdir());
+    const systemTemp = canonicalDirectoryCandidate("/tmp");
+    const eligibleTempProject = allowPrivateTempProject && real !== systemTemp && isInsidePath(real, systemTemp);
+    const problem = checkWorkspaceRoot(real, undefined, temporary, eligibleTempProject);
     if (problem !== null || /[\0\r\n]/.test(real)) {
       throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", problem ?? "工作区根目录含控制字符");
     }
@@ -236,7 +242,7 @@ export class WorkspaceManager {
     if (profiles.length === 0) {
       throw new ZBridgeError("INVALID_ARGUMENT", "workspace profiles 不能为空");
     }
-    const real = this.sourceRoot(root);
+    const real = this.sourceRoot(root, options.managedPath === true);
     const existing = this.store.workspaces.list().find((candidate) => candidate.name === slug) ?? null;
     if (existing !== null && existing.canonicalRoot !== real) {
       throw new ZBridgeError("INVALID_ARGUMENT", `workspace ${slug} 已登记在其它目录；同 slug 换目录被拒绝，请改用新 slug`, {
@@ -247,7 +253,8 @@ export class WorkspaceManager {
     ensureDaemonDir(this.paths.workspacesDir);
     canonicalRuntimePath(this.paths.workspacesDir, this.paths.dataRoot, canonicalDirectoryCandidate(this.paths.dataRoot));
 
-    if (existing !== null && sameProfiles(existing.profiles, profiles) && !options.refreshCopy) {
+    const reserved = options.initializeReservedCopy === true && existing?.copyRoot === null;
+    if (existing !== null && sameProfiles(existing.profiles, profiles) && !options.refreshCopy && !reserved) {
       const copyOk = existing.copyRoot !== null && lstatSync(existing.copyRoot, { throwIfNoEntry: false }) !== undefined;
       if (existing.copyRoot === null || !copyOk) {
         // Preserve the row so the ledger and local operator can inspect the old generation.
@@ -257,9 +264,12 @@ export class WorkspaceManager {
       return { workspace: existing, copyRoot: existing.copyRoot, copy: null, generationBumped: false, reused: true };
     }
 
-    const generation = (existing?.generation ?? 0) + 1;
+    const generation = reserved ? existing.generation : (existing?.generation ?? 0) + 1;
     const sourceIdentity = checkedDirectoryIdentity(real);
-    const copyRoot = this.copyPathFor(slug, generation);
+    // A crash can leave an unreferenced candidate. A retry preserves it and uses a new directory.
+    const copyRoot = options.managedPath === true
+      ? join(this.paths.workspacesDir, slug + "-g" + generation + "-" + randomUUID().slice(0, 8))
+      : this.copyPathFor(slug, generation);
     const copy = this.buildCopyExclusive(real, copyRoot);
     try {
       const workspace = this.store.transaction(() => {
@@ -281,9 +291,9 @@ export class WorkspaceManager {
     }
   }
 
-  private sourceRoot(root: string): string {
+  private sourceRoot(root: string, allowPrivateTempProject = false): string {
     const copyRoots = this.store.workspaces.list().flatMap(({ copyRoot }) => copyRoot === null ? [] : [copyRoot]);
-    return validatedSourceRoot(root, [this.paths.dataRoot, this.paths.workspacesDir, ...copyRoots]);
+    return validatedSourceRoot(root, [this.paths.dataRoot, this.paths.workspacesDir, ...copyRoots], allowPrivateTempProject);
   }
 
   private copyPathFor(slug: string, generation: number): string {

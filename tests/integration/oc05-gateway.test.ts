@@ -119,6 +119,9 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
       assert.equal(inputSchema["additionalProperties"], false, "strict schema 必须拒绝未知字段");
       assert.ok(typeof inputSchema["properties"] === "object");
       assert.ok(inputSchema["required"] === undefined || Array.isArray(inputSchema["required"]));
+      if (tool.name === "agent_start") {
+        assert.deepEqual(inputSchema["oneOf"], [{ required: ["workspaceId"] }, { required: ["workspacePath"] }]);
+      }
     }
   });
 
@@ -130,7 +133,7 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
     const caps = await callTool(gateway, "agent_capabilities", {});
     assert.notEqual(caps.isError, true);
     const payload = caps.structuredContent as Record<string, unknown>;
-    assert.equal(payload["contractVersion"], "10");
+    assert.equal(payload["contractVersion"], "11");
     assert.equal(payload["editEnabled"], false);
     assert.equal(payload["controlChannelIsolation"], "unverified");
     // OC-10：执行能力按后端声明，默认全关（结构就位 ≠ 已开放）。
@@ -274,7 +277,7 @@ test("OC-05 MCP gateway 全生命周期（发现/受理/等待/结果/工件/幂
     const snapshot = get.structuredContent as Record<string, unknown>;
     assert.equal(snapshot["state"], "completed");
     assert.equal(snapshot["resultReady"], true);
-    assert.equal(snapshot["contractVersion"], "10");
+    assert.equal(snapshot["contractVersion"], "11");
     assert.equal(Number(snapshot["revision"]) > 0, true);
 
     // events 分页

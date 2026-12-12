@@ -573,6 +573,42 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    version: 11,
+    name: "operator_authorized_workspace_paths",
+    statements: [
+      `CREATE TABLE workspace_path_authorizations (
+        authorization_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(workspace_id),
+        canonical_root TEXT NOT NULL,
+        source_identity TEXT NOT NULL,
+        authorized_at TEXT NOT NULL,
+        revoked_at TEXT
+      )`,
+      `CREATE UNIQUE INDEX ux_workspace_path_active_root
+        ON workspace_path_authorizations(canonical_root) WHERE revoked_at IS NULL`,
+      `CREATE UNIQUE INDEX ux_workspace_path_active_identity
+        ON workspace_path_authorizations(source_identity) WHERE revoked_at IS NULL`,
+      `CREATE TABLE workspace_path_snapshots (
+        workspace_id TEXT NOT NULL REFERENCES workspace_path_authorizations(workspace_id),
+        generation INTEGER NOT NULL,
+        source_digest TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, generation),
+        FOREIGN KEY (workspace_id, generation) REFERENCES workspace_write_generations(workspace_id, generation)
+      )`,
+      `CREATE TABLE workspace_path_dispositions (
+        workspace_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        inventory_digest TEXT NOT NULL,
+        artifact_inventory TEXT NOT NULL,
+        disposition TEXT NOT NULL CHECK (disposition IN ('delivered','abandoned')),
+        recorded_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, generation, inventory_digest),
+        FOREIGN KEY (workspace_id, generation) REFERENCES workspace_path_snapshots(workspace_id, generation)
+      )`,
+    ],
+  },
 ];
 export const CURRENT_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
 

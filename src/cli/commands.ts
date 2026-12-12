@@ -21,7 +21,7 @@ import {
 } from "../contracts/version.ts";
 import { isId, newId } from "../contracts/ids.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
-import { automaticOperationsInput, TOOL_MANIFEST, registrableTools, type AutomaticOperations } from "../contracts/tools.ts";
+import { automaticOperationsInput, TOOL_MANIFEST, registrableTools, workspacePathInput, type AutomaticOperations } from "../contracts/tools.ts";
 import { defaultDataRoot, resolveDataPaths } from "../core/paths.ts";
 import { applyTurnOutcome } from "../core/apply-outcome.ts";
 import { checkedDirectoryIdentity } from "../core/checked-file.ts";
@@ -34,6 +34,7 @@ import { ipcCall } from "../daemon/ipc.ts";
 import { readVerifiedArtifactText, type WorkspacePatchHandoffTarget } from "../daemon/artifacts.ts";
 import { resolveDaemonPaths } from "../daemon/layout.ts";
 import { InstanceLock, processIdentity } from "../daemon/lock.ts";
+import { WORKSPACE_AUTHORIZATION_ID_RE } from "../daemon/protocol.ts";
 import { IMPLEMENTED_TOOLS } from "../transport/handlers.ts";
 import { runConfigCommand, runManagementCommand } from "./manage.ts";
 import { runApprovalRulesCommand } from "./approval-rules.ts";
@@ -561,6 +562,57 @@ async function commandDaemon(positional: readonly string[], flags: ParsedArgs["f
   throw new UsageError("用法: zbridge daemon <start|serve|stop|status> …");
 }
 
+async function commandWorkspace(positional: readonly string[], flags: ParsedArgs["flags"]): Promise<CommandResult> {
+  const usage = "用法为 zbridge workspace path authorize|list|revoke|disposition …";
+  const [, group, action, id] = positional;
+  if (group !== "path" || positional.length !== (action === "revoke" || action === "disposition" ? 4 : 3)) {
+    throw new UsageError(usage);
+  }
+
+  let payload: Record<string, unknown>;
+  switch (action) {
+    case "authorize": {
+      assertKnownFlags(flags, ["data-dir", "path"]);
+      const workspacePath = requireString(flags, "path");
+      if (!workspacePathInput.safeParse(workspacePath).success) {
+        throw new UsageError("--path 必须是完整的绝对目录路径");
+      }
+      payload = { workspacePath };
+      break;
+    }
+    case "list":
+      assertKnownFlags(flags, ["data-dir"]);
+      payload = {};
+      break;
+    case "revoke":
+      assertKnownFlags(flags, ["data-dir"]);
+      if (id === undefined || !WORKSPACE_AUTHORIZATION_ID_RE.test(id)) {
+        throw new UsageError("revoke 需要有效的路径授权 ID");
+      }
+      payload = { authorizationId: id };
+      break;
+    case "disposition": {
+      assertKnownFlags(flags, ["data-dir", "generation", "disposition"]);
+      if (!isId("workspace", id)) throw new UsageError("disposition 需要有效的工作区 ID");
+      const generation = optionalInt(flags, "generation");
+      if (generation === undefined || !Number.isSafeInteger(generation) || generation < 1) {
+        throw new UsageError("--generation 必须是正整数");
+      }
+      const disposition = requireString(flags, "disposition");
+      if (disposition !== "delivered" && disposition !== "abandoned") {
+        throw new UsageError("--disposition 只支持 delivered|abandoned");
+      }
+      payload = { workspaceId: id, generation, disposition };
+      break;
+    }
+    default:
+      throw new UsageError(usage);
+  }
+
+  const result = await ipcCall(daemonPaths(flags).operatorSocket, "workspace.path." + action, payload, { timeoutMs: 30_000 });
+  return { exitCode: EXIT.ok, output: JSON.stringify(result, null, 2) };
+}
+
 async function commandOperator(positional: readonly string[], flags: ParsedArgs["flags"]): Promise<CommandResult> {
   const sub = positional[1];
   const paths = daemonPaths(flags);
@@ -1038,12 +1090,14 @@ export async function runCommand(positional: readonly string[], flags: ParsedArg
       return commandDaemon(positional, flags);
     case "operator":
       return commandOperator(positional, flags);
+    case "workspace":
+      return commandWorkspace(positional, flags);
     case "run":
       return commandRun(positional, flags);
     case "mcp":
       return commandMcp(positional, flags);
     case undefined:
-      throw new UsageError("缺少命令；可用: version | doctor | config | tools | fake | daemon | operator | run | mcp");
+      throw new UsageError("缺少命令；可用: version | doctor | config | tools | fake | daemon | operator | workspace | run | mcp");
     default:
       throw new UsageError(`未知命令 ${command}`);
   }

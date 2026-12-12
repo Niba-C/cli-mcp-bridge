@@ -48,6 +48,12 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
            [--opencode <abs>]               前台运行 daemon（内部/调试入口）
   daemon stop --data-dir <d>                通过 operator 通道关停 daemon
   daemon status --data-dir <d> [--json]     查询 daemon 状态
+  workspace path authorize --path <绝对项目目录> --data-dir <d> [--json]
+                                            经本机操作员授权只读项目
+  workspace path list --data-dir <d> [--json]
+  workspace path revoke <授权 ID> --data-dir <d> [--json]
+  workspace path disposition <工作区 ID> --generation <n>
+           --disposition delivered|abandoned --data-dir <d> [--json]
   operator qualify-opencode-native --data-dir <d>  在隔离环境验收本 daemon 的实际 OpenCode CLI
   operator qualify-codebuddy-native --mode write|edit|both --data-dir <d>  隔离验收实际 CodeBuddy CLI/SDK
   operator reconcile-workspace --workspace-id <id> --generation <n>

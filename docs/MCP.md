@@ -43,7 +43,13 @@
 
 同一 `clientRequestId` 和相同参数重试返回原任务与期限，改参数会冲突。受理响应超时或断连时，用原请求重试。同一会话忙碌时可用 `agent_steer` 处理当前轮次。
 
-契约 v10 使用一次 IPC 受理 `agent_start`。收到 `BACKEND_PROTOCOL_MISMATCH` 且原因为 `daemon_contract_upgrade_required` 时，加载同版本的后台和 MCP gateway。升级后，旧回执仍可用原请求重放。终端 CLI 继续支持按工作区 slug 提交。
+## 路径工作区与兼容
+
+使用已有的 `workspaceId`，或传入当前项目的绝对 `workspacePath`，每次选其一。路径须先经 [本机操作员授权](USAGE.md#按项目路径登记只读工作区)。后台保存授权的规范路径和目录身份，首次受理时才建立只读副本。获取不到可靠当前路径时，通过 `workspace_list` 选已授权的 ID，或请本机操作员选定项目目录并提供授权返回的 ID。即使宿主为 MCP 进程设置了 cwd，客户端也应显式提交工作区选择。
+
+契约 v11 增加路径受理，沿用原有 ID 调用。`agent_capabilities.workspaceSelection` 提供路径能力与 daemon 契约版本。新版 daemon 仍接受 v10 gateway 的 ID 受理与原回执重放。收到 `daemon_contract_upgrade_required` 时，更新 daemon 并重载宿主 MCP 入口。`serviceEpoch` 取自当前能力查询；同参数回执重放保留首次任务的代际和期限。路径授权撤销后，既有会话和回执也受当前授权约束。
+
+路径工作区须启用本机 Seatbelt。后台按代际固定源清单和副本，源变化后用新会话发起刷新。上一代若有任务在排队、执行或收尾，或者存在未核对写入、待交付工件，后台会返回具体阻断原因。配套的操作员命令见 [使用文档](USAGE.md#按项目路径登记只读工作区)。
 
 ## 等待与分页
 

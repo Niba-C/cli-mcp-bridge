@@ -4,10 +4,8 @@
  * 规则（任务卡 §2–§8）：
  * - 全部数据/变更操作经 daemon 的普通 client IPC 完成；gateway 不打开数据库、
  *   不启动 worker、不连 operator socket；
- * - 主体与允许工作区来自 daemon 服务端上下文，工具参数里没有 principal/path/
- *   env/url 的容身之处（strict schema + 危险字段扫描在 contracts 层）；
- *   唯一例外是 agent_start.model：只接受配置允许列表内的 providerID/modelID，
- *   由 daemon 受理路径校验（OC-08）；
+ * - 主体与允许工作区来自 daemon 服务端上下文。agent_start 的 model 和
+ *   workspacePath 仅用于在 daemon 的允许列表和本机授权中查找。
  * - profile、工件访问和后端交互由 daemon 按会话与工作区裁决。
  *   timeoutMs 仍使用服务端配置；
  * - 查询类工具不会触发任何 worker 启动或模型调用。
@@ -31,6 +29,7 @@ import {
   agentWaitInput,
   artifactReadInput,
   TOOL_MANIFEST,
+  WORKSPACE_PATH_FALLBACK,
   workspaceListInput,
 } from "../contracts/tools.ts";
 import { sliceByCodePoints, RESULT_PAGE_MAX_CHARS } from "../contracts/paging.ts";
@@ -155,6 +154,11 @@ export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCa
     tools: TOOL_MANIFEST.map((tool) => ({ name: tool.name, summary: tool.summary, annotations: tool.annotations })),
     limits: status.limits,
     supportedProfiles: status.supportedProfiles ?? execution.profiles,
+    workspaceSelection: {
+      daemonContractVersion: status.contractVersion ?? null,
+      pathSupported: status.contractVersion === CONTRACT_VERSION,
+      missingPathFallback: WORKSPACE_PATH_FALLBACK,
+    },
     // OC-09：默认后端与稳定排序的后端表；均为本进程已加载快照，不启动探针。
     // 旧 daemon 没有这些字段：如实返回 null，不把混跑当成新能力。
     defaultBackend: status.defaultBackend ?? null,
@@ -216,7 +220,7 @@ export async function handleAgentCapabilities(_args: Args<z.infer<typeof agentCa
       "经 MCP 批准或应用补丁（批准只在本地 operator 通道；agent_get 只返回提议摘要，不回传补丁正文）",
       "通过 contextArtifactIds 附加本主体不可读取的工件或非文本工件",
       "timeoutMs 非默认值（run 期限在首次受理时按服务端配置固定）",
-      "任意 path/URL/凭据参数（strict schema 拒绝；模型只能经 agent_start.model 从配置允许列表选择，不接受 URL/密钥/额外供应商参数）",
+      "任意路径、URL 或凭据参数。agent_start.workspacePath 须获本机操作员授权，model 须在服务端允许列表内。",
       "operator 审批/解除阻塞入口（不注册为 MCP 工具）",
     ],
   };
@@ -396,7 +400,7 @@ export async function handleArtifactRead(args: Args<z.infer<typeof artifactReadI
 export async function handleAgentStart(args: Args<z.infer<typeof agentStartInput>>, client: DaemonClient): Promise<ToolOutcome> {
   try {
     const outcome = await client.call<Record<string, unknown>>(
-      "run.startByWorkspaceId",
+      args.workspacePath === undefined ? "run.startByWorkspaceId" : "run.startByWorkspacePath",
       { ...args, contractVersion: CONTRACT_VERSION },
       { timeoutMs: 30_000 },
     );
@@ -409,6 +413,11 @@ export async function handleAgentStart(args: Args<z.infer<typeof agentStartInput
     }
     return ok(outcome);
   } catch (error) {
+    if (error instanceof ZBridgeError && error.code === "BACKEND_PROTOCOL_MISMATCH" &&
+        error.details?.["reason"] === "daemon_contract_upgrade_required") {
+      const version = error.details["daemonContractVersion"];
+      throw daemonContractMismatch(typeof version === "string" ? version : null, CONTRACT_VERSION);
+    }
     // 旧 daemon 在 allowlist 或 schema 阶段拒绝新 kind。只读确认版本，不重发任务。
     if (error instanceof ZBridgeError && (error.code === "UNAUTHORIZED" || error.code === "INVALID_ARGUMENT")) {
       const status = await client.call<Pick<DaemonStatus, "contractVersion"> | null>("ping", {}).catch(() => null);

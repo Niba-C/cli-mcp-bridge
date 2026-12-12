@@ -79,8 +79,8 @@ export class WorkspaceWriteLedger {
   }
 
   /** Called for a newly built copy before any runtime can use it. */
-  initializeGeneration(workspace: Workspace): void {
-    this.createGeneration(workspace, "new_copy");
+  initializeGeneration(workspace: Workspace, sourceSnapshot?: WorkspaceWriteManifest): void {
+    this.createGeneration(workspace, "new_copy", sourceSnapshot);
   }
 
   /** Local operator path, after confirming all old workers for this copy are stopped. */
@@ -88,7 +88,8 @@ export class WorkspaceWriteLedger {
     this.createGeneration(workspace, "verified_legacy");
   }
 
-  private createGeneration(workspace: Workspace, kind: "new_copy" | "verified_legacy"): void {
+  private createGeneration(workspace: Workspace, kind: "new_copy" | "verified_legacy",
+    sourceSnapshot?: WorkspaceWriteManifest): void {
     this.store.transaction(() => {
       const repo = this.store.workspaceWrites;
       this.requireCurrentWorkspace(workspace);
@@ -102,6 +103,12 @@ export class WorkspaceWriteLedger {
         copyRoot = canonicalCopyRoot(workspace.copyRoot);
         sourceIdentity = checkedDirectoryIdentity(workspace.canonicalRoot);
         manifest = scanWorkspaceManifest(copyRoot);
+        if (sourceSnapshot !== undefined) {
+          const currentSource = scanWorkspaceManifest(workspace.canonicalRoot, "source");
+          if (!manifestEquals(sourceSnapshot, currentSource) || !contentMirror(currentSource, manifest)) {
+            throw unavailable("workspace_source_changed_during_copy");
+          }
+        }
         if (kind === "verified_legacy") {
           const source = scanWorkspaceManifest(workspace.canonicalRoot, "source");
           if (source.rootIdentity !== sourceIdentity || !contentMirror(source, manifest)) throw unavailable("legacy_copy_differs");
@@ -123,6 +130,11 @@ export class WorkspaceWriteLedger {
   assertReady(workspace: Workspace): void {
     const issue = this.usabilityIssue(workspace);
     if (issue !== null) throw unavailable(issue);
+  }
+
+  verifyCurrent(workspace: Workspace): void {
+    const current = this.store.transaction(() => this.currentGeneration(workspace));
+    if (!current.ok) throw unavailable(current.reason);
   }
 
   beginRun(runId: RunId): void {

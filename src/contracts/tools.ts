@@ -7,10 +7,8 @@
  * 2. 能力没实现就不注册工具（技术规格 §9）。`registrableTools()` 只放行
  *    stage=v0.1 且被显式标记为已实现的工具，OC-01 阶段这份集合是空的。
  *
- * OC-08 例外说明：`agent_start.model` 是唯一撞上危险字段黑名单（"model"）的
- * 合法顶层字段。它只接受 `providerID/modelID` 字符串，值在服务端与本地配置的
- * 允许列表精确比对（PROFILE_NOT_ALLOWED），不携带 URL、凭据或供应商参数；
- * 黑名单里的 "model" 对其它工具与所有嵌套位置仍然生效。
+ * `agent_start` 的顶层 `model` 与 `workspacePath` 只用于查找 daemon 中的模型
+ * 和本机 operator 授权。其它工具和嵌套位置继续应用危险字段黑名单。
  */
 import { z } from "zod";
 import { COMMAND_PREVIEW_ID, temporaryCommandSchema } from "./controlled-command.ts";
@@ -61,6 +59,7 @@ export const FORBIDDEN_INPUT_KEYS = [
   "directory",
   "root",
   "workspaceroot",
+  "workspacepath",
   "provider",
   "providerkey",
   "providerid",
@@ -98,7 +97,7 @@ export interface ForbiddenKeyHit {
 
 /** 递归扫描（含嵌套对象与数组），深度上限 6，超出即视为可疑并报告。
  * exemptTopLevel 仅在顶层（path 为 "$.<key>"）生效：这些键由该工具的 schema
- * 显式声明并校验类型（目前只有 agent_start.model），嵌套位置仍按黑名单拒绝。 */
+ * 显式声明并校验类型，嵌套位置仍按黑名单拒绝。 */
 export function findForbiddenKey(
   value: unknown,
   path = "$",
@@ -129,8 +128,7 @@ const EMPTY_EXEMPT: ReadonlySet<string> = new Set<string>();
 /**
  * strict 对象 + 危险字段扫描。所有工具输入都必须经它构造。
  * exemptTopLevel：撞上黑名单但被该工具 schema 显式声明为合法的顶层字段
- * （OC-08 的 agent_start.model）。豁免只作用于顶层键名；其它工具、嵌套对象
- * 与数组里的同名字段仍被拒绝，字段值的形状由 zod schema 严格校验。
+ * 豁免只作用于顶层键名。其它工具、嵌套对象与数组里的同名字段仍被拒绝。
  */
 function toolObject<T extends z.ZodRawShape>(
   shape: T,
@@ -202,26 +200,47 @@ export type AutomaticOperations = z.infer<typeof automaticOperationsInput>;
 
 export const contextArtifactIdsInput = z.array(artifactIdSchema).max(32);
 
-export const agentStartInput = toolObject(
-  {
-    workspaceId: workspaceIdSchema,
-    prompt: z.string().min(1).max(PROMPT_MAX_CHARS),
-    clientRequestId: clientRequestIdSchema,
-    serviceEpoch: serviceEpochSchema,
-    sessionId: sessionIdSchema.optional(),
-    profile: profileSchema.optional(),
-    /**
-     * OC-09：目标后端。新会话省略时取配置 defaultBackend；已有会话省略时
-     * 继承会话持久化的 backendId，显式指定不同后端返回 backend_session_mismatch。
-     */
-    backend: z.enum(["opencode", "codebuddy", "qoder"]).optional(),
-    model: modelRefSchema.optional(),
-    automaticOperations: automaticOperationsInput.optional(),
-    contextArtifactIds: contextArtifactIdsInput.optional().describe("显式附给 OpenCode 或 CodeBuddy 的已登记文本工件"),
-    timeoutMs: z.number().int().min(1000).max(3_600_000).optional(),
-  },
+export const WORKSPACE_PATH_FALLBACK = "宿主未提供可靠的工作区绝对路径。请从 workspace_list 选择已有 workspaceId，或请本机操作员选择并授权目录。";
+
+export const workspacePathInput = z.string().max(4096)
+  .regex(/^\//, "workspacePath 必须是本机绝对目录路径。请使用已有 workspaceId 或请本机操作员选择目录。")
+  .refine((value) => !/[\0\r\n]/.test(value), "workspacePath 不能包含控制字符")
+  .describe("本机操作员已明确授权的项目绝对路径。与 workspaceId 二选一。");
+
+const agentStartFields = {
+  prompt: z.string().min(1).max(PROMPT_MAX_CHARS),
+  clientRequestId: clientRequestIdSchema,
+  serviceEpoch: serviceEpochSchema,
+  sessionId: sessionIdSchema.optional(),
+  profile: profileSchema.optional(),
+  /** 新会话用显式后端或配置默认值，续接绑定会话已持久化的后端。 */
+  backend: z.enum(["opencode", "codebuddy", "qoder"]).optional(),
+  model: modelRefSchema.optional(),
+  automaticOperations: automaticOperationsInput.optional(),
+  contextArtifactIds: contextArtifactIdsInput.optional().describe("显式附给 OpenCode 或 CodeBuddy 的已登记文本工件"),
+  timeoutMs: z.number().int().min(1000).max(3_600_000).optional(),
+};
+
+export const agentStartByWorkspaceIdInput = toolObject(
+  { workspaceId: workspaceIdSchema, ...agentStartFields },
   { exemptTopLevel: ["model"] },
 );
+
+export const agentStartByWorkspacePathInput = toolObject(
+  { workspacePath: workspacePathInput, ...agentStartFields },
+  { exemptTopLevel: ["model", "workspacePath"] },
+);
+
+export const agentStartInput = toolObject(
+  { workspaceId: workspaceIdSchema.optional(), workspacePath: workspacePathInput.optional(), ...agentStartFields },
+  { exemptTopLevel: ["model", "workspacePath"] },
+).superRefine(({ workspaceId, workspacePath }, ctx) => {
+  if (workspaceId === undefined && workspacePath === undefined) {
+    ctx.addIssue({ code: "custom", message: WORKSPACE_PATH_FALLBACK });
+  } else if (workspaceId !== undefined && workspacePath !== undefined) {
+    ctx.addIssue({ code: "custom", message: "workspaceId 与 workspacePath 必须二选一" });
+  }
+}).meta({ oneOf: [{ required: ["workspaceId"] }, { required: ["workspacePath"] }] });
 
 export const agentGetInput = toolObject({ runId: runIdSchema });
 
@@ -358,7 +377,7 @@ export const TOOL_MANIFEST: readonly ToolDefinition[] = [
     implementedIn: "OC-05",
     annotations: mutating(true, true),
     schema: agentStartInput,
-    summary: "受理一次执行并快速返回 runId；不等待任务完成；model 可从配置允许列表选择（OC-08）",
+    summary: "按已有 workspaceId 或经本机授权的 workspacePath 受理执行，快速返回 runId。两个选择字段须二选一。",
   },
   {
     name: "agent_get",

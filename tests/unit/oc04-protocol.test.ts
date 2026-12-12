@@ -75,7 +75,7 @@ test("run.startByWorkspaceId 复用 MCP 参数校验并要求显式版本和代�
   // 版本差异在 daemon 受理前返回协议错误，帧校验仅要求版本字段有值。
   assert.equal(validatePayload(kind, { ...start, contractVersion: "9" })["contractVersion"], "9");
   for (const change of [
-    { workspaceId: undefined }, { workspaceId: "main" }, { workspaceSlug: "main" },
+    { workspaceId: undefined }, { workspaceId: "main" }, { workspaceSlug: "main" }, { workspacePath: "/tmp/stage3-synthetic" },
     { contractVersion: undefined }, { contractVersion: 10 }, { serviceEpoch: undefined },
     { timeoutMs: 0 }, { waitMs: 0 }, { principalId: "prn_fake" },
     { automaticOperations: { patch: true, cwd: "/tmp" } },
@@ -83,6 +83,33 @@ test("run.startByWorkspaceId 复用 MCP 参数校验并要求显式版本和代�
     assert.throws(() => validatePayload(kind, { ...start, ...change }), { code: "INVALID_ARGUMENT" });
   }
   assert.throws(() => validatePayload("run.start", start), { code: "INVALID_ARGUMENT" });
+});
+
+test("IPC 路径受理与本机 operator 的授权分属不同通道", () => {
+  const workspacePath = "/tmp/stage3-synthetic/project-a";
+  const start = { workspacePath, prompt: "hi", clientRequestId: "run-start-by-path", serviceEpoch: 4, contractVersion: "11" };
+  const kind = "run.startByWorkspacePath";
+  assert.equal(isClientKind(kind), true);
+  assert.equal(isOperatorKind(kind), false);
+  assert.deepEqual(validatePayload(kind, start), start);
+  for (const change of [{ workspacePath: undefined }, { workspacePath: "relative" },
+    { workspaceId: "ws_11111111-1111-4111-8111-111111111111" }, { contractVersion: undefined }, { cwd: workspacePath }]) {
+    assert.throws(() => validatePayload(kind, { ...start, ...change }), { code: "INVALID_ARGUMENT" });
+  }
+  const operator = {
+    "workspace.path.authorize": { workspacePath },
+    "workspace.path.list": {},
+    "workspace.path.revoke": { authorizationId: "wa_11111111-1111-4111-8111-111111111111" },
+    "workspace.path.disposition": {
+      workspaceId: "ws_11111111-1111-4111-8111-111111111111", generation: 1, disposition: "abandoned",
+    },
+  };
+  for (const [operation, payload] of Object.entries(operator)) {
+    assert.equal(isClientKind(operation), false);
+    assert.equal(isOperatorKind(operation), true);
+    assert.deepEqual(validatePayload(operation, payload), payload);
+    assert.throws(() => validatePayload(operation, { ...payload, root: workspacePath }), { code: "INVALID_ARGUMENT" });
+  }
 });
 
 test("IPC 保留显式 profile，run.start 省略 profile 时交由会话继承", () => {

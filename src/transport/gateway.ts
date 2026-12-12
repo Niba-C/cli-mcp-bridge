@@ -151,6 +151,7 @@ export async function runStdioGateway(options: {
     instructions:
       "CLI MCP Bridge：通过本地 daemon 受理 review 任务、观察进度并读取结果与工件。" +
       "查询不触发模型执行。选用 profile 前查看 agent_capabilities.backends[].workspaces[]。" +
+      "agent_start 使用已有 workspaceId 或获本机授权的绝对 workspacePath。宿主未提供可靠路径时请使用已有 ID，或请本机操作员选择目录。" +
       "OpenCode 和 CodeBuddy 支持附加文本工件、追加指令和转交用户回答。timeoutMs 沿用服务端设置。" +
       "模型使用所选后端的 models.allowed；已有会话省略 model 时沿用会话选择。",
   });

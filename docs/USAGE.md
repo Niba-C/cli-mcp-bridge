@@ -71,6 +71,36 @@ cli-mcp-bridge stop --data-dir /absolute/private/data
 
 `BACKEND_PROTOCOL_MISMATCH` 通常需要检查 CLI 锁定版本；不要直接修改版本常量跳过兼容性核对。`STOP_UNCONFIRMED` 或 `unknown` 表示不能确认执行结果，需先核对本机进程和任务，不应重复提交同一操作。
 
+## 按项目路径登记只读工作区
+
+在本机确认当前项目的准确目录后，用操作员通道授权该目录。选择当前本机用户拥有的单个项目根目录。支持用户主目录下的具体项目和系统临时目录里的独立项目。后台拒绝宽泛目录、敏感目录、项目目录的符号链接别名，以及与桥接状态或其他授权重叠的目录。daemon 保存目录的规范绝对路径和文件系统身份。
+
+```sh
+cli-mcp-bridge workspace path authorize --path /absolute/projects/example \
+  --data-dir /absolute/private/data --json
+cli-mcp-bridge workspace path list --data-dir /absolute/private/data --json
+```
+
+授权返回 `authorizationId`、`workspaceId` 和代际，默认执行模式为只读 `review`。目录绝对路径保存在本机，授权和列表输出用 ID 标识。第一个通过受理检查的任务才会建立隔离副本。执行路径工作区需要 macOS Seatbelt，并启用 daemon 的隔离配置。
+
+支持项目路径的宿主调用 `agent_start` 时传入当前项目的绝对 `workspacePath`。切换项目后以新项目路径创建会话，续接使用原会话绑定的工作区和代际。宿主取不到可靠路径时，使用已有的 `workspaceId`，或由本机操作员选定准确目录、完成授权，再使用返回的 ID。同一请求只能选路径或 ID。升级契约后重载宿主的 MCP 入口以获取最新工具定义。
+
+副本按源清单和文件哈希核对，覆盖未提交改动和可纳入的未跟踪文件。源发生变化时，后台只在工作区空闲、写入结果可核对且工件已处理的情况下刷新到新代际。存在待交付工件时先核对交付结果，再记录该代际的交付或放弃决定。这个操作只登记决定，副本和代际证据均保留。
+
+```sh
+cli-mcp-bridge workspace path disposition WORKSPACE_ID --generation GENERATION \
+  --disposition delivered --data-dir /absolute/private/data --json
+```
+
+确认不再交付时，将 `delivered` 改为 `abandoned`。撤销项目路径授权使用 `authorizationId`，撤权在重启后仍生效，也覆盖旧会话、受理回执、排队任务和待审批项。
+
+```sh
+cli-mcp-bridge workspace path revoke AUTHORIZATION_ID \
+  --data-dir /absolute/private/data --json
+```
+
+这组路径授权通过本机 CLI 管理。`sandbox_auto` 保持关闭，旧代际副本保留供核对。
+
 ## 审批与隔离编辑
 
 在管理面板的「审批」或本机终端查看并处理待批项。
