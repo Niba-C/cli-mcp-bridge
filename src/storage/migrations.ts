@@ -609,6 +609,13 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    version: 12,
+    name: "explicit_workspace_path_edit_backend",
+    statements: [
+      "ALTER TABLE workspace_path_authorizations ADD COLUMN edit_backend TEXT CHECK (edit_backend IN ('opencode','codebuddy'))",
+    ],
+  },
 ];
 export const CURRENT_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
 

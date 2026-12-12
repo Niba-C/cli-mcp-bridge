@@ -40,6 +40,8 @@ test("workspace path CLI sends the four operator requests with explicit selector
   const created = await command(["authorize", "--path", workspacePath]);
   assert.equal(created.exitCode, 0);
   assert.deepEqual(JSON.parse(created.output), grant);
+  assert.equal((await command(["authorize", "--path", workspacePath, "--edit-backend", "codebuddy"])).exitCode, 0);
+  await assert.rejects(command(["authorize", "--path", workspacePath, "--edit-backend", "qoder"]), UsageError);
   assert.deepEqual(JSON.parse((await command(["list"])).output), { authorizations: [grant] });
   assert.equal((await command(["disposition", workspaceId, "--generation", "1", "--disposition", "abandoned"])).exitCode, 0);
   assert.equal((await command(["revoke", authorizationId])).exitCode, 0);
@@ -53,6 +55,7 @@ test("workspace path CLI sends the four operator requests with explicit selector
   );
   assert.deepEqual(requests, [
     ["workspace.path.authorize", { workspacePath }],
+    ["workspace.path.authorize", { workspacePath, editBackend: "codebuddy" }],
     ["workspace.path.list", {}],
     ["workspace.path.disposition", { workspaceId, generation: 1, disposition: "abandoned" }],
     ["workspace.path.revoke", { authorizationId }],

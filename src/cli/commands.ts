@@ -24,8 +24,8 @@ import { ZBridgeError } from "../contracts/errors.ts";
 import { automaticOperationsInput, TOOL_MANIFEST, registrableTools, workspacePathInput, type AutomaticOperations } from "../contracts/tools.ts";
 import { defaultDataRoot, resolveDataPaths } from "../core/paths.ts";
 import { applyTurnOutcome } from "../core/apply-outcome.ts";
-import { checkedDirectoryIdentity } from "../core/checked-file.ts";
-import { applyPatch, resolveWorkspaceRoot, sha256OfText } from "../core/patch-apply.ts";
+import { checkedDirectoryIdentity, checkedOwnedDirectoryIdentity } from "../core/checked-file.ts";
+import { applyPatch, currentFileSha256, resolveWorkspaceRoot, sha256OfText } from "../core/patch-apply.ts";
 import { planWorkspacePatch, sameWorkspacePatchTargets } from "../core/workspace-patch.ts";
 import { FakeBackend } from "../backend/fake/index.ts";
 import { scenarioNames } from "../backend/fake/scenarios.ts";
@@ -572,12 +572,16 @@ async function commandWorkspace(positional: readonly string[], flags: ParsedArgs
   let payload: Record<string, unknown>;
   switch (action) {
     case "authorize": {
-      assertKnownFlags(flags, ["data-dir", "path"]);
+      assertKnownFlags(flags, ["data-dir", "path", "edit-backend"]);
       const workspacePath = requireString(flags, "path");
       if (!workspacePathInput.safeParse(workspacePath).success) {
         throw new UsageError("--path 必须是完整的绝对目录路径");
       }
-      payload = { workspacePath };
+      const editBackend = flags["edit-backend"] === undefined ? undefined : requireString(flags, "edit-backend");
+      if (editBackend !== undefined && editBackend !== "opencode" && editBackend !== "codebuddy") {
+        throw new UsageError("--edit-backend 只支持 opencode 或 codebuddy");
+      }
+      payload = { workspacePath, ...(editBackend === undefined ? {} : { editBackend }) };
       break;
     }
     case "list":
@@ -973,7 +977,7 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     return emitJson(flags, result, JSON.stringify(result, null, 2));
   }
   if (sub === "apply") {
-    assertKnownFlags(flags, ["data-dir", "artifact-id", "sha256", "check"]);
+    assertKnownFlags(flags, ["data-dir", "artifact-id", "sha256", "check", "confirm-source-write"]);
     if (positional.length !== 2) throw new UsageError("run apply 不接受额外位置参数");
     const artifactId = requireString(flags, "artifact-id");
     const sha256 = requireString(flags, "sha256");
@@ -999,6 +1003,14 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     }
     const text = readVerifiedArtifactText(paths.artifactsDir, handoff.artifact);
     const check = flags["check"] === true;
+    if (handoff.requiresSourceWriteConfirmation === true) {
+      if (typeof handoff.pathSourceIdentity !== "string" || typeof handoff.pathAuthorizationId !== "string") {
+        throw new ZBridgeError("BACKEND_PROTOCOL_MISMATCH", "operator 未返回完整的路径授权证据");
+      }
+      if (!check && flags["confirm-source-write"] !== true) {
+        throw new UsageError("路径工作区的源回写需要 --confirm-source-write");
+      }
+    }
     const lock = check ? null : new InstanceLock(join(paths.daemonDir, "source-apply-" + sha256OfText(root).slice(7) + ".lock"));
     try {
       lock?.acquire();
@@ -1032,10 +1044,23 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
           current.workspaceRoot !== root || current.sourceIdentity !== handoff.sourceIdentity ||
           current.artifact.sha256 !== sha256 || current.artifact.artifactId !== artifactId ||
           current.runId !== handoff.runId || !sameWorkspacePatchTargets(current.files, handoff.files) ||
-          checkedDirectoryIdentity(root) !== handoff.sourceIdentity) {
+          current.requiresSourceWriteConfirmation !== handoff.requiresSourceWriteConfirmation ||
+          current.pathAuthorizationId !== handoff.pathAuthorizationId || current.pathSourceIdentity !== handoff.pathSourceIdentity ||
+          checkedDirectoryIdentity(root) !== handoff.sourceIdentity ||
+          (handoff.pathSourceIdentity !== undefined && checkedOwnedDirectoryIdentity(root) !== handoff.pathSourceIdentity)) {
         throw new ZBridgeError("POLICY_REVOKED", "源目录、代际或工件证据在应用前发生变化");
       }
-      const outcome = applyPatch(plan, { sourceHandoff: true });
+      let outcome = applyPatch(plan, { sourceHandoff: true });
+      if (outcome.state === "applied" && handoff.requiresSourceWriteConfirmation === true) {
+        let confirmed = false;
+        try {
+          confirmed = checkedOwnedDirectoryIdentity(root) === handoff.pathSourceIdentity &&
+            handoff.files.every(({ path, after }) => currentFileSha256(root, path) === after);
+        } catch {
+          // Report a possible write with unverifiable bytes as unknown.
+        }
+        if (!confirmed) outcome = { ...outcome, state: "unknown", detail: "无法确认源文件回写后的实际字节" };
+      }
       const result = emitJson(flags, { ...reviewed, ...outcome }, [
         outcome.detail,
         ...outcome.written.map((path) => "已写入 " + path),

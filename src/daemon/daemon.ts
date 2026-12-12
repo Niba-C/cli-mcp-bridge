@@ -102,7 +102,7 @@ import {
 } from "./workspacemgr.ts";
 import { WorkspaceWriteLedger } from "./workspace-write-ledger.ts";
 import { WorkspacePathRegistry, workspacePathUnavailable } from "./workspace-path.ts";
-import type { WorkspaceDisposition } from "../storage/repositories/workspace-path.ts";
+import type { WorkspaceDisposition, WorkspacePathEditBackend } from "../storage/repositories/workspace-path.ts";
 
 export interface DaemonOptions {
   readonly dataRoot: string;
@@ -946,7 +946,7 @@ export class Daemon {
           const workspace = store.workspaces.require(session.workspaceId);
           const managedPath = store.workspacePaths.forWorkspace(workspace.workspaceId) !== null;
           const controlledPatch = !managedPath && session.profile === "review" && codebuddyControlledPatchEnabled(entry);
-          const workspaceConfig = this.options.config.workspaces.find((item) => item.id === workspace.name);
+          const workspaceConfig = this.workspaceConfig(workspace);
           const nativeMode = session.profile === "edit" ? this.codebuddyWorkspaceNativeMode(workspaceConfig) : null;
           if (session.profile === "edit" && nativeMode === null) throw this.codebuddyNativeUnavailable();
           const evidence = nativeMode === null ? null : this.codebuddyNativeEvidence.require(this.codebuddyQualificationOptions(nativeMode));
@@ -964,7 +964,7 @@ export class Daemon {
             sessionWorkspaceRoot,
             sessionStateRoot,
             { canonicalRoot: workspace.canonicalRoot,
-              ...(controlledPatch || managedPath ? { extraDenyWrite: [sessionWorkspaceRoot] } : {}) },
+              ...(controlledPatch || (managedPath && nativeMode === null) ? { extraDenyWrite: [sessionWorkspaceRoot] } : {}) },
           );
           const fixturePort = this.codebuddyFixtureModelPort();
           const nativeFixture = fixturePort === undefined || sandboxProfile === null ? undefined
@@ -1064,7 +1064,7 @@ export class Daemon {
           const store = this.requireStore();
           const session = store.sessions.require(context.sessionId);
           const workspace = store.workspaces.require(session.workspaceId);
-          const workspaceConfig = this.options.config.workspaces.find((item) => item.id === workspace.name);
+          const workspaceConfig = this.workspaceConfig(workspace);
           const managedPath = store.workspacePaths.forWorkspace(workspace.workspaceId) !== null;
           const nativeWritePreview = session.profile === "edit" && workspaceConfig?.qoderWritePreview === true;
           const nativeDeletePreview = session.profile === "edit" && workspaceConfig?.qoderNativeDeletePreview === true;
@@ -1304,11 +1304,16 @@ export class Daemon {
     if (admission.state !== "available") throw admission.error;
   }
 
+  private workspaceConfig(workspace: Workspace): WorkspaceConfig | undefined {
+    const grant = this.requireStore().workspacePaths.forWorkspace(workspace.workspaceId);
+    return grant === null ? this.options.config.workspaces.find((entry) => entry.id === workspace.name)
+      : this.requireWorkspacePaths().configFor(workspace, grant);
+  }
+
   private profileWorkspace(workspace: Workspace): ProfileWorkspace | null {
     if (!this.runtimes.has(workspace.workspaceId)) return null;
     const grant = this.requireStore().workspacePaths.forWorkspace(workspace.workspaceId);
-    const config = grant === null ? this.options.config.workspaces.find((entry) => entry.id === workspace.name)
-      : this.requireWorkspacePaths().configFor(workspace);
+    const config = this.workspaceConfig(workspace);
     if (config === undefined || (grant !== null && grant.revokedAt !== null)) return null;
     let copyAvailable = false;
     if (workspace.copyRoot !== null) {
@@ -1348,7 +1353,7 @@ export class Daemon {
     const tempRoots = [canonicalPath(tmpdir()), canonicalPath("/private/tmp")];
     const isTemporary = (path: string) => tempRoots.some((root) => canonicalPath(path).startsWith(root + sep));
     if (!Number.isInteger(port) || port < 1024 || port > 65_535 || !this.isolation.enforced ||
-        this.options.testSdkModuleIds?.codebuddy !== undefined ||
+        !this.pathFixtureSourcesAreTemporary() || this.options.testSdkModuleIds?.codebuddy !== undefined ||
         entry?.adapter !== "codebuddy-sdk" || entry.models.default !== "fixture-stage2-codebuddy" ||
         entry.models.allowed.length !== 1 || !isTemporary(this.paths.dataRoot) ||
         !this.options.config.workspaces.every(({ root }) => isTemporary(root))) {
@@ -1409,8 +1414,12 @@ export class Daemon {
       state,
       error: new ZBridgeError("PROFILE_NOT_ALLOWED", message, { details: { reason, backendId, workspaceId: workspace.workspaceId, profile } }),
     });
-    const controlledPatch = this.usesCodebuddyControlledPatch(backendId);
+    const pathGrant = this.requireStore().workspacePaths.forWorkspace(workspace.workspaceId);
+    const controlledPatch = pathGrant === null && this.usesCodebuddyControlledPatch(backendId);
     const protocol = this.configuredOpencodeProtocol;
+    if (profile === "edit" && pathGrant !== null && pathGrant.editBackend !== backendId) {
+      return reject("workspace_path_edit_backend_not_authorized", "路径授权未明确允许该后端编辑");
+    }
     const codebuddyMode = this.codebuddyWorkspaceNativeMode(config);
     if (profile === "edit" && backendId === "codebuddy" && codebuddyMode === null) {
       return reject("codebuddy_native_qualification_missing", "CodeBuddy 原生变更需要工作区显式开启写入预览，受控补丁使用 review");
@@ -1421,7 +1430,7 @@ export class Daemon {
     if (!workspace.profiles.includes(profile) || !config.profiles.includes(profile)) {
       return reject("workspace_profile_not_registered", "该工作区未登记此执行模式");
     }
-    const pathGrant = this.requireStore().workspacePaths.forWorkspace(workspace.workspaceId);
+    const reservedCopy = pathGrant !== null && workspace.copyRoot === null;
     if (pathGrant !== null) {
       if (!this.isolation.enforced) return reject("seatbelt_unavailable", "路径工作区需要可用的 Seatbelt");
       try {
@@ -1429,15 +1438,13 @@ export class Daemon {
       } catch {
         return reject("workspace_path_identity_changed", "路径授权目录的身份已改变");
       }
-      // Operator-assigned IDs are selectable before a copy exists.
-      if (workspace.copyRoot === null) return { state: "available", mode: null };
     }
-    if (!copyAvailable) return reject("workspace_copy_missing", "工作副本缺失，无法执行");
+    if (!reservedCopy && !copyAvailable) return reject("workspace_copy_missing", "工作副本缺失，无法执行");
     if (this.lastRecovery?.workers.some(({ confirmedStopped }) => !confirmedStopped) === true) {
       return reject("worker_exit_unconfirmed", "旧 worker 尚未确认退出");
     }
     try {
-      this.requireWorkspaceWrites().assertReady(workspace);
+      if (!reservedCopy) this.requireWorkspaceWrites().assertReady(workspace);
     } catch (error) {
       if (!(error instanceof ZBridgeError)) throw error;
       return reject("workspace_write_reconciliation_required", "工作副本需要本机操作员核对");
@@ -1506,7 +1513,7 @@ export class Daemon {
     const key = `${backendId}:${sessionId}`;
     const workspace = this.requireStore().workspaces.require(workspaceId);
     const mode = backendId === "codebuddy" && session.profile === "edit"
-      ? this.codebuddyWorkspaceNativeMode(this.options.config.workspaces.find(({ id }) => id === workspace.name)) : null;
+      ? this.codebuddyWorkspaceNativeMode(this.workspaceConfig(workspace)) : null;
     const nativeEvidenceRef = mode === null ? undefined
       : this.codebuddyNativeEvidence.require(this.codebuddyQualificationOptions(mode)).evidenceRef;
     const cached = this.sdkRuntimes.get(key);
@@ -1551,6 +1558,13 @@ export class Daemon {
     return handle;
   }
 
+  private pathFixtureSourcesAreTemporary(): boolean {
+    const store = this.requireStore();
+    const temporary = canonicalPath("/tmp") + sep;
+    return store.workspacePaths.list().every(({ workspaceId, revokedAt }) =>
+      revokedAt !== null || store.workspaces.require(workspaceId).canonicalRoot.startsWith(temporary));
+  }
+
   private openCodeFixtureModelPort(): number | undefined {
     const port = this.options.testOpenCodeModelPort;
     if (port === undefined) return undefined;
@@ -1560,9 +1574,13 @@ export class Daemon {
       readonly npm?: unknown;
       readonly options?: { readonly baseURL?: unknown; readonly apiKey?: unknown };
     } | undefined;
+    const activePathGrants = this.requireStore().workspacePaths.list().filter(({ revokedAt }) => revokedAt === null);
+    const configuredFixture = this.options.config.workspaces.length === 1 && activePathGrants.length === 0;
+    const pathFixture = this.options.config.workspaces.length === 0 && activePathGrants.length === 1 &&
+      activePathGrants[0]?.editBackend === "opencode" && this.pathFixtureSourcesAreTemporary();
     if (!Number.isInteger(port) || port < 1024 || port > 65_535 || !this.isolation.enforced ||
         this.options.testBackendCommand !== undefined || config?.protocol !== "v2" ||
-        this.options.config.workspaces.length !== 1 ||
+        (!configuredFixture && !pathFixture) ||
         this.modelGate?.defaultRef !== "fixture/local-stage1" || this.modelGate.allowed.length !== 1 ||
         Object.keys(providers).length !== 1 || fixture?.npm !== "@ai-sdk/openai-compatible" ||
         fixture.options?.baseURL !== `http://127.0.0.1:${port}/v1` || fixture.options.apiKey !== "fixture-only") {
@@ -1581,7 +1599,8 @@ export class Daemon {
     if (workspace.copyRoot === null) {
       throw new ZBridgeError("BACKEND_UNAVAILABLE", "工作副本缺失，拒绝启动 worker");
     }
-    const workspaceConfig = this.options.config.workspaces.find((entry) => entry.id === workspace.name);
+    const workspaceConfig = this.workspaceConfig(workspace);
+    const managedPath = store.workspacePaths.forWorkspace(workspaceId) !== null;
     const registered = this.runtimes.get(workspaceId);
     if (registered === undefined) {
       throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "workspace 未在本次 daemon 生命周期内登记");
@@ -1608,7 +1627,7 @@ export class Daemon {
       canonicalRoot: workspace.canonicalRoot,
       denyLoopbackOutbound: true,
       extraDenyWrite: [join(runDir, "opencode.json"),
-        ...(store.workspacePaths.forWorkspace(workspaceId) === null ? [] : [workspace.copyRoot])],
+        ...(managedPath && editSessionId === undefined ? [workspace.copyRoot] : [])],
     });
     const allowNativeWrite = this.usesOpencodeV2 && editSessionId !== undefined &&
       sandboxProfile !== null && workspaceConfig?.nativeWritePreview === true;
@@ -1669,7 +1688,7 @@ export class Daemon {
       },
     });
     const coordinator = new OpenCodeRunCoordinator(store, adapter, {
-      onApprovalRecorded: (approval, request) => this.approvals?.approvalRecorded(approval, request),
+      onApprovalRecorded: (approval, request) => this.approvals?.approvalRecorded(approval, request, managedPath),
       onApproval: (request) =>
         this.approvals?.waitForDecision(request) ?? Promise.resolve({ decision: "channel_lost", actor: "channel_lost" }),
       onAuthorizeNativeWrite: (runId, request, approvalId) => {
@@ -1835,8 +1854,9 @@ export class Daemon {
     const validation = request.nativeWrite;
     const active = this.requireScheduler().activeRuntimeFor(runId);
     const now = Date.parse(store.now());
+    const grant = store.workspacePaths.forWorkspace(workspace.workspaceId);
     if (this.shuttingDown || run.backendId !== backendId || run.profile !== "edit" || run.state !== "running" ||
-        (backendId === "codebuddy" && approval.decisionActor !== "operator") ||
+        ((backendId === "codebuddy" || grant !== null) && approval.decisionActor !== "operator") ||
         active?.backendId !== backendId || active.serverEpoch !== request.serverEpoch || active.workspaceGeneration !== workspace.generation ||
         workspace.copyRoot === null || run.backendAttemptId !== request.attemptId || now >= Date.parse(run.deadlineAt) ||
         approval.state !== "approved" || now >= Date.parse(summary.expiresAt) ||
@@ -1852,6 +1872,10 @@ export class Daemon {
     const server = store.services.requireActiveServer(request.serverEpoch);
     if (server.backendId !== backendId || (backendId === "opencode" && server.backendProtocol !== "v2") ||
         validateNativeWriteApproval(summary, workspace.copyRoot, validation, backendId === "codebuddy" ? "sandbox_write" : "tool_permission") === null) return false;
+    if (grant !== null && (grant.editBackend !== backendId ||
+      store.workspaceWrites.listWrites(runId).some(({ files }) => files.some(({ path }) => path !== validation.targetPath)))) {
+      return false;
+    }
     if (approval.decisionActor === "static_preauthorization") {
       const current = this.approvalRules().decide(summary, validation);
       const allowed = typeof current === "string"
@@ -2009,7 +2033,7 @@ export class Daemon {
         ledger.adoptLegacyGeneration(workspace);
         return { workspaceId, generation, strategy };
       }
-      const sourceLock = new InstanceLock(join(this.paths.daemonDir, "source-apply-" + sha256OfText(workspace.canonicalRoot).slice(7) + ".lock"));
+      const sourceLock = this.sourceApplyLock(workspace);
       sourceLock.acquire();
       try {
         const next = new WorkspaceManager(store, this.paths).register(workspace.name, config.root, config.profiles, {
@@ -2053,11 +2077,31 @@ export class Daemon {
       generation: workspace.generation, copyRoot: workspace.copyRoot });
   }
 
+  private sourceApplyLock(workspace: Workspace): InstanceLock {
+    return new InstanceLock(join(this.paths.daemonDir, "source-apply-" + sha256OfText(workspace.canonicalRoot).slice(7) + ".lock"));
+  }
+
+  private withPathSourceLock<T>(workspace: Workspace, action: () => T): T {
+    const lock = this.sourceApplyLock(workspace);
+    try {
+      lock.acquire();
+    } catch {
+      throw new ZBridgeError("SESSION_BUSY", "源目录正在执行本机交付，或应用锁状态无法确认");
+    }
+    try {
+      return action();
+    } finally {
+      lock.release();
+    }
+  }
+
   private async revokeWorkspacePath(authorizationId: string) {
     const store = this.requireStore();
     const grant = store.workspacePaths.get(authorizationId);
     if (grant === null) throw new ZBridgeError("NOT_FOUND", "路径授权不存在");
-    store.workspacePaths.revoke(authorizationId, store.now());
+    if (grant.revokedAt === null) {
+      this.withPathSourceLock(store.workspaces.require(grant.workspaceId), () => store.workspacePaths.revoke(authorizationId, store.now()));
+    }
     // Publish revocation before doing any asynchronous work. Cached receipts use the same access scope.
     const current = store.workspacePaths.get(authorizationId) ?? grant;
     const stopped = await this.requireScheduler().revokeWorkspace(grant.workspaceId);
@@ -2065,6 +2109,11 @@ export class Daemon {
     try {
       const runtime = this.runtimes.get(grant.workspaceId);
       if (runtime !== undefined) await this.closeOpencodeRuntime(runtime, "path authorization revoked");
+      for (const [sessionId, editRuntime] of this.editRuntimes) {
+        if (store.sessions.require(sessionId).workspaceId !== grant.workspaceId) continue;
+        await this.closeOpencodeRuntime(editRuntime, "path authorization revoked");
+        this.editRuntimes.delete(sessionId);
+      }
       for (const [key, cached] of this.sdkRuntimes) {
         if (cached.workspaceId !== grant.workspaceId) continue;
         await cached.handle.adapter.close();
@@ -2206,10 +2255,9 @@ export class Daemon {
         if (payload["serviceEpoch"] !== undefined && payload["serviceEpoch"] !== this.serviceEpoch) {
           throw new ZBridgeError("EPOCH_MISMATCH", "任务请求携带的 serviceEpoch 已变化");
         }
-        if (profile === "edit" || payload["automaticOperations"] !== undefined) {
-          throw new ZBridgeError("PROFILE_NOT_ALLOWED", "路径授权仅支持只读 review");
+        if (payload["automaticOperations"] !== undefined) {
+          throw new ZBridgeError("PROFILE_NOT_ALLOWED", "路径工作区的变更需要本机操作员逐次决定");
         }
-        if (!this.isolation.enforced) throw new ZBridgeError("PROFILE_NOT_ALLOWED", "路径工作区需要可用的 Seatbelt");
         if (this.lastRecovery?.workers.some(({ confirmedStopped }) => !confirmedStopped) === true) {
           throw new ZBridgeError("STOP_UNCONFIRMED", "旧 worker 退出须经确认");
         }
@@ -2220,7 +2268,12 @@ export class Daemon {
         if (prompt.trim().length === 0 || Buffer.byteLength(prompt, "utf8") > this.options.config.limits.promptMaxBytes) {
           throw new ZBridgeError("INVALID_ARGUMENT", "prompt 为空或超过大小上限");
         }
-        this.registerPathRuntime(workspacePaths.prepare(current, grant, this.workspacePathIsBusy(current.workspaceId), sessionId !== undefined));
+        const session = sessionId === undefined ? null : store.sessions.require(sessionId);
+        this.assertProfileAllowed(session?.backendId ?? backend ?? this.options.config.defaultBackend,
+          current.workspaceId, session?.profile ?? profile ?? "review");
+        const ready = this.withPathSourceLock(current, () =>
+          workspacePaths.prepare(current, grant, this.workspacePathIsBusy(current.workspaceId), sessionId !== undefined));
+        this.registerPathRuntime(ready);
       }
     }
     return scheduler.submit({
@@ -2904,7 +2957,8 @@ export class Daemon {
         return { workspaces: this.workspaceSummaries() };
       case "workspace.path.authorize": {
         const registration = this.requireWorkspacePaths().authorize(payload["workspacePath"] as string,
-          [...this.controlPlaneFiles(), ...this.options.config.workspaces.map(({ root }) => root)]);
+          [...this.controlPlaneFiles(), ...this.options.config.workspaces.map(({ root }) => root)],
+          (payload["editBackend"] as WorkspacePathEditBackend | undefined) ?? null);
         this.registerPathRuntime(store.workspaces.require(registration.workspaceId));
         return registration;
       }
@@ -2927,8 +2981,12 @@ export class Daemon {
         const run = this.requireRunAccessible(store, principal, artifact.runId);
         const session = store.sessions.require(run.sessionId);
         const workspace = store.workspaces.require(session.workspaceId);
-        if (store.workspacePaths.forWorkspace(workspace.workspaceId) !== null) {
-          throw new ZBridgeError("PROFILE_NOT_ALLOWED", "路径授权禁止回写源目录");
+        const grant = store.workspacePaths.forWorkspace(workspace.workspaceId);
+        if (grant !== null) {
+          this.requireWorkspacePaths().assertCurrent(workspace, grant);
+          if (grant.editBackend !== run.backendId || run.profile !== "edit" || artifact.label !== WORKSPACE_PATCH_LABEL) {
+            throw new ZBridgeError("PROFILE_NOT_ALLOWED", "路径工作区仅允许显式编辑授权的已核验原生补丁交付");
+          }
         }
         if ((artifact.label !== WORKSPACE_PATCH_LABEL && artifact.label !== "patch-applied") || artifact.provenance !== "daemon_capture" ||
             artifact.truncated === true || artifact.sha256 !== payload["sha256"]) {
@@ -2937,10 +2995,22 @@ export class Daemon {
         if (run.state !== "completed" || session.workspaceGeneration !== workspace.generation) {
           throw new ZBridgeError("POLICY_REVOKED", "任务未完成或工作区代际已经变化");
         }
-        if (this.requireScheduler().isWorkspaceBusy(workspace.workspaceId)) {
-          throw new ZBridgeError("SESSION_BUSY", "工作副本仍在执行或核对");
+        if (this.requireScheduler().isWorkspaceBusy(workspace.workspaceId) ||
+            (grant !== null && this.workspacePathIsBusy(workspace.workspaceId))) {
+          throw new ZBridgeError("SESSION_BUSY", "工作副本仍在排队、执行或核对");
         }
-        return this.requireArtifacts().handoffTarget(artifact, workspace);
+        const target = this.requireArtifacts().handoffTarget(artifact, workspace);
+        if (grant === null) return target;
+        const writes = store.workspaceWrites.listWrites(run.runId);
+        if (target.files.length !== 1 || target.files[0]?.after === null || writes.length === 0 ||
+            writes.some(({ files, state, approvalId, operationId, backendId }) =>
+              state !== "confirmed" || approvalId === null || operationId !== null || backendId !== grant.editBackend ||
+              store.approvals.get(approvalId)?.decisionActor !== "operator" ||
+              files.length !== 1 || files[0]?.path !== target.files[0]?.path)) {
+          throw new ZBridgeError("POLICY_REVOKED", "交付要求本机逐次批准并实测落盘的单文件原生变更");
+        }
+        return { ...target, requiresSourceWriteConfirmation: true,
+          pathAuthorizationId: grant.authorizationId, pathSourceIdentity: grant.sourceIdentity };
       }
       case "run.get": {
         const runId =
@@ -2978,9 +3048,21 @@ export class Daemon {
         if (approval !== null) {
           const grant = store.workspacePaths.forWorkspace(approval.summary.workspaceId);
           if (grant !== null) {
-            this.requireWorkspacePaths().assertCurrent(store.workspaces.require(grant.workspaceId), grant);
-            if (payload["decision"] !== "deny") {
-              throw new ZBridgeError("PROFILE_NOT_ALLOWED", "路径工作区不允许通过工具审批授予写入或执行权限");
+            const workspace = store.workspaces.require(grant.workspaceId);
+            this.requireWorkspacePaths().assertCurrent(workspace, grant);
+            if (approval.state === "pending" && payload["decision"] !== "deny") {
+              const run = store.runs.require(approval.summary.runId);
+              if (payload["decision"] !== "allow_once" || grant.editBackend !== run.backendId ||
+                  run.profile !== "edit" || workspace.copyRoot === null) {
+                throw new ZBridgeError("PROFILE_NOT_ALLOWED", "路径工作区仅允许本机逐次批准已授权的原生编辑");
+              }
+              this.assertProfileAllowed(run.backendId, workspace.workspaceId, run.profile);
+              const write = this.requireApprovals().nativeWriteFor(approval.approvalId);
+              if (validateNativeWriteApproval(approval.summary, workspace.copyRoot, write,
+                    run.backendId === "codebuddy" ? "sandbox_write" : "tool_permission") === null ||
+                  store.workspaceWrites.listWrites(run.runId).some(({ files }) => files.some(({ path }) => path !== write?.targetPath))) {
+                throw new ZBridgeError("POLICY_REVOKED", "审批需要本轮同一普通文件的可核验原生写入证据");
+              }
             }
           }
         }

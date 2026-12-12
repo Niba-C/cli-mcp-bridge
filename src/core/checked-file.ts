@@ -29,6 +29,16 @@ export function checkedDirectoryIdentity(path: string): string {
   }
 }
 
+/** Check ownership and bind the canonical entry to its filesystem creation identity. */
+export function checkedOwnedDirectoryIdentity(path: string): string {
+  const checked = checkedDirectoryIdentity(path);
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isDirectory() || checked !== identity(stat) || stat.uid !== BigInt(process.getuid?.() ?? -1)) {
+    throw new Error("Directory identity or owner changed");
+  }
+  return [checked, stat.birthtimeNs].join(":");
+}
+
 /** Use a bounded regular file descriptor and check its path identity before and after. */
 export function withCheckedFile<T>(
   path: string,

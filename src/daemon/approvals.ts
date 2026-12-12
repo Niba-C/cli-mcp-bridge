@@ -101,6 +101,10 @@ export class DaemonApprovalQueue {
     if (request.nativeWrite !== undefined) this.nativeWriteByApproval.set(approval.approvalId, request.nativeWrite);
   }
 
+  nativeWriteFor(approvalId: ApprovalId): NativeWriteValidation | undefined {
+    return this.nativeWriteByApproval.get(approvalId);
+  }
+
   /** Fixed rules take priority over independent review, including an explicit ask. */
   waitForDecision(request: BackendApprovalRequest): Promise<ApprovalAnswer> {
     const key = backendRequestKey(request);

@@ -48,7 +48,7 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
            [--opencode <abs>]               前台运行 daemon（内部/调试入口）
   daemon stop --data-dir <d>                通过 operator 通道关停 daemon
   daemon status --data-dir <d> [--json]     查询 daemon 状态
-  workspace path authorize --path <绝对项目目录> --data-dir <d> [--json]
+  workspace path authorize --path <绝对项目目录> --data-dir <d> [--edit-backend opencode|codebuddy] [--json]
                                             经本机操作员授权只读项目
   workspace path list --data-dir <d> [--json]
   workspace path revoke <授权 ID> --data-dir <d> [--json]
@@ -93,7 +93,7 @@ const USAGE = `用法: cli-mcp-bridge <command> [options]（ocbridge / zbridge �
   run result --data-dir <d> --run-id <id> [--json]
   run workspaces --data-dir <d> [--json]    查询当前登记的工作区
   run artifact --data-dir <d> --artifact-id <id> [--offset <n>] [--limit-chars <n>] [--json]
-  run apply --artifact-id <id> --sha256 <h> [--check] [--data-dir <d>] [--json]
+  run apply --artifact-id <id> --sha256 <h> [--check] [--confirm-source-write] [--data-dir <d>] [--json]
                                             在登记源目录核对或应用审核过的工作区补丁
   run stop --data-dir <d> (--run-id <id> | --client-request-id <id>)
            [--intent interrupt|cancel] [--json]

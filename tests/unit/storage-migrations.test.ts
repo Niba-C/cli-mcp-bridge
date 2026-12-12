@@ -23,7 +23,7 @@ test("migrations 只在首次应用，重复执行不重复写版本", () => {
     const applied = store.appliedMigrations();
     assert.deepEqual(
       applied.map((item) => item.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
     );
     assert.equal(applied[0]?.name, "initial-persistence");
     assert.equal(applied[1]?.name, "oc04-daemon-ownership");
@@ -57,7 +57,7 @@ test("OC-09 v5：默认行确定标记 opencode，新代际可登记其它后端
       // 最新迁移仍保留上述后端归属。
       assert.deepEqual(
         store.appliedMigrations().map((r) => r.version),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
       );
     } finally {
       store.close();
@@ -120,6 +120,7 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
   const downgrade = (dbPath: string, target: 3 | 4): void => {
     const db = new DatabaseSync(dbPath);
     db.exec("BEGIN");
+    db.prepare("DELETE FROM schema_migrations WHERE version = 12").run();
     db.exec("DROP TABLE workspace_path_dispositions");
     db.exec("DROP TABLE workspace_path_snapshots");
     db.exec("DROP TABLE workspace_path_authorizations");
@@ -176,8 +177,8 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
     try {
       assert.deepEqual(
         store.appliedMigrations().map((row) => row.version),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
-        `v${target} 起点应补齐到 v11`,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        `v${target} 起点应补齐到 v12`,
       );
       assert.equal(store.sessions.require(fixture.session.sessionId).backendId, "opencode");
       assert.equal(store.runs.require(runId).backendId, "opencode");
@@ -200,6 +201,37 @@ test("OC-09 v4→v5 与 v3→v4→v5：历史行固定 opencode，旧 NULL 不�
       store.close();
       temp.cleanup();
     }
+  }
+});
+
+test("v11 existing path authorization remains review only after the v12 migration", () => {
+  const temp = makeTempDb();
+  const authorizationId = "wa_00000000-0000-4000-8000-000000000001";
+  try {
+    const initial = BridgeStore.open(temp.path);
+    try {
+      const root = "/test/legacy-project";
+      const workspace = initial.createWorkspace({ name: "prior-path", canonicalRoot: root, profiles: ["review"] });
+      const db = initial.connection.raw;
+      db.exec("ALTER TABLE workspace_path_authorizations DROP COLUMN edit_backend");
+      db.prepare("DELETE FROM schema_migrations WHERE version = 12").run();
+      db.prepare("INSERT INTO workspace_path_authorizations (authorization_id, workspace_id, canonical_root, source_identity, authorized_at) VALUES (?, ?, ?, ?, ?)")
+        .run(authorizationId, workspace.workspaceId, root, "1:2:3", T0);
+    } finally {
+      initial.close();
+    }
+    const upgraded = BridgeStore.open(temp.path);
+    try {
+      const grant = upgraded.workspacePaths.get(authorizationId);
+      assert.ok(grant);
+      assert.equal(grant.editBackend, null);
+      assert.deepEqual(upgraded.workspaces.require(grant.workspaceId).profiles, ["review"]);
+      assert.equal(upgraded.workspacePaths.forActivePath("/test/legacy-project")?.authorizationId, authorizationId);
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    temp.cleanup();
   }
 });
 

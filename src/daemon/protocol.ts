@@ -193,7 +193,7 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
       generation: z.number().int().min(1),
       strategy: z.enum(["adopt_unchanged", "replace_copy"]),
     }),
-    "workspace.path.authorize": z.strictObject({ workspacePath: workspacePathInput }),
+    "workspace.path.authorize": z.strictObject({ workspacePath: workspacePathInput, editBackend: z.enum(["opencode", "codebuddy"]).optional() }),
     "workspace.path.list": z.strictObject({}),
     "workspace.path.revoke": z.strictObject({ authorizationId: z.string().regex(WORKSPACE_AUTHORIZATION_ID_RE) }),
     "workspace.path.disposition": z.strictObject({

@@ -3,10 +3,13 @@ import type { WorkspaceId } from "../../contracts/ids.ts";
 import type { SqliteConnection } from "../db.ts";
 import { nullableStr, str, type SqlRow } from "../rows.ts";
 
+export type WorkspacePathEditBackend = "opencode" | "codebuddy";
+
 export interface WorkspacePathAuthorization {
   readonly authorizationId: string;
   readonly workspaceId: WorkspaceId;
   readonly sourceIdentity: string;
+  readonly editBackend: WorkspacePathEditBackend | null;
   readonly authorizedAt: IsoTimestamp;
   readonly revokedAt: IsoTimestamp | null;
 }
@@ -18,6 +21,7 @@ function mapAuthorization(row: SqlRow): WorkspacePathAuthorization {
     authorizationId: str(row, "authorization_id"),
     workspaceId: str(row, "workspace_id") as WorkspaceId,
     sourceIdentity: str(row, "source_identity"),
+    editBackend: nullableStr(row, "edit_backend") as WorkspacePathEditBackend | null,
     authorizedAt: str(row, "authorized_at"),
     revokedAt: nullableStr(row, "revoked_at"),
   };
@@ -54,8 +58,9 @@ export class WorkspacePathRepository {
 
   insert(authorization: WorkspacePathAuthorization, canonicalRoot: string): void {
     this.db.raw.prepare(
-      "INSERT INTO workspace_path_authorizations (authorization_id, workspace_id, canonical_root, source_identity, authorized_at) VALUES (?, ?, ?, ?, ?)",
-    ).run(authorization.authorizationId, authorization.workspaceId, canonicalRoot, authorization.sourceIdentity, authorization.authorizedAt);
+      "INSERT INTO workspace_path_authorizations (authorization_id, workspace_id, canonical_root, source_identity, authorized_at, edit_backend) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(authorization.authorizationId, authorization.workspaceId, canonicalRoot, authorization.sourceIdentity,
+      authorization.authorizedAt, authorization.editBackend);
   }
 
   revoke(authorizationId: string, at: IsoTimestamp): void {

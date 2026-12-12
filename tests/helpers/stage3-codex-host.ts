@@ -112,3 +112,94 @@ export async function connectCodexGateway(
     throw error;
   }
 }
+
+interface ModelMcpCall {
+  readonly server: string;
+  readonly tool: string;
+  readonly arguments: Record<string, unknown>;
+  readonly result?: { readonly content?: unknown };
+  readonly status: string;
+}
+
+function modelTurnFailure(text: string): string {
+  if (/usage limit|rate limit|quota|limit reached|status.{0,12}429/i.test(text)) return "rate_limit";
+  if (/unauthorized|authentication|auth token|not logged in|status.{0,12}401|status.{0,12}403/i.test(text)) return "auth_or_access";
+  if (/network|connection|transport|dns|stream disconnected/i.test(text)) return "network_or_transport";
+  return "turn_failed";
+}
+
+/** Starts a normal model turn in a disposable project using one CLI-only MCP configuration. */
+export async function runCodexModelTurn(workspace: string, dataRoot: string, prompt: string): Promise<{
+  readonly model: string | null;
+  readonly calls: readonly ModelMcpCall[];
+  readonly answer: string;
+}> {
+  const server = "stage3_bridge";
+  const tools = ["agent_start", "agent_wait", "agent_result"];
+  const child = spawn("codex", [
+    "exec", "--ignore-user-config", "--ephemeral", "--json", "--sandbox", "read-only", "--color", "never",
+    "-c", 'approval_policy="never"',
+    "-c", "features.plugins=false",
+    "-c", "features.apps=false",
+    "-c", "features.hooks=false",
+    "-c", "features.shell_tool=false",
+    "-c", "project_doc_max_bytes=0",
+    "-c", "mcp_servers." + server + ".command=" + JSON.stringify(process.execPath),
+    "-c", "mcp_servers." + server + ".args=" + JSON.stringify([CLI_MAIN, "mcp", "serve", "--data-dir", dataRoot]),
+    "-c", "mcp_servers." + server + ".required=true",
+    "-c", "mcp_servers." + server + ".enabled_tools=" + JSON.stringify(tools),
+    "--", prompt,
+  ], { cwd: workspace, stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-10_000); });
+  const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>;
+  void closed.catch(() => undefined);
+  let forceKill: NodeJS.Timeout | undefined;
+  const timeout = setTimeout(() => {
+    child.kill("SIGTERM");
+    forceKill = setTimeout(() => child.kill("SIGKILL"), 2_000);
+  }, 75_000);
+  let answer = "";
+  let threadStarted = false;
+  let turnStarted = false;
+  let turnCompleted = false;
+  let shellOrFileAction = false;
+  let errors = "";
+  const calls: ModelMcpCall[] = [];
+  try {
+    for await (const line of createInterface({ input: child.stdout })) {
+      let event: {
+        readonly type?: string;
+        readonly message?: string;
+        readonly error?: { readonly message?: string };
+        readonly item?: ModelMcpCall & { readonly type: string; readonly text?: string };
+      };
+      try { event = JSON.parse(line) as typeof event; } catch { continue; }
+      if (event.type === "thread.started") threadStarted = true;
+      if (event.type === "turn.started") turnStarted = true;
+      if (event.type === "turn.completed") turnCompleted = true;
+      if (event.type === "turn.failed" || event.type === "error") {
+        errors = (errors + " " + (event.error?.message ?? event.message ?? "")).slice(-10_000);
+      }
+      if (event.item?.type === "command_execution" || event.item?.type === "file_change") shellOrFileAction = true;
+      if (event.type !== "item.completed" || event.item === undefined) continue;
+      if (event.item.type === "agent_message") answer = event.item.text ?? "";
+      if (event.item.type === "mcp_tool_call") calls.push(event.item);
+    }
+    const [exitCode, signal] = await closed;
+    if (exitCode !== 0 || !turnCompleted) {
+      throw new Error("Codex 模型轮次失败 (" + modelTurnFailure(errors + " " + stderr) +
+        ", exit=" + exitCode + ", signal=" + signal + ", threadStarted=" + threadStarted +
+        ", turnStarted=" + turnStarted + ", completedMcpCalls=" + calls.length + ")");
+    }
+    assert.equal(shellOrFileAction, false, "Codex 模型只能使用登记的只读 MCP 工具");
+    assert.ok(calls.every((call) => call.server === server && tools.includes(call.tool)), "模型调用了临时 MCP 白名单之外的服务或工具");
+    const model = stderr.match(/^model:\s*([a-zA-Z0-9._-]+)\s*$/m)?.[1] ?? null;
+    return { model, calls, answer };
+  } finally {
+    clearTimeout(timeout);
+    clearTimeout(forceKill);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    await closed.catch(() => undefined);
+  }
+}

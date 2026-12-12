@@ -101,6 +101,22 @@ cli-mcp-bridge workspace path revoke AUTHORIZATION_ID \
 
 这组路径授权通过本机 CLI 管理。`sandbox_auto` 保持关闭，旧代际副本保留供核对。
 
+### 显式开启逐次审批编辑
+
+路径授权默认为只读。为一个项目的单文件原生编辑选择一个后端，登记时加 `--edit-backend opencode` 或 `--edit-backend codebuddy`。已有授权的范围固定，变更范围需先撤权再新建授权。SQLite v11 中已有路径授权升级后仍为只读。
+
+```sh
+cli-mcp-bridge workspace path authorize --path /absolute/projects/example \
+  --edit-backend codebuddy --data-dir /absolute/private/data --json
+cli-mcp-bridge operator qualify-codebuddy-native --mode both --data-dir /absolute/private/data
+# OpenCode 授权使用
+cli-mcp-bridge operator qualify-opencode-native --data-dir /absolute/private/data
+```
+
+通过资格检查后，使用 `agent_start` 指定获准的 `backend` 和 `profile: "edit"`。Seatbelt 将修改限制在该项目的隔离副本。每个普通文本 Write 或 Edit 须由本机操作员核对审批摘要后逐次选择 `allow_once`。每轮只允许同一个文件，自动操作、永久批准、删除及批量写入均被拒绝。daemon 重启后重新确认当前后端资格。
+
+`workspace-patch` 包含实际落盘和台账一致的变更，可分页读取并核对 SHA-256。通常交付工件即可。若操作员另外确认要写回，从登记源目录运行 `run apply --check --artifact-id ID --sha256 HASH --data-dir DATA`，确认源基线和代际吻合后，用 `--confirm-source-write` 替换 `--check`。CLI 复核当前授权、源目录身份、目标旧哈希和写后字节。回写过程中同一目录的撤权和新任务受理会提示忙碌。工件处理完毕后执行 `workspace path disposition`。
+
 ## 审批与隔离编辑
 
 在管理面板的「审批」或本机终端查看并处理待批项。

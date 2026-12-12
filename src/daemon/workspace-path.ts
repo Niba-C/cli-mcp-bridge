@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, normalize, relative, sep } from "node:path";
 import type { WorkspaceConfig } from "../contracts/config.ts";
 import { ZBridgeError } from "../contracts/errors.ts";
 import type { WorkspaceId } from "../contracts/ids.ts";
 import { payloadHash } from "../contracts/json.ts";
-import type { Workspace } from "../contracts/workspace.ts";
-import { checkedDirectoryIdentity } from "../core/checked-file.ts";
+import type { Workspace, WorkspaceProfile } from "../contracts/workspace.ts";
+import { checkedOwnedDirectoryIdentity } from "../core/checked-file.ts";
 import { canonicalPath } from "../core/seatbelt.ts";
 import type { BridgeStore } from "../storage/store.ts";
-import type { WorkspaceDisposition, WorkspacePathAuthorization } from "../storage/repositories/workspace-path.ts";
+import type { WorkspaceDisposition, WorkspacePathAuthorization, WorkspacePathEditBackend } from "../storage/repositories/workspace-path.ts";
 import type { DaemonPaths } from "./layout.ts";
 import { WorkspaceManager } from "./workspacemgr.ts";
 import type { WorkspaceWriteLedger } from "./workspace-write-ledger.ts";
@@ -46,13 +46,8 @@ function requestedPath(input: string): string {
   return process.platform === "darwin" && path.startsWith("/tmp/") ? "/private" + path : path;
 }
 
-function sourceIdentity(path: string): string {
-  const checked = checkedDirectoryIdentity(path);
-  const stat = lstatSync(path, { bigint: true });
-  if (checked !== [stat.dev, stat.ino].join(":") || !stat.isDirectory() || stat.uid !== BigInt(process.getuid?.() ?? -1)) {
-    throw workspacePathUnavailable("workspace_path_identity_changed");
-  }
-  return [checked, stat.birthtimeNs].join(":");
+function profilesFor(editBackend: WorkspacePathEditBackend | null): WorkspaceProfile[] {
+  return editBackend === null ? ["review"] : ["review", "edit"];
 }
 
 export class WorkspacePathRegistry {
@@ -66,19 +61,23 @@ export class WorkspacePathRegistry {
     this.ledger = ledger;
   }
 
-  configFor(workspace: Workspace): WorkspaceConfig {
-    return { id: workspace.name, root: workspace.canonicalRoot, profiles: ["review"] };
+  configFor(workspace: Workspace, grant: WorkspacePathAuthorization): WorkspaceConfig {
+    return {
+      id: workspace.name, root: workspace.canonicalRoot, profiles: profilesFor(grant.editBackend),
+      ...(grant.editBackend === "opencode" ? { nativeWritePreview: true } : {}),
+      ...(grant.editBackend === "codebuddy" ? { codebuddyWritePreview: true, codebuddyNativeWriteMode: "both" } : {}),
+    };
   }
 
   summary(authorization: WorkspacePathAuthorization) {
     const workspace = this.store.workspaces.require(authorization.workspaceId);
     return {
       authorizationId: authorization.authorizationId, workspaceId: workspace.workspaceId, generation: workspace.generation,
-      profile: "review", authorizedAt: authorization.authorizedAt, revokedAt: authorization.revokedAt, copied: workspace.copyRoot !== null,
+      profile: "review", profiles: workspace.profiles, editBackend: authorization.editBackend, authorizedAt: authorization.authorizedAt, revokedAt: authorization.revokedAt, copied: workspace.copyRoot !== null,
     };
   }
 
-  authorize(input: string, protectedRoots: readonly string[]) {
+  authorize(input: string, protectedRoots: readonly string[], editBackend: WorkspacePathEditBackend | null) {
     const root = requestedPath(input);
     const home = canonicalPath(homedir());
     const temporary = process.platform === "darwin" ? "/private/tmp" : "/tmp";
@@ -91,7 +90,7 @@ export class WorkspacePathRegistry {
     let identity: string;
     try {
       if (realpathSync.native(root) !== root) throw workspacePathUnavailable("workspace_path_not_canonical");
-      identity = sourceIdentity(root);
+      identity = checkedOwnedDirectoryIdentity(root);
     } catch (error) {
       if (error instanceof ZBridgeError) throw error;
       throw workspacePathUnavailable("workspace_path_unavailable");
@@ -101,6 +100,11 @@ export class WorkspacePathRegistry {
       const existing = repo.forActivePath(root);
       if (existing !== null) {
         if (existing.sourceIdentity !== identity) throw workspacePathUnavailable("workspace_path_identity_changed");
+        if (existing.editBackend !== editBackend) {
+          throw new ZBridgeError("POLICY_REVOKED", "授权范围已固定，请先撤销再按所需范围重新授权", {
+            details: { reason: "workspace_path_scope_change_requires_new_grant" },
+          });
+        }
         return this.summary(existing);
       }
       const active = repo.list().filter(({ revokedAt }) => revokedAt === null);
@@ -109,9 +113,10 @@ export class WorkspacePathRegistry {
         throw workspacePathUnavailable("workspace_path_scope_overlap");
       }
       const uuid = randomUUID();
-      const workspace = this.store.createWorkspace({ name: "path-" + uuid.replaceAll("-", "").slice(0, 26), canonicalRoot: root, profiles: ["review"] });
+      const workspace = this.store.createWorkspace({ name: "path-" + uuid.replaceAll("-", "").slice(0, 26),
+        canonicalRoot: root, profiles: profilesFor(editBackend) });
       const grant = { authorizationId: "wa_" + uuid, workspaceId: workspace.workspaceId, sourceIdentity: identity,
-        authorizedAt: this.store.now(), revokedAt: null };
+        editBackend, authorizedAt: this.store.now(), revokedAt: null };
       repo.insert(grant, root);
       return this.summary(grant);
     });
@@ -130,7 +135,7 @@ export class WorkspacePathRegistry {
       throw workspacePathUnavailable("workspace_authorization_revoked");
     }
     try {
-      if (sourceIdentity(workspace.canonicalRoot) === grant.sourceIdentity) return;
+      if (checkedOwnedDirectoryIdentity(workspace.canonicalRoot) === grant.sourceIdentity) return;
     } catch { /* A missing, redirected or unreadable directory invalidates the grant. */ }
     throw workspacePathUnavailable("workspace_path_identity_changed");
   }

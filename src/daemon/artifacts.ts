@@ -52,6 +52,9 @@ export interface CaptureReport {
 }
 
 export interface WorkspacePatchHandoffTarget {
+  readonly requiresSourceWriteConfirmation?: true;
+  readonly pathAuthorizationId?: string;
+  readonly pathSourceIdentity?: string;
   readonly workspaceId: WorkspaceId;
   readonly workspaceGeneration: number;
   readonly workspaceRoot: string;
