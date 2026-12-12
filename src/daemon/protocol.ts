@@ -234,6 +234,10 @@ export const PAYLOAD_SCHEMAS: Readonly<Record<string, z.ZodType>> = Object.freez
     "artifact.handoffTarget": z.strictObject({
       artifactId: z.string().regex(/^art_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
       sha256: z.string().regex(/^[0-9a-f]{64}$/),
+      pathHandoff: z.discriminatedUnion("intent", [
+        z.strictObject({ intent: z.literal("check") }),
+        z.strictObject({ intent: z.literal("apply"), lockNonce: z.string().regex(/^[0-9a-f]{32}$/) }),
+      ]).optional(),
     }),
     "approval.list": z.strictObject({}),
     // 决定必须带上操作者在 approval.list 里看到的上下文：

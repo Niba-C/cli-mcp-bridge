@@ -380,7 +380,8 @@ async function exerciseNative(workspace, scenario, actions, { reconnect = false 
 async function applyNativeHandoff(workspace, accepted, actions) {
   assert.ok(accepted.patch);
   await assert.rejects(localClient("artifact.handoffTarget", accepted.patch), { code: "UNAUTHORIZED" });
-  const handoff = await operator("artifact.handoffTarget", accepted.patch);
+  await assert.rejects(operator("artifact.handoffTarget", accepted.patch), { code: "APPROVAL_REQUIRED" });
+  const handoff = await operator("artifact.handoffTarget", { ...accepted.patch, pathHandoff: { intent: "check" } });
   assert.equal(handoff.runId, accepted.runId);
   assert.equal(handoff.workspaceGeneration, workspace.generation);
   assert.deepEqual(handoff.files, actions.map(({ file, before: opening, after }) => ({

@@ -2987,6 +2987,16 @@ export class Daemon {
           if (grant.editBackend !== run.backendId || run.profile !== "edit" || artifact.label !== WORKSPACE_PATCH_LABEL) {
             throw new ZBridgeError("PROFILE_NOT_ALLOWED", "路径工作区仅允许显式编辑授权的已核验原生补丁交付");
           }
+          const handoff = payload["pathHandoff"] as { intent: "check" } | { intent: "apply"; lockNonce: string } | undefined;
+          if (handoff === undefined) throw new ZBridgeError("APPROVAL_REQUIRED", "路径交付需要明确的本机核对或写回确认", {
+            details: { reason: "path_handoff_intent_required" },
+          });
+          if (handoff.intent === "apply") {
+            const lock = this.sourceApplyLock(workspace).peek();
+            if (lock === null || lock.nonce !== handoff.lockNonce || lock.identity === null || processIdentity(lock.pid) !== lock.identity) {
+              throw new ZBridgeError("SESSION_BUSY", "本机写回的源目录锁未获确认");
+            }
+          }
         }
         if ((artifact.label !== WORKSPACE_PATCH_LABEL && artifact.label !== "patch-applied") || artifact.provenance !== "daemon_capture" ||
             artifact.truncated === true || artifact.sha256 !== payload["sha256"]) {
@@ -3209,7 +3219,8 @@ export class Daemon {
       const observedVersion =
         handles.map((handle) => handle.adapter.observedCliVersion ?? null).find((value): value is string => value !== null) ?? null;
       const approvalMode = entry.adapter === OPENCODE_ADAPTER_ID ? "operator" : entry.approvals.mode;
-      const automatic = id === "codebuddy" ? active.filter(({ capability }) => capability.profiles.includes("review")) : active;
+      const configured = active.filter(({ context: { workspace } }) => this.requireStore().workspacePaths.forWorkspace(workspace.workspaceId) === null);
+      const automatic = id === "codebuddy" ? configured.filter(({ capability }) => capability.profiles.includes("review")) : configured;
       const staticApproval = this.isolation.enforced && automatic.length > 0 &&
         (automatic.some(({ context: { config } }) => config[`${id}AutoApproval`] !== undefined ||
           (id === "qoder" && config.qoderCommandTools !== undefined)) ||
@@ -3217,7 +3228,7 @@ export class Daemon {
             workspaceId: workspace.workspaceId, generation: workspace.generation,
             profiles: id === "codebuddy" ? ["review"] : capability.profiles,
           })))));
-      const execution = nativeApprovalCapability(id, active.length > 0 ? approvalMode : "operator", staticApproval);
+      const execution = nativeApprovalCapability(id, configured.length > 0 ? approvalMode : "operator", staticApproval);
       summaries.push({
         id,
         adapter: entry.adapter,
@@ -3234,7 +3245,7 @@ export class Daemon {
           ...execution,
           edit: {
             // 现有受控补丁摄入路径使用 review。Qoder 原生工具预览按组合行报告。
-            patch: profiles.includes("review"),
+            patch: configured.some(({ capability }) => capability.profiles.includes("review")),
             native: workspaces.some(({ edit }) => edit.state === "available" && edit.mode === "native_write"),
           },
         },

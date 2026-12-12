@@ -370,7 +370,12 @@ try {
     assert.equal(readFileSync(sourceFile, "utf8"), before);
     report.sourceUnchangedAfterArtifactVerification = true;
     await assert.rejects(client("artifact.handoffTarget", payload), { code: "UNAUTHORIZED" });
-    const handoff = await operator("artifact.handoffTarget", payload);
+    if (pathGrant) {
+      await assert.rejects(operator("artifact.handoffTarget", payload), { code: "APPROVAL_REQUIRED" });
+    }
+    const handoff = await operator("artifact.handoffTarget", {
+      ...payload, ...(pathGrant ? { pathHandoff: { intent: "check" } } : {}),
+    });
     assert.equal(handoff.runId, runId);
     assert.equal(handoff.workspaceGeneration, 1);
     if (pathGrant) assert.equal(handoff.requiresSourceWriteConfirmation, true);

@@ -984,9 +984,14 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
     if (!isId("artifact", artifactId) || !/^[0-9a-f]{64}$/.test(sha256)) {
       throw new UsageError("run apply 需要有效的 --artifact-id 和审核时的 --sha256");
     }
-    const requestHandoff = async (): Promise<WorkspacePatchHandoffTarget> =>
-      await ipcCall(paths.operatorSocket, "artifact.handoffTarget", { artifactId, sha256 }, { timeoutMs: 5_000 }) as WorkspacePatchHandoffTarget;
-    const handoff = await requestHandoff();
+    const requestHandoff = (pathHandoff?: { intent: "check" } | { intent: "apply"; lockNonce: string }) =>
+      ipcCall<WorkspacePatchHandoffTarget>(paths.operatorSocket, "artifact.handoffTarget",
+        { artifactId, sha256, ...(pathHandoff === undefined ? {} : { pathHandoff }) }, { timeoutMs: 5_000 });
+    const handoff = await requestHandoff().catch((error: unknown) => {
+      if (!(error instanceof ZBridgeError) || error.code !== "APPROVAL_REQUIRED" ||
+          error.details?.["reason"] !== "path_handoff_intent_required") throw error;
+      return requestHandoff({ intent: "check" });
+    });
     const root = resolveWorkspaceRoot(process.cwd());
     if (handoff.workspaceRoot !== root) {
       throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "请从该任务登记的源工作区根目录运行 run apply");
@@ -1039,7 +1044,11 @@ async function commandRun(positional: readonly string[], flags: ParsedArgs["flag
       if (check) {
         return emitJson(flags, { ...reviewed, state: "ready" }, "基线一致，可应用 " + plan.entries.length + " 个文件");
       }
-      const current = await requestHandoff();
+      const lockNonce = handoff.requiresSourceWriteConfirmation === true ? lock?.peek()?.nonce : undefined;
+      if (handoff.requiresSourceWriteConfirmation === true && lockNonce === undefined) {
+        throw new ZBridgeError("SESSION_BUSY", "无法确认本机写回锁");
+      }
+      const current = await requestHandoff(lockNonce === undefined ? undefined : { intent: "apply", lockNonce });
       if (current.workspaceId !== handoff.workspaceId || current.workspaceGeneration !== handoff.workspaceGeneration ||
           current.workspaceRoot !== root || current.sourceIdentity !== handoff.sourceIdentity ||
           current.artifact.sha256 !== sha256 || current.artifact.artifactId !== artifactId ||
