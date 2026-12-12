@@ -2,7 +2,7 @@
 
 ## 状态与入口
 
-**截至 2026-12-12 UTC，实际 Work Local 路径验收未运行。** 本机 ChatGPT 桌面版为 `26.1209.22210`，构建 `38863`。读取 plist、内嵌 Codex CLI 版本 `0.177.1` 和 macOS 版本 `27.2.1` 的命令均退出 0。桌面工具拒绝 `cua.getApp("ChatGPT")` 访问 `com.openai.codex`，没有发生 Work MCP 调用。桥接验收基线为 `8900de5c3063d07785b4743435a64fef456221ad`，本手册对应第三阶段 `db2c26119ee77cd9a7797a16cffca962db1b832e` 的 v11 契约。另见 [第三阶段验收记录](stage3-workspace-path-acceptance.md)。
+**截至 2026-12-12 UTC，实际 Work Local 路径验收未运行。** 本机 ChatGPT 桌面版为 `26.1209.22210`，构建 `38863`。读取 plist、内嵌 Codex CLI 版本 `0.177.1` 和 macOS 版本 `27.2.1` 的命令均退出 0。桌面工具拒绝 `cua.getApp("ChatGPT")` 访问 `com.openai.codex`，没有发生 Work MCP 调用。桥接验收基线为 `8900de5c3063d07785b4743435a64fef456221ad`，本手册对应第三阶段当前产品候选 `14a5202689fc6889403ea602b7f374e28d6c30ad` 和验收记录 `ebbc1064401b51694508208a6030090a1d3c5246`，使用 MCP v11。当前候选支持显式授权后逐次人工审批编辑，本手册的 Work 夹具沿用默认只读模式。另见 [第三阶段验收记录](stage3-workspace-path-acceptance.md)。
 
 公开资料确认桌面 Work 能打开本机项目。自定义 MCP 的连接流程使用远程服务或安全隧道，并登记插件。桌面支持本地 stdio 插件，Plugin Creator 生成的本地插件也可能自动安装。项目级 marketplace 使用合成仓库里的 `.agents/plugins/marketplace.json` 限制发现范围。官方文档仍要求重启桌面 App，随后从目录里安装插件。没有找到无需安装、全局配置或账号权限变更的 Work Local 单会话 stdio 入口。 [Work 与 Codex](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex) · [ChatGPT 自定义 MCP](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) · [本地插件](https://help.openai.com/en/articles/20001256-plugins-in-chatgpt) · [插件打包与测试](https://developers.openai.com/plugins/build/plugins#how-local-marketplaces-work) · [桌面 stdio 插件](https://developers.openai.com/plugins/deploy/desktop-only)
 
