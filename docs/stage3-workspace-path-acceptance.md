@@ -1,5 +1,24 @@
 # 第三阶段路径工作区验收
 
+## 2026-12-15（北京时间）：真实 Codex A/B
+
+Mac 上的独立候选 75a2543 复测分出两个问题：
+
+1. 非交互式测试进程未继承系统代理。直连 chatgpt.com 超时；显式使用当前系统 HTTPS 代理返回 HTTP 200，真实 Codex 模型轮次也恢复。
+2. 联网后 Codex 报出 \`MCP tool call requires approval, but approval policy is never\`。请求通过桥接输入 schema，本次拦截在 Codex 宿主，不是路径准入失败。测试只在临时 MCP 服务里明确授权 \`agent_start\`；这套夹具只登记两个合成项目的 review 权限，正式工具注解、权限和全局配置不变。
+
+Codex CLI 0.174.0 实测 A、B 均发出 \`agent_start → agent_wait → agent_result\`，参数路径匹配项目、未传 workspaceId，取回各自标记，源字节不变，Seatbelt 生效。测试 1/1、退出码 0；类型检查和 lint 通过。下方较早的联网失败记录保留作对照。真实 Work 的自动目录识别仍未通过，不由本次结果代替。
+
+需要复跑时，从 macOS 当前启用的系统代理读取地址（\`scutil --proxy\`），仅给测试命令设置环境变量。将下面的值换成机器当前的 HTTP CONNECT 代理地址，不写入全局配置：
+
+\`\`\`sh
+proxy=http://127.0.0.1:7897
+env -u ALL_PROXY -u all_proxy HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" \
+  http_proxy="$proxy" https_proxy="$proxy" \
+  NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \
+  ZB_STAGE3_CODEX_MODEL_HOST=1 node --test --test-reporter=spec tests/live/stage3-codex-model-host.test.ts
+\`\`\`
+
 ## 续做验收
 
 实现提交 `e5c739ec1718ccb72dba77604eca36f51f8d2a00`，最终产品候选 `14a5202689fc6889403ea602b7f374e28d6c30ad`。保留首轮验收提交 `db2c26119ee77cd9a7797a16cffca962db1b832e`。SQLite 增至 v12，MCP 保持 v11。既有路径授权迁移后仍为只读。新增编辑授权由本机逐项登记，绑定一个后端，续接仍绑定原代际。升级范围须先撤销原授权。

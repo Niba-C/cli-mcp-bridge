@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ERROR_CODES } from "../../src/contracts/errors.ts";
+import { agentStartInput } from "../../src/contracts/tools.ts";
 import { detectSeatbelt } from "../../src/core/seatbelt.ts";
 import { cleanupHarness, startDaemon, type DaemonHarness } from "../helpers/oc04-harness.ts";
 import { runCodexModelTurn } from "../helpers/stage3-codex-host.ts";
@@ -77,7 +79,22 @@ test("Codex 模型从当前项目取得绝对路径，并主动调用真实桥�
     const starts = turn.calls.filter(({ tool }) => tool === "agent_start");
     assert.equal(starts.length, 1, "模型必须发起恰好一次 agent_start");
     const start = starts[0]!;
-    assert.equal(start.status, "completed");
+    const parsed = agentStartInput.safeParse(start.arguments);
+    const errorMessage = start.error?.message ?? "";
+    const errorCodes = ERROR_CODES.filter((code) => errorMessage.includes(code));
+    const diagnostic = {
+      schemaIssues: parsed.success ? [] : parsed.error.issues.map(({ code, path }) => ({
+        code, field: typeof path[0] === "string" && ["workspacePath", "workspaceId", "profile", "prompt", "serviceEpoch", "clientRequestId"].includes(path[0]) ? path[0] : "unknown",
+      })),
+      bridgeCodes: errorCodes,
+      rpcInvalidParams: errorMessage.includes("-32602"),
+      rpcInternalError: errorMessage.includes("-32603"),
+      hasHostError: errorMessage.length > 0,
+      hostApprovalRequired: errorMessage.includes("MCP tool call requires approval"),
+      hostTimeout: /timed? out|deadline exceeded/i.test(errorMessage),
+      hostConnectionClosed: /connection closed|transport closed|broken pipe/i.test(errorMessage),
+    };
+    assert.equal(start.status, "completed", JSON.stringify(diagnostic));
     assert.equal(start.arguments["workspacePath"] === path, true, "模型工具参数须匹配宿主当前项目");
     assert.equal(Object.hasOwn(start.arguments, "workspaceId"), false);
     const markerResult = turn.calls.find(({ tool, status }) => tool === "agent_result" && status === "completed");

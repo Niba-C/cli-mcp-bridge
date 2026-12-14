@@ -119,6 +119,7 @@ interface ModelMcpCall {
   readonly arguments: Record<string, unknown>;
   readonly result?: { readonly content?: unknown };
   readonly status: string;
+  readonly error?: { readonly message?: string };
 }
 
 function modelTurnFailure(text: string): string {
@@ -148,6 +149,9 @@ export async function runCodexModelTurn(workspace: string, dataRoot: string, pro
     "-c", "mcp_servers." + server + ".args=" + JSON.stringify([CLI_MAIN, "mcp", "serve", "--data-dir", dataRoot]),
     "-c", "mcp_servers." + server + ".required=true",
     "-c", "mcp_servers." + server + ".enabled_tools=" + JSON.stringify(tools),
+    // Scope the test's host approval to the temporary daemon's review-only synthetic projects.
+    // Do not change the bridge's tool annotations, project grants, or real user configuration.
+    "-c", "mcp_servers." + server + '.tools.agent_start.approval_mode="approve"',
     "--", prompt,
   ], { cwd: workspace, stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
