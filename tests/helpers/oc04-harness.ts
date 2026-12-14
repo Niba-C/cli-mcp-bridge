@@ -21,6 +21,8 @@ export const CLI_MAIN = fileURLToPath(new URL("../../src/cli/main.ts", import.me
 
 export interface DaemonHarnessOptions {
   readonly scenario: string;
+  /** 模拟原生写入时，使用严格目录校验能接受的短规范路径。 */
+  readonly temporaryRoot?: string;
   /** 用模拟 CLI 的普通启动入口取代 V1 夹具注入。 */
   readonly opencodeFixture?: { readonly executable: string; readonly protocol: "v1" | "v2"; readonly pinnedVersion: string };
   /** 工作区源目录内容定制（默认一个 seed 文件）。 */
@@ -117,7 +119,8 @@ function makeWorkspaceDir(scenario: string): string {
 }
 
 export async function startDaemon(options: DaemonHarnessOptions): Promise<DaemonHarness> {
-  const root = mkdtempSync(join(tmpdir(), `oc04-${options.scenario.slice(0, 10)}-`)); // 场景名过长会让 socket 路径超 macOS sun_path 上限
+  // 场景名过长会让 socket 路径超 macOS sun_path 上限。
+  const root = mkdtempSync(join(options.temporaryRoot ?? tmpdir(), `oc04-${options.scenario.slice(0, 10)}-`));
   const workspaceDir = makeWorkspaceDir(options.scenario);
   const altWorkspaceDir = makeWorkspaceDir(`${options.scenario}-alt`);
   const dataRoot = join(root, "data");

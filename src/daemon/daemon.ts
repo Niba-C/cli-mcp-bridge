@@ -473,7 +473,7 @@ export class Daemon {
           return declared.filter((entry) => (entry.backend ?? "opencode") === backendId);
         },
         toolsFor: (backendId, workspaceId) => this.commandTools(backendId, this.requireStore().workspaces.require(workspaceId).name),
-        reserveSlot: (runId) => this.requireScheduler().reserveCommandSlot(runId),
+        reserveSlot: (runId, operationId) => this.requireScheduler().reserveCommandSlot(runId, operationId),
         onEvent: this.options.onEvent,
       });
       // OC-10-03：operations 服务在 scheduler 之前建立（scheduler 的旧实例由闭包延迟读取）。
@@ -522,7 +522,7 @@ export class Daemon {
         assertBackendSelectable: (backendId) => this.assertBackendSelectable(backendId),
       },
       allowedWorkspaceIds: () => this.principal().allowedWorkspaces,
-      assertProfileAllowed: (backendId, workspaceId, profile) => this.assertProfileAllowed(backendId, workspaceId, profile),
+      assertProfileAllowed: (backendId, workspaceId, profile) => this.assertProfileAllowed(backendId, workspaceId, profile, true),
       assertAutomaticOperationsAllowed: (backendId, workspaceId, profile, requested) =>
         this.assertAutomaticOperationsAllowed(backendId, workspaceId, profile, requested),
       assertQoderLiveSession: (session) => this.assertQoderLiveSession(session),
@@ -1293,14 +1293,16 @@ export class Daemon {
     return backendId === "codebuddy" && entry?.adapter === "codebuddy-sdk" && codebuddyControlledPatchEnabled(entry);
   }
 
-  private assertProfileAllowed(backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile): void {
+  private assertProfileAllowed(
+    backendId: BackendId, workspaceId: WorkspaceId, profile: WorkspaceProfile, forQueue = false,
+  ): void {
     this.assertBackendSelectable(backendId);
     const registered = this.profileWorkspace(this.requireStore().workspaces.require(workspaceId));
     if (registered === null) throw new ZBridgeError("WORKSPACE_NOT_ALLOWED", "workspace 未在本次 daemon 生命周期内登记");
     const grant = this.requireStore().workspacePaths.forWorkspace(workspaceId);
     if (grant !== null) this.requireWorkspacePaths().assertCurrent(registered.workspace, grant);
     const admission = this.profileAdmission(backendId, registered, profile,
-      () => this.checkOpenCodeNativeWrite(false), (mode) => this.checkCodebuddyNativeWrite(mode, false));
+      () => this.checkOpenCodeNativeWrite(false), (mode) => this.checkCodebuddyNativeWrite(mode, false), forQueue);
     if (admission.state !== "available") throw admission.error;
   }
 
@@ -1409,6 +1411,7 @@ export class Daemon {
     backendId: BackendId, { workspace, config, copyAvailable }: ProfileWorkspace, profile: WorkspaceProfile,
     checkNativeWrite: () => ZBridgeError | null,
     checkCodebuddyNative: (mode: CodebuddyNativeWriteMode) => ZBridgeError | null,
+    forQueue = false,
   ): ProfileAdmission {
     const reject = (reason: string, message: string, state: "unavailable" | "unverified" = "unavailable"): ProfileAdmission => ({
       state,
@@ -1444,7 +1447,15 @@ export class Daemon {
       return reject("worker_exit_unconfirmed", "旧 worker 尚未确认退出");
     }
     try {
-      if (!reservedCopy) this.requireWorkspaceWrites().assertReady(workspace);
+      if (!reservedCopy) {
+        const ledger = this.requireWorkspaceWrites();
+        if (forQueue) {
+          ledger.assertReadyForQueue(workspace, (operation) => this.scheduler?.ownsCommandSlot(operation) === true &&
+            this.controlledCommands?.ownsLiveExecution(operation) === true);
+        } else {
+          ledger.assertReady(workspace);
+        }
+      }
     } catch (error) {
       if (!(error instanceof ZBridgeError)) throw error;
       return reject("workspace_write_reconciliation_required", "工作副本需要本机操作员核对");
@@ -1906,6 +1917,7 @@ export class Daemon {
     const run = store.runs.require(runId);
     const session = store.sessions.require(run.sessionId);
     const workspace = store.workspaces.require(session.workspaceId);
+    assertWorkspaceAllowed(this.principal(), workspace.workspaceId);
     const grant = store.workspacePaths.forWorkspace(workspace.workspaceId);
     if (grant !== null) this.requireWorkspacePaths().assertCurrent(workspace, grant);
     const stateRoot = handle.backendId === "opencode"
@@ -2270,7 +2282,7 @@ export class Daemon {
         }
         const session = sessionId === undefined ? null : store.sessions.require(sessionId);
         this.assertProfileAllowed(session?.backendId ?? backend ?? this.options.config.defaultBackend,
-          current.workspaceId, session?.profile ?? profile ?? "review");
+          current.workspaceId, session?.profile ?? profile ?? "review", true);
         const ready = this.withPathSourceLock(current, () =>
           workspacePaths.prepare(current, grant, this.workspacePathIsBusy(current.workspaceId), sessionId !== undefined));
         this.registerPathRuntime(ready);

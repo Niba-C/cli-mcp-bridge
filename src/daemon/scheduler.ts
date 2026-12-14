@@ -23,7 +23,8 @@ import type { BackendModelSelection } from "../contracts/backend.ts";
 import { parseBackendModelRef } from "../contracts/backend.ts";
 import { LEGACY_MODEL_REF } from "../contracts/run.ts";
 import type { BackendId } from "../contracts/version.ts";
-import type { ArtifactId, PrincipalId, RunId, SessionId, WorkspaceId } from "../contracts/ids.ts";
+import type { ArtifactId, OperationId, PrincipalId, RunId, SessionId, WorkspaceId } from "../contracts/ids.ts";
+import type { OperationRecord } from "../contracts/operation.ts";
 import { isTerminalRunState, type RunState } from "../contracts/run.ts";
 import type { AutomaticOperations } from "../contracts/tools.ts";
 import type { WorkspaceProfile } from "../contracts/workspace.ts";
@@ -113,10 +114,12 @@ export interface StopReport {
   readonly state: RunState;
 }
 
+type CommandSlot = Pick<OperationRecord, "operationId" | "runId" | "workspaceId" | "workspaceGeneration">;
+
 export interface CompletedRunContext {
   readonly canContinue: () => boolean;
   readonly signal: AbortSignal;
-  readonly reserveCommandSlot: (runId: RunId) => (confirmedStopped: boolean) => void;
+  readonly reserveCommandSlot: (runId: RunId, operationId: OperationId) => (confirmedStopped: boolean) => void;
 }
 
 export interface SchedulerOptions {
@@ -190,7 +193,7 @@ export class Scheduler {
   private readonly items: QueueItem[] = [];
   private readonly completionWaiters = new Map<RunId, Array<CompletionWaiter>>();
   private readonly active = new Map<RunId, ActiveExecution>();
-  private readonly commandSlots = new Map<WorkspaceId, RunId>();
+  private readonly commandSlots = new Map<WorkspaceId, CommandSlot>();
   private readonly reclaimingWorkspaces = new Set<WorkspaceId>();
   private queueExpiryTimer: NodeJS.Timeout | undefined;
   private draining = false;
@@ -773,7 +776,7 @@ export class Scheduler {
 
   private occupiedSlotCount(): number {
     let count = this.active.size;
-    for (const runId of this.commandSlots.values()) {
+    for (const { runId } of this.commandSlots.values()) {
       // 自动命令继承原 run 的活动位置，人工命令取得一个独立位置。
       if (!this.active.has(runId)) count += 1;
     }
@@ -784,8 +787,14 @@ export class Scheduler {
     return this.occupiedSlotCount() < this.limits.activeRuns && !this.isWorkspaceBusy(workspaceId);
   }
 
+  ownsCommandSlot(record: CommandSlot): boolean {
+    const slot = this.commandSlots.get(record.workspaceId);
+    return !this.draining && this.stopUnconfirmedRunId === null && slot?.operationId === record.operationId &&
+      slot.runId === record.runId && slot.workspaceGeneration === record.workspaceGeneration;
+  }
+
   /** 人工命令使用全局执行槽之一，并独占所属工作副本至进程树核对完毕。 */
-  reserveCommandSlot(runId: RunId): (confirmedStopped: boolean) => void {
+  reserveCommandSlot(runId: RunId, operationId: OperationId): (confirmedStopped: boolean) => void {
     if (this.draining) throw new ZBridgeError("DAEMON_UNAVAILABLE", "daemon 正在关停");
     if (this.stopUnconfirmedRunId !== null) throw new ZBridgeError("STOP_UNCONFIRMED", "旧执行尚未确认停止");
     const workspaceId = this.store.sessions.require(this.store.runs.require(runId).sessionId).workspaceId;
@@ -793,7 +802,7 @@ export class Scheduler {
     if (!this.canDispatchIn(workspaceId)) {
       throw new ZBridgeError("SESSION_BUSY", "现有任务占用执行槽，请在任务收尾后应用命令");
     }
-    return this.holdCommandSlot(workspaceId, runId);
+    return this.holdCommandSlot(workspaceId, runId, operationId);
   }
 
   private completedRunContext(active: ActiveExecution): CompletedRunContext {
@@ -802,17 +811,18 @@ export class Scheduler {
     return {
       canContinue,
       signal: active.finalizationAbort.signal,
-      reserveCommandSlot: (runId) => {
+      reserveCommandSlot: (runId, operationId) => {
         if (runId !== active.runId || this.isWorkspaceBusy(active.workspaceId, runId) || !canContinue()) {
           throw new ZBridgeError("SESSION_BUSY", "自动命令需要当前已完成任务的执行槽");
         }
-        return this.holdCommandSlot(active.workspaceId, runId);
+        return this.holdCommandSlot(active.workspaceId, runId, operationId);
       },
     };
   }
 
-  private holdCommandSlot(workspaceId: WorkspaceId, runId: RunId): (confirmedStopped: boolean) => void {
-    this.commandSlots.set(workspaceId, runId);
+  private holdCommandSlot(workspaceId: WorkspaceId, runId: RunId, operationId: OperationId): (confirmedStopped: boolean) => void {
+    const workspaceGeneration = this.store.workspaces.require(workspaceId).generation;
+    this.commandSlots.set(workspaceId, { operationId, runId, workspaceId, workspaceGeneration });
     let released = false;
     return (confirmedStopped) => {
       if (released) return;

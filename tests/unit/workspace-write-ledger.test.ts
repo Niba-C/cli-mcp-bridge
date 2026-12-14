@@ -200,6 +200,41 @@ test("same-byte target replacement is rejected before a write is recorded", (t) 
   assert.equal(fx.store.workspaceWrites.listWrites(run.runId).length, 0);
 });
 
+test("one owned shell claim permits queue admission while dispatch requires a settled ledger", (t) => {
+  const fx = caseFixture(t);
+  const approveCommand = () => {
+    const run = fx.start({ profile: "review" });
+    const proposal = fx.store.proposeOperation({
+      ...run, serverEpoch: fx.serverEpoch, kind: "shell_exec", targets: [], baselineFiles: {},
+      contentText: "synthetic command receipt only", policyVersion: "test-command", expiresAt: DEADLINE,
+    });
+    assert.deepEqual(fx.complete(run.runId), { ok: true, files: [] });
+    return fx.store.approveOperation(proposal.operationId, "operator");
+  };
+  const owned = approveCommand();
+  const unrelated = approveCommand();
+  fx.store.markOperationExecuting(owned.operationId, "command_executing:1");
+  const readyForQueue = (ownedId = owned.operationId) =>
+    fx.ledger.assertReadyForQueue(fx.workspace, ({ operationId }) => operationId === ownedId);
+
+  assert.doesNotThrow(() => readyForQueue());
+  assert.throws(() => readyForQueue(unrelated.operationId), blocked("operation_receipt_unknown"));
+  assert.throws(() => fx.ledger.assertReady(fx.workspace), blocked("operation_receipt_unknown"));
+  const next = fx.start({ capture: false, dispatch: false });
+  assert.throws(() => fx.ledger.beginRun(next.runId), blocked("operation_receipt_unknown"));
+  assert.equal(fx.store.dispatches.findByRun(next.runId), null);
+
+  fx.store.markOperationExecuting(unrelated.operationId, "command_executing:1");
+  assert.throws(() => readyForQueue(), blocked("operation_receipt_unknown"));
+  fx.store.settleOperation(owned.operationId, "applied", "synthetic exit receipt");
+  fx.reopen();
+  assert.throws(() => fx.ledger.assertReadyForQueue(fx.workspace, () => false), blocked("operation_receipt_unknown"));
+  assert.throws(() => fx.ledger.beginRun(next.runId), blocked("operation_receipt_unknown"));
+
+  fx.store.settleOperation(unrelated.operationId, "failed", "synthetic reconciliation");
+  assert.doesNotThrow(() => fx.ledger.beginRun(next.runId));
+});
+
 test("an unattributed change blocks the old generation at the next dispatch", (t) => {
   const fx = caseFixture(t);
   const run = fx.start();
@@ -281,6 +316,7 @@ test("transport loss holds a durable permission and rejects queued writes, late 
   fx.ledger.beginNative(allowed);
   const queued = fx.native(run, "queued", { path: "queued.txt", before: null, after: hash("queued\n") });
   assert.throws(() => fx.ledger.beginNative(queued), blocked("write_receipt_pending"));
+  assert.throws(() => fx.ledger.assertReadyForQueue(fx.workspace, () => true), blocked("write_receipt_pending"));
   writeFileSync(join(fx.copy, "seed.txt"), AFTER);
   assert.deepEqual(fx.ledger.finishNative({ ...allowed, outcome: "unknown" }), { ok: false, reason: "write_receipt_unknown" });
   fx.store.recordDispatchUnknown(run.attemptId);

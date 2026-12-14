@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { FakeBackend } from "../../src/backend/fake/index.ts";
 import { ZBridgeError } from "../../src/contracts/errors.ts";
+import { newId } from "../../src/contracts/ids.ts";
 import type { RunState } from "../../src/contracts/run.ts";
 import { DaemonApprovalQueue } from "../../src/daemon/approvals.ts";
 import { Scheduler, type CompletedRunContext, type RuntimeHandle, type SchedulerOptions } from "../../src/daemon/scheduler.ts";
@@ -165,7 +166,7 @@ test("已完成任务在后续排队任务之前取得自动命令执行槽", as
   const { store, scheduler, workspace, handle } = setup(t, undefined, {
     async onCompleted(runId, context) {
       entered(context);
-      const release = context.reserveCommandSlot(runId);
+      const release = context.reserveCommandSlot(runId, newId("operation"));
       order.push("automatic command");
       await command;
       order.push("command settled");
@@ -193,8 +194,8 @@ test("已完成任务在后续排队任务之前取得自动命令执行槽", as
     assert.deepEqual(order, ["automatic command"]);
     assert.equal(store.runs.require(first.runId).state, "completed");
     assert.equal(store.runs.require(next.runId).state, "queued");
-    assert.throws(() => context.reserveCommandSlot(next.runId), hasCode("SESSION_BUSY"));
-    assert.throws(() => scheduler.reserveCommandSlot(first.runId), hasCode("SESSION_BUSY"));
+    assert.throws(() => context.reserveCommandSlot(next.runId, newId("operation")), hasCode("SESSION_BUSY"));
+    assert.throws(() => scheduler.reserveCommandSlot(first.runId, newId("operation")), hasCode("SESSION_BUSY"));
   } finally {
     finishCommand();
   }
@@ -223,11 +224,18 @@ test("人工命令独占所属副本，另一个副本继续派发，阻塞队�
   const finished = start(workspace.name, "command-owner");
   assert.equal(await scheduler.waitForCompletion(finished.runId, 1_000), "completed");
   await setImmediate();
-  const release = scheduler.reserveCommandSlot(finished.runId);
+  const slot = { operationId: newId("operation"), runId: finished.runId, workspaceId: workspace.workspaceId,
+    workspaceGeneration: workspace.generation };
+  const release = scheduler.reserveCommandSlot(finished.runId, slot.operationId);
   try {
     assert.equal(scheduler.isWorkspaceBusy(workspace.workspaceId), true);
     assert.equal(scheduler.isWorkspaceBusy(workspace.workspaceId, finished.runId), true, "有命令运行时不可叠加补丁");
-    assert.throws(() => scheduler.reserveCommandSlot(finished.runId), hasCode("SESSION_BUSY"));
+    assert.throws(() => scheduler.reserveCommandSlot(finished.runId, newId("operation")), hasCode("SESSION_BUSY"));
+    assert.equal(scheduler.ownsCommandSlot(slot), true);
+    assert.equal(scheduler.ownsCommandSlot({ ...slot, operationId: newId("operation") }), false);
+    assert.equal(scheduler.ownsCommandSlot({ ...slot, runId: newId("run") }), false);
+    assert.equal(scheduler.ownsCommandSlot({ ...slot, workspaceId: other.workspaceId }), false);
+    assert.equal(scheduler.ownsCommandSlot({ ...slot, workspaceGeneration: workspace.generation + 1 }), false);
     const blocked = start(workspace.name, "same-copy-waiting");
     const unrelated = start(other.name, "other-copy-running");
     assert.equal(blocked.queued, true);
@@ -239,12 +247,13 @@ test("人工命令独占所属副本，另一个副本继续派发，阻塞队�
     release(true);
   }
   assert.equal(scheduler.isWorkspaceBusy(workspace.workspaceId), false);
+  assert.equal(scheduler.ownsCommandSlot(slot), false);
   const next = start(workspace.name, "after-command");
   assert.equal(next.queued, false);
   assert.equal(await scheduler.waitForCompletion(next.runId, 1_000), "completed");
   await setImmediate();
 
-  scheduler.reserveCommandSlot(next.runId)(false);
+  scheduler.reserveCommandSlot(next.runId, newId("operation"))(false);
   assert.equal(scheduler.isWorkspaceBusy(workspace.workspaceId), true, "退出未确认时补丁也不可占用副本");
   assert.throws(() => start(other.name, "after-unconfirmed"), hasCode("STOP_UNCONFIRMED"));
 });

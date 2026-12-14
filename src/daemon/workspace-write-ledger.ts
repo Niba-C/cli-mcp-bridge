@@ -132,6 +132,12 @@ export class WorkspaceWriteLedger {
     if (issue !== null) throw unavailable(issue);
   }
 
+  /** A confirmed live command can own this copy while another run waits for the slot. */
+  assertReadyForQueue(workspace: Workspace, ownsLiveCommand: (operation: OperationRecord) => boolean): void {
+    const issue = this.usabilityIssue(workspace, ownsLiveCommand);
+    if (issue !== null) throw unavailable(issue);
+  }
+
   verifyCurrent(workspace: Workspace): void {
     const current = this.store.transaction(() => this.currentGeneration(workspace));
     if (!current.ok) throw unavailable(current.reason);
@@ -390,7 +396,7 @@ export class WorkspaceWriteLedger {
     return { run, session, workspace };
   }
 
-  private usabilityIssue(workspace: Workspace): string | null {
+  private usabilityIssue(workspace: Workspace, ownsLiveCommand?: (operation: OperationRecord) => boolean): string | null {
     this.requireCurrentWorkspace(workspace);
     const repo = this.store.workspaceWrites;
     const generation = repo.getGeneration(workspace.workspaceId, workspace.generation);
@@ -398,9 +404,11 @@ export class WorkspaceWriteLedger {
     if (generation.retiredAt !== null) return "generation_retired";
     if (generation.blockedReason !== null) return generation.blockedReason;
     if (repo.hasUndeterminedWrite(workspace)) return "write_receipt_pending";
-    if (this.store.listUnresolvedOperations(workspace.workspaceId).some(({ workspaceGeneration }) => workspaceGeneration === workspace.generation)) {
-      return "operation_receipt_unknown";
-    }
+    const unresolved = this.store.listUnresolvedOperations(workspace.workspaceId)
+      .filter(({ workspaceGeneration }) => workspaceGeneration === workspace.generation);
+    const operation = unresolved[0];
+    if (operation !== undefined && (unresolved.length !== 1 || operation.kind !== "shell_exec" ||
+        ownsLiveCommand?.(operation) !== true)) return "operation_receipt_unknown";
     return null;
   }
 

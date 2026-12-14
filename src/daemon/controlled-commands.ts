@@ -20,9 +20,10 @@ import {
   readControlledCommandExit,
   runControlledCommand,
 } from "../core/controlled-command.ts";
-import type { BridgeStore } from "../storage/index.ts";
+import type { BridgeStore, WorkerProcessRecord } from "../storage/index.ts";
 import type { ArtifactManager } from "./artifacts.ts";
 import { resolveDaemonPaths } from "./layout.ts";
+import { verifyOwnership } from "./ownership.ts";
 import { assertWorkspaceWorkerRoots } from "./workspacemgr.ts";
 import { checkedDirectoryIdentity } from "../core/checked-file.ts";
 
@@ -37,7 +38,7 @@ interface ControlledCommandServiceOptions {
   readonly protectedSourceRoots: () => readonly string[];
   readonly configFor: (backendId: BackendId, workspaceId: WorkspaceId) => readonly CommandPreviewConfig[];
   readonly toolsFor: (backendId: BackendId, workspaceId: WorkspaceId) => readonly CommandToolConfig[];
-  readonly reserveSlot: (runId: RunId) => (confirmedStopped: boolean) => void;
+  readonly reserveSlot: (runId: RunId, operationId: OperationId) => (confirmedStopped: boolean) => void;
   readonly onEvent?: (message: string) => void;
 }
 
@@ -54,9 +55,15 @@ interface CommandPlan {
   readonly temporaryCommand?: TemporaryCommand;
 }
 
+interface CommandExecution {
+  readonly claim: OperationRecord;
+  readonly worker: WorkerProcessRecord;
+}
+
 interface ActiveCommand {
   readonly abort: AbortController;
   readonly completion: Promise<OperationRecord>;
+  readonly execution: () => CommandExecution | null;
 }
 
 function nodeTestReview(plan: CommandPlan): { descriptor: ReviewDescriptor; baseline: string } | null {
@@ -86,6 +93,23 @@ export class ControlledCommandService {
 
   get activeOperationIds(): readonly OperationId[] {
     return [...this.active.keys()];
+  }
+
+  /** Match the persisted claim against this daemon's still-running, verified supervisor. */
+  ownsLiveExecution(record: OperationRecord): boolean {
+    const active = this.active.get(record.operationId);
+    const execution = active?.execution();
+    if (active === undefined || active.abort.signal.aborted || execution == null) return false;
+    const { claim, worker } = execution;
+    if (record.state !== "unknown" || record.revision !== claim.revision || record.runId !== claim.runId ||
+      record.workspaceId !== claim.workspaceId || record.workspaceGeneration !== claim.workspaceGeneration ||
+      record.payloadHash !== claim.payloadHash || recomputeOperationPayloadHash(record) !== claim.payloadHash) return false;
+    const { store, serviceEpoch } = this.options;
+    const persisted = store.getWorker(worker.serverEpoch);
+    return persisted?.status === "active" && persisted.serviceEpoch === serviceEpoch &&
+      persisted.pid === worker.pid && persisted.pgid === worker.pgid && persisted.processIdentity === worker.processIdentity &&
+      store.currentServiceEpoch() === serviceEpoch && store.getServerInstance(worker.serverEpoch)?.status === "active" &&
+      verifyOwnership(worker).kind === "confirmed";
   }
 
   instruction(backendId: BackendId, workspaceId: WorkspaceId, requested?: TemporaryCommand): string {
@@ -251,17 +275,18 @@ export class ControlledCommandService {
       this.options.store.expireOperation(record.operationId, { actor: "channel_lost", cancel: true, at });
       throw new ZBridgeError("POLICY_REVOKED", "命令登记、可执行文件或工作副本与批准内容不一致");
     }
-    const release = reserveSlot(record.runId);
+    const release = reserveSlot(record.runId, record.operationId);
     const abort = new AbortController();
-    const completion = this.run(record, plan, copyRoot, at, abort.signal, release)
+    let execution: CommandExecution | null = null;
+    const completion = this.run(record, plan, copyRoot, at, abort.signal, release, (current) => { execution = current; })
       .finally(() => { this.active.delete(record.operationId); });
-    this.active.set(record.operationId, { abort, completion });
+    this.active.set(record.operationId, { abort, completion, execution: () => execution });
     return completion;
   }
 
   private async run(
     record: OperationRecord, plan: CommandPlan, copyRoot: string, at: IsoTimestamp, signal: AbortSignal,
-    release: (confirmedStopped: boolean) => void,
+    release: (confirmedStopped: boolean) => void, setExecution: (current: CommandExecution | null) => void,
   ): Promise<OperationRecord> {
     const { store } = this.options;
     let confirmedStopped = true;
@@ -280,7 +305,7 @@ export class ControlledCommandService {
       const stateIdentity = checkedDirectoryIdentity(plan.stateRoot);
       const server = store.beginServerInstance({ serviceEpoch: this.options.serviceEpoch, backendId: record.backendId, runDir: plan.stateRoot });
       serverEpoch = server.serverEpoch;
-      store.markOperationExecuting(record.operationId, `command_executing:${serverEpoch}`, at);
+      const claim = store.markOperationExecuting(record.operationId, `command_executing:${serverEpoch}`, at);
       claimed = true;
       const result = await runControlledCommand({
         executable: plan.executable, args: plan.args, workspaceRoot: plan.cwd, stateRoot: plan.stateRoot,
@@ -289,6 +314,7 @@ export class ControlledCommandService {
         timeoutMs: plan.timeoutMs, profilePath, signal,
         exitReceiptBinding: this.exitBinding(record, server.serverEpoch),
         onStopRequested: (reason) => {
+          setExecution(null);
           store.annotateOperationUnknown(record.operationId, `command_stop_requested:${server.serverEpoch}:${reason}`);
         },
         onSpawned: (identity) => {
@@ -297,10 +323,11 @@ export class ControlledCommandService {
             throw new ZBridgeError("POLICY_REVOKED", "命令许可已过期或状态目录已改变");
           }
           this.approvedPlan(record, copyRoot);
-          store.recordWorkerStart({ ...identity, serverEpoch: server.serverEpoch, serviceEpoch: this.options.serviceEpoch,
+          const worker = store.recordWorkerStart({ ...identity, serverEpoch: server.serverEpoch, serviceEpoch: this.options.serviceEpoch,
             executable: process.execPath, runDir: plan.stateRoot, backendId: record.backendId });
           recordedWorker = true;
           confirmedStopped = false;
+          setExecution({ claim, worker });
         },
       });
       confirmedStopped = result.confirmedStopped;
@@ -319,6 +346,7 @@ export class ControlledCommandService {
       settled = true;
       return operation;
     } finally {
+      setExecution(null);
       try {
         if (serverEpoch !== null && confirmedStopped) {
           if (recordedWorker) store.markWorkerStatus(serverEpoch, "stopped", { note: "controlled command stopped" });

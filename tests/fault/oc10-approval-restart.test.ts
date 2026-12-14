@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync, realpathSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { sha256Hex } from "../../src/contracts/json.ts";
 import { isProcessAlive, processIdentity } from "../../src/core/proc.ts";
 import { detectSeatbelt } from "../../src/core/seatbelt.ts";
 import type { ApprovalListItem } from "../../src/daemon/approvals.ts";
@@ -103,8 +104,10 @@ const seatbelt = detectSeatbelt();
 test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止重发", {
   skip: seatbelt.available ? false : `Seatbelt unavailable: ${seatbelt.reason}`,
 }, async (t) => {
+  const files = { "seed.txt": "seed\n", "keep.txt": "untouched\n" };
   const harness = await startDaemon({
-    scenario: "oc10-native-write-partial", isolationMode: "auto", nativeWritePreview: true,
+    scenario: "oc10-native-write-partial", isolationMode: "auto", nativeWritePreview: true, workspaceFiles: files,
+    temporaryRoot: realpathSync.native("/tmp"),
     opencodeFixture: {
       executable: fileURLToPath(new URL("../fixtures/opencode-v2-partial-write.mjs", import.meta.url)),
       protocol: "v2", pinnedVersion: "2.4.6",
@@ -124,9 +127,10 @@ test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止�
       cleanupHarness(harness);
     }
   });
-  const copy = realpathSync(join(harness.paths.workspacesDir, "main-g1", "seed.txt"));
-  const source = join(harness.workspaceDir, "seed.txt");
+  const copyRoot = realpathSync(join(harness.paths.workspacesDir, "main-g1"));
+  const copy = join(copyRoot, "seed.txt");
   const prefix = "new first line\n";
+  const content = prefix + "new second line\n";
   const startArgs = {
     workspaceSlug: "main", profile: "edit", prompt: "替换 seed.txt 全文", clientRequestId: "oc10-native-write-partial",
     serviceEpoch: (await harness.status())["serviceEpoch"],
@@ -134,8 +138,15 @@ test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止�
   await assert.rejects(harness.client("run.start", startArgs), {
     code: "PROFILE_NOT_ALLOWED", details: { reason: "opencode_native_qualification_missing" },
   });
-  const qualification = await harness.operator<{ qualified: boolean }>("opencode.native.qualify", {}, 120_000);
+  const qualification = await harness.operator<{
+    qualified: boolean;
+    cases: ReadonlyArray<{ tool: string; decision: string; pass: boolean; pluginVerified: boolean; catalogVerified: boolean }>;
+  }>("opencode.native.qualify", {}, 120_000);
   assert.equal(qualification.qualified, true, JSON.stringify(qualification));
+  assert.deepEqual(qualification.cases.map(({ tool, decision, pass, pluginVerified, catalogVerified }) =>
+    ({ tool, decision, pass, pluginVerified, catalogVerified })),
+    ["write", "edit"].flatMap(tool => ["deny", "cancel", "expire", "approve"].map(decision =>
+      ({ tool, decision, pass: true, pluginVerified: true, catalogVerified: true }))));
   const { runId } = await harness.client<{ runId: string }>("run.start", startArgs);
   const pending = await harness.waitFor("原生 Write 等待批准", async () => {
     const { approvals } = await harness.operator<{ approvals: ApprovalListItem[] }>("approval.list");
@@ -144,17 +155,44 @@ test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止�
   assert.equal(pending.state, "pending");
   assert.equal(pending.toolName, "write");
   assert.deepEqual(pending.targetPaths, ["seed.txt"]);
-  assert.deepEqual(JSON.parse(pending.argumentsText), {
-    tool: "write", filePath: copy, content: `${prefix}new second line\n`, previousContent: "seed\n",
+  const preview = JSON.parse(pending.argumentsText);
+  const digest = preview.digest;
+  assert.match(digest, /^sha256:[0-9a-f]{64}$/);
+  assert.deepEqual(preview, {
+    tool: "write", targetPath: "seed.txt",
+    beforeBytes: Buffer.byteLength(files["seed.txt"]), afterBytes: Buffer.byteLength(content),
+    addedBytes: Buffer.byteLength(content.trimEnd()), removedBytes: Buffer.byteLength("seed"),
+    replacements: 1, digest, truncated: true,
   });
-  assert.equal(readFileSync(copy, "utf8"), "seed\n");
+  assert.equal(readFileSync(copy, "utf8"), files["seed.txt"]);
   const worker = activeWorker(harness.dataRoot, pending.serverEpoch);
+  const backendLog = join(worker.runDir, "backend-requests.jsonl");
+  assert.ok(readRequests(backendLog).every(entry => !String(entry["route"]).endsWith("/reply")));
+  const writeEvidence = () => {
+    const db = new DatabaseSync(join(harness.dataRoot, "data", "opencode-bridge.sqlite"), { readOnly: true });
+    try {
+      return db.prepare(`SELECT w.state, w.approval_id, w.attempt_id, w.tool_call_id, w.input_hash,
+          f.path, f.before_sha256, f.after_sha256
+        FROM workspace_write_evidence w JOIN workspace_write_files f ON f.sequence = w.sequence
+        WHERE w.run_id = ?`).all(runId).map(row => ({ ...row }));
+    } finally {
+      db.close();
+    }
+  };
+  assert.deepEqual(writeEvidence(), []);
+  const expectedEvidence = {
+    approval_id: pending.approvalId, attempt_id: pending.attemptId, tool_call_id: pending.toolCallId,
+    input_hash: digest, path: "seed.txt",
+    before_sha256: "sha256:" + sha256Hex(Buffer.from(files["seed.txt"])),
+    after_sha256: "sha256:" + sha256Hex(Buffer.from(content)),
+  };
   const decision = {
     approvalId: pending.approvalId, attemptId: pending.attemptId, serverEpoch: pending.serverEpoch,
     payloadHash: pending.payloadHash, decision: "allow_once",
   };
   await harness.operator("approval.decide", decision);
   await harness.waitFor("后端夹具写入第一行", async () => readFileSync(copy, "utf8") === prefix ? true : null);
+  assert.deepEqual(writeEvidence(), [{ ...expectedEvidence, state: "pending" }]);
   const before = await harness.client<{ state: string; resultReady: boolean }>("run.get", { runId });
   assert.equal(before.state, "running");
   assert.equal(before.resultReady, false);
@@ -164,6 +202,7 @@ test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止�
   await harness.respawn();
   const status = await harness.status();
   assert.notEqual(status["serviceEpoch"], startArgs.serviceEpoch);
+  assert.equal(status["pendingApprovals"], 0);
   assert.equal(isProcessAlive(worker.pid), false);
   const recovered = await harness.client<{ state: string; resultReady: boolean }>("run.get", { runId });
   assert.equal(recovered.state, "unknown");
@@ -178,13 +217,18 @@ test("原生 Write 仅落部分内容时 daemon 强退：保留现场并禁止�
     sessionId: pending.sessionId, prompt: "核对后才能继续", clientRequestId: "oc10-native-write-after-partial",
     serviceEpoch: status["serviceEpoch"],
   }), { code: "SESSION_BUSY" });
-  const requests = readRequests(join(worker.runDir, "backend-requests.jsonl"));
+  const requests = readRequests(backendLog);
   const posts = requests.filter((entry) => entry["method"] === "POST");
   assert.equal(posts.filter((entry) => String(entry["route"]).endsWith("/prompt")).length, 1);
   const replies = posts.filter((entry) => /\/permission\/[^/]+\/reply$/.test(String(entry["route"])));
   assert.deepEqual(replies.map((entry) => entry["reply"]), ["once"]);
-  assert.equal(readFileSync(copy, "utf8"), prefix);
-  assert.equal(readFileSync(source, "utf8"), "seed\n");
+  assert.deepEqual(writeEvidence(), [{ ...expectedEvidence, state: "unknown" }]);
+  assert.deepEqual(readdirSync(copyRoot).sort(), Object.keys(files).sort());
+  assert.deepEqual(readdirSync(harness.workspaceDir).sort(), Object.keys(files).sort());
+  for (const [filename, text] of Object.entries(files)) {
+    assert.equal(readFileSync(join(copyRoot, filename), "utf8"), filename === "seed.txt" ? prefix : text);
+    assert.equal(readFileSync(join(harness.workspaceDir, filename), "utf8"), text);
+  }
 });
 
 test("补丁已批准尚未应用时 daemon 强退：重启后旧许可失效、副本维持基线", async (t) => {
