@@ -1,0 +1,25 @@
+// !$*UTF8*$!
+{
+  archiveVersion = 1;
+  classes = {};
+  objectVersion = 56;
+  objects = {
+    AAA000000000000000000001 = {isa = PBXProject; buildConfigurationList = AAA00000000000000000000B; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en, Base); mainGroup = AAA000000000000000000002; productRefGroup = AAA000000000000000000003; projectDirPath = ""; projectRoot = ""; targets = (AAA000000000000000000004); };
+    AAA000000000000000000002 = {isa = PBXGroup; children = (AAA000000000000000000006, AAA000000000000000000003); sourceTree = "<group>"; };
+    AAA000000000000000000003 = {isa = PBXGroup; children = (AAA000000000000000000005); name = Products; sourceTree = "<group>"; };
+    AAA000000000000000000004 = {isa = PBXNativeTarget; buildConfigurationList = AAA00000000000000000000D; buildPhases = (AAA000000000000000000008, AAA000000000000000000009); buildRules = (); dependencies = (); name = PanelCheckUITests; productName = PanelCheckUITests; productReference = AAA000000000000000000005; productType = "com.apple.product-type.bundle.ui-testing"; };
+    AAA000000000000000000005 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = PanelCheckUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+    AAA000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelCheckUITests.swift; sourceTree = "<group>"; };
+    AAA000000000000000000007 = {isa = PBXBuildFile; fileRef = AAA000000000000000000006; };
+    AAA000000000000000000008 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AAA000000000000000000007); runOnlyForDeploymentPostprocessing = 0; };
+    AAA000000000000000000009 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+    AAA00000000000000000000B = {isa = XCConfigurationList; buildConfigurations = (AAA00000000000000000000C); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+    AAA00000000000000000000C = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SDKROOT = macosx; MACOSX_DEPLOYMENT_TARGET = 14.0; }; };
+    AAA00000000000000000000D = {isa = XCConfigurationList; buildConfigurations = (AAA00000000000000000000E); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+    AAA00000000000000000000E = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
+      CODE_SIGN_IDENTITY = "-"; CODE_SIGN_STYLE = Manual; GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = org.opencodebridge.panel.checktests;
+      PRODUCT_NAME = PanelCheckUITests; SUPPORTED_PLATFORMS = macosx; SWIFT_VERSION = 5.0;
+    }; };
+  };
+  rootObject = AAA000000000000000000001;
+}

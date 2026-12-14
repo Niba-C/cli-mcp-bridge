@@ -4,6 +4,7 @@ import SwiftUI
 struct RunManagementView: View {
     let client: BridgeClient
     let status: BridgeStatus?
+    let waitingForService: Bool
     var onChanged: () -> Void = {}
 
     @StateObject private var request = ManagementRequest()
@@ -95,10 +96,12 @@ struct RunManagementView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     ManagementRequestFeedback(request: request)
-                    if !isRunning {
-                        Label("服务启动后可以派发或查询任务。", systemImage: "circle.dotted")
+                    if !isRunning && !waitingForService {
+                        Label(status?.state == "stopped" ? "服务启动后可以派发或查询任务。" : "服务状态暂不可用。",
+                              systemImage: "circle.dotted")
                             .foregroundStyle(.secondary)
                     }
+                    if isRunning { activeRunList }
                     findRun
                     if !details.isEmpty { runDetails }
                     if !artifacts.isEmpty { runArtifacts }
@@ -145,6 +148,30 @@ struct RunManagementView: View {
             }
         } message: {
             Text(lookup.managementTrimmed)
+        }
+    }
+
+    private var activeRunList: some View {
+        ManagementSection(title: "进行中的任务") {
+            if activeIDs.isEmpty {
+                Label("当前没有进行中的任务。", systemImage: "list.bullet.rectangle")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(activeIDs, id: \.self) { id in
+                HStack(spacing: 10) {
+                    Image(systemName: "clock").foregroundStyle(.indigo).accessibilityHidden(true)
+                    Text(id).font(.system(.callout, design: .monospaced))
+                        .lineLimit(1).truncationMode(.middle).help(id)
+                    Spacer()
+                    Button("查看任务") {
+                        lookup = id
+                        useRequestID = false
+                        lookupRun()
+                    }
+                }
+                .padding(9)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
+            }
         }
     }
 
@@ -225,13 +252,6 @@ struct RunManagementView: View {
                 }
                 .labelsHidden()
                 .fixedSize()
-                if !activeIDs.isEmpty {
-                    Menu("进行中的任务") {
-                        ForEach(activeIDs, id: \.self) { id in
-                            Button(id) { lookup = id; useRequestID = false; currentRunID = id }
-                        }
-                    }
-                }
                 Button("查状态", action: lookupRun).disabled(!isRunning || lookup.managementTrimmed.isEmpty)
             }
             HStack {

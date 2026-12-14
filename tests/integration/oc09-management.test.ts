@@ -165,7 +165,9 @@ test("status 只展示匹配当前 CLI 实际路径的最近探测版本", async
     const entries = status.value["backends"] as Record<string, unknown>[];
     return entries.find(item => item["id"] === "opencode")!;
   };
-  assert.equal((await backend())["recentProbeVersion"], undefined);
+  const beforeProbe = await backend();
+  assert.equal(beforeProbe["recentProbeVersion"], undefined);
+  assert.equal(beforeProbe["recentProbeFailed"], undefined);
   const probe = await callJson(["backends", "probe", "opencode", ...flags]);
   assert.equal(probe.exitCode, 0, probe.output);
   const stopped = await backend();
@@ -188,6 +190,26 @@ test("status 只展示匹配当前 CLI 实际路径的最近探测版本", async
   assert.equal((await backend())["recentProbeVersion"], undefined);
   assert.equal((await callJson(["backends", "probe", "opencode", ...flags])).exitCode, 0);
   assert.equal((await backend())["recentProbeVersion"], "2.4.7");
+  const detail = await callJson(["backends", "show", "opencode", ...flags]);
+  assert.equal(detail.value["recentProbeVersion"], "2.4.7");
+
+  writeFileSync(second, "#!/bin/sh\nexit 1\n");
+  await callJson(["backends", "probe", "opencode", ...flags]);
+  const failed = await backend();
+  assert.equal(failed["recentProbeVersion"], undefined);
+  assert.equal(failed["recentProbeFailed"], true);
+  const list = await callJson(["backends", "list", ...flags]);
+  const listed = (list.value["backends"] as Record<string, unknown>[]).find(entry => entry["id"] === "opencode");
+  assert.equal(listed?.["recentProbeFailed"], true);
+
+  rmSync(second);
+  const missing = await callJson(["backends", "probe", "opencode", ...flags]);
+  assert.equal(missing.exitCode, 4);
+  assert.equal((await backend())["recentProbeFailed"], true);
+  writeFileSync(second, "#!/bin/sh\necho 2.4.8\n", { mode: 0o700 });
+  assert.equal((await backend())["recentProbeFailed"], undefined);
+  assert.equal((await callJson(["backends", "probe", "opencode", ...flags])).exitCode, 0);
+  assert.equal((await backend())["recentProbeVersion"], "2.4.8");
 });
 
 test("OpenCode 保留显式入口，允许同代更新且要求显式跨代切换", async () => {

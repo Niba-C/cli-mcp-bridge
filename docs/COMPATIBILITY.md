@@ -12,7 +12,7 @@
 
 CodeBuddy SDK 的 CLI 路径绑定使用指向已安装二进制的 `.exe` 符号链接。普通运行和模型目录探测会分别校验所需的 SDK 接口。CodeBuddy 原生 Write/Edit 按工具组合，对实际 CLI、SDK 和隔离策略进行验收。只有当前 daemon 中对应组合的有效资格可开放已登记的编辑预览。独立模型审批保留已验证的运行时门禁。
 
-Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置和会话目录独立；CLI 本机登录由 SDK 复用。运行时显式绑定用户安装的 CLI，不下载替代版本。
+面板包不携带供应商 SDK。Qoder 使用命令行安装的运行时（该安装包含其锁定的 SDK），本轮未重做 Qoder 实机验收。Qoder 通过官方 `qodercliAuth()` / PAT 与 query/daemon 接口接入。设置和会话目录独立；CLI 本机登录由 SDK 复用。运行时显式绑定用户安装的 CLI，不下载替代版本。
 
 ## OpenCode
 
@@ -30,4 +30,4 @@ OpenCode v2 的原生写入预览须为当前运行时通过隔离资格验证�
 
 本次干净副本的实际验证结果单独记在 [VALIDATION.md](VALIDATION.md)。离线用例使用 fake SDK 和模拟服务，验证协议、审批、停止、恢复和数据边界；通过不代表任意账号或模型在线可用。
 
-MCP 外部契约版本 10，配置 schema 版本 3，SQLite migration 版本 9。工具和字段以 `agent_capabilities` 与 `tools/list` 返回值为准。
+MCP 外部契约版本 11，配置 schema 版本 3，SQLite migration 版本 12。工具和字段以 `agent_capabilities` 与 `tools/list` 返回值为准。

@@ -6,16 +6,27 @@ struct ManagementPageHeader<Actions: View>: View {
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text(title)
-                .font(.system(size: 26, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 16)
-            actions()
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                heading
+                Spacer(minLength: 12)
+                actions()
+            }
+            VStack(alignment: .leading, spacing: 9) {
+                heading
+                HStack(spacing: 10, content: actions)
+            }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 17)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 15)
+    }
+
+    private var heading: some View {
+        Text(title)
+            .font(.system(size: 27, weight: .semibold))
+            .fixedSize()
+            .accessibilityAddTraits(.isHeader)
     }
 }
 

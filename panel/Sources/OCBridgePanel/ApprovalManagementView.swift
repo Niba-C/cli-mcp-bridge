@@ -4,6 +4,7 @@ import SwiftUI
 struct ApprovalManagementView: View {
     let client: BridgeClient
     let status: BridgeStatus?
+    let waitingForService: Bool
     let refreshStatus: () -> Void
 
     @StateObject private var lookup = ManagementRequest()
@@ -72,8 +73,11 @@ struct ApprovalManagementView: View {
                                                  refreshKey: context + [String(reviewerRefresh)], onSave: refreshStatus)
                                 .id(reviewerScope)
                         } else if !ready {
-                            Label("启动服务后可查询审批和操作。", systemImage: "circle.dotted")
-                                .foregroundStyle(.secondary)
+                            if !waitingForService {
+                                Label(status?.state == "stopped" ? "启动服务后可查询审批和操作。" : "服务状态暂不可用。",
+                                      systemImage: "circle.dotted")
+                                    .foregroundStyle(.secondary)
+                            }
                         } else if page == .rules {
                             ApprovalRulesView(client: client, dataFlag: dataFlag, refreshToken: rulesRefresh)
                                 .id(context)
@@ -141,6 +145,8 @@ struct ApprovalManagementView: View {
                             .disabled(busy || !ready)
                     }
                 }
+            } else if lookup.error == nil {
+                Text("正在读取待处理审批…").font(.callout).foregroundStyle(.secondary)
             }
         }
     }

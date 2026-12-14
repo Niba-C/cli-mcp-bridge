@@ -674,6 +674,8 @@ interface BackendView {
   readonly configuredVersion: string | null;
   readonly observedVersion: string | null;
   readonly recentProbeVersion?: string;
+  readonly recentProbeFailed?: true;
+  readonly recentProbeCheckedAt?: string;
   readonly restartRequired: boolean | null;
   readonly appliesOnNextStart: boolean | null;
   readonly differences: readonly string[];
@@ -784,9 +786,8 @@ function buildSnapshot(
           ? "unknown"
           : "not_started";
     const observedVersion = stringValue(detail?.["observedVersion"]);
-    const currentExecutable = running && stringValue(detail?.["executableSource"]) === "cli_override"
-      ? stringValue(detail?.["executable"]) : entry?.executable ?? null;
-    const recentProbeVersion = entry === undefined ? undefined : matchingRecentProbeVersion(dataDir, id, currentExecutable);
+    // Local probes check the registered CLI. The running process may use a startup override.
+    const recentProbe = matchingRecentProbe(dataDir, id, entry?.executable ?? null);
     const defaultModel = (() => {
       if (entry === undefined) return stringValue(detail?.["defaultModel"]);
       if (entry.adapter === OPENCODE_ADAPTER_ID) return buildModelGate(entry.modelProfiles).defaultRef;
@@ -817,7 +818,7 @@ function buildSnapshot(
       allowedModels,
       configuredVersion: entry?.pinnedVersion ?? null,
       observedVersion,
-      ...(recentProbeVersion === undefined ? {} : { recentProbeVersion }),
+      ...recentProbe,
       restartRequired,
       appliesOnNextStart,
       differences,
@@ -1178,6 +1179,7 @@ interface ProbeCache {
   readonly adapter: string;
   readonly executable: string;
   readonly executableRealpath?: string;
+  readonly unresolvedExecutable?: true;
   readonly configuredVersion: string;
   readonly observedVersion: string | null;
   readonly versionMatch: boolean;
@@ -1211,19 +1213,29 @@ function readProbeCache(dataRoot: string, id: BackendId): ObjectValue | null {
   }
 }
 
-function matchingRecentProbeVersion(dataRoot: string, id: BackendId, executable: string | null): string | undefined {
-  if (executable === null || !isAbsolute(executable)) return undefined;
+function matchingRecentProbe(
+  dataRoot: string,
+  id: BackendId,
+  executable: string | null,
+): Pick<BackendView, "recentProbeVersion" | "recentProbeFailed" | "recentProbeCheckedAt"> {
+  if (executable === null || !isAbsolute(executable)) return {};
   const probe = readProbeCache(dataRoot, id);
-  if (probe?.["backendId"] !== id) return undefined;
-  const version = stringValue(probe["observedVersion"]);
-  if (version === null || !/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)) return undefined;
+  if (probe?.["backendId"] !== id) return {};
   // A legacy canonical path is usable. A legacy symlink cannot identify its past target.
   const probedExecutable = probe["executableRealpath"] ?? probe["executable"];
   try {
-    return probedExecutable === requireAbsoluteExecutable(executable, "CLI 可执行文件") ? version : undefined;
+    const currentExecutable = requireAbsoluteExecutable(executable, "CLI 可执行文件");
+    if (probe["unresolvedExecutable"] === true || probedExecutable !== currentExecutable) return {};
   } catch {
-    return undefined;
+    return probe["unresolvedExecutable"] === true && probedExecutable === resolve(executable)
+      ? { recentProbeFailed: true } : {};
   }
+  const checkedAt = stringValue(probe["checkedAt"]);
+  const checkedTime = checkedAt === null ? {} : { recentProbeCheckedAt: checkedAt };
+  const version = probe["observedVersion"];
+  if (version === null || version === "unobserved") return { recentProbeFailed: true, ...checkedTime };
+  return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)
+    ? { recentProbeVersion: version, ...checkedTime } : {};
 }
 
 function writeProbeCache(dataRoot: string, id: BackendId, value: ProbeCache): string {
@@ -1593,6 +1605,9 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
       allowedModels: view?.allowedModels ?? [],
       configuredVersion: entry.pinnedVersion,
       observedVersion: view?.observedVersion ?? null,
+      ...(view?.recentProbeVersion === undefined ? {} : { recentProbeVersion: view.recentProbeVersion }),
+      ...(view?.recentProbeFailed === true ? { recentProbeFailed: true } : {}),
+      ...(view?.recentProbeCheckedAt === undefined ? {} : { recentProbeCheckedAt: view.recentProbeCheckedAt }),
       executable: entry.executable,
       providerConfigFile: entry.adapter === OPENCODE_ADAPTER_ID ? entry.providerConfigFile : null,
       authMode: entry.adapter === OPENCODE_ADAPTER_ID ? null : entry.auth.mode,
@@ -1767,10 +1782,46 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
   if (executableRaw === null) {
     throw new ManagementError(EXIT.precondition, "EXECUTABLE_MISSING", `后端 ${String(id)} 未记录可执行文件；先执行 backends configure`);
   }
-  const checked = entry.adapter === OPENCODE_ADAPTER_ID
-    ? checkedOpencodeExecutable(executableRaw)
-    : entry.adapter === CODEBUDDY_ADAPTER_ID ? checkedCodebuddyExecutable(executableRaw) : checkedExecutable(executableRaw, SDK_PINNED_VERSION.qoder);
-  if (entry.adapter !== OPENCODE_ADAPTER_ID) assertAuthUsable(id as BackendId, entry.auth);
+  const backendId = id as BackendId;
+  const localProbe = {
+    backendId,
+    adapter: ADAPTER_ID[backendId],
+    configuredVersion: entry.pinnedVersion,
+    online: false,
+    source: "local_cli_probe",
+    capabilities: localCapabilities(backendId),
+    models: { source: "unavailable", discoveredAt: null, available: [] },
+  } as const;
+  let checked: { path: string; version: string | null; executableRealpath?: string };
+  try {
+    checked = entry.adapter === OPENCODE_ADAPTER_ID
+      ? checkedOpencodeExecutable(executableRaw)
+      : entry.adapter === CODEBUDDY_ADAPTER_ID ? checkedCodebuddyExecutable(executableRaw) : checkedExecutable(executableRaw, SDK_PINNED_VERSION.qoder);
+    if (entry.adapter !== OPENCODE_ADAPTER_ID) assertAuthUsable(backendId, entry.auth);
+  } catch (error) {
+    if (flags["online"] !== true && error instanceof ManagementError) {
+      try {
+        const path = resolve(executableRaw);
+        let executableRealpath: string | undefined;
+        try {
+          executableRealpath = requireAbsoluteExecutable(path, "CLI 可执行文件");
+        } catch (pathError) {
+          if (!(pathError instanceof ManagementError)) throw pathError;
+        }
+        writeProbeCache(paths.data, backendId, {
+          ...localProbe,
+          executable: path,
+          ...(executableRealpath === undefined ? { unresolvedExecutable: true } : { executableRealpath }),
+          observedVersion: null,
+          versionMatch: false,
+          checkedAt: new Date().toISOString(),
+        });
+      } catch {
+        // Preserve the probe error even if the diagnostic cache cannot be written.
+      }
+    }
+    throw error;
+  }
   if (flags["online"] === true) {
     if (entry.adapter === OPENCODE_ADAPTER_ID) {
       throw new ManagementError(
@@ -1807,18 +1858,12 @@ async function backendsCommand(positional: readonly string[], flags: Flags): Pro
     );
   }
   const cache: ProbeCache = {
-    backendId: id as string,
-    adapter: ADAPTER_ID[id as BackendId],
+    ...localProbe,
     executable: checked.path,
-    ...("executableRealpath" in checked ? { executableRealpath: checked.executableRealpath } : {}),
-    configuredVersion: entry.pinnedVersion,
+    ...(checked.executableRealpath === undefined ? {} : { executableRealpath: checked.executableRealpath }),
     observedVersion: checked.version,
     versionMatch: checked.version === entry.pinnedVersion,
     checkedAt: new Date().toISOString(),
-    online: false,
-    source: "local_cli_probe",
-    capabilities: localCapabilities(id as BackendId),
-    models: { source: "unavailable", discoveredAt: null, available: [] },
   };
   let sdkStatus: ObjectValue | undefined;
   if (entry.adapter === CODEBUDDY_ADAPTER_ID) {

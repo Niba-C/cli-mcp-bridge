@@ -9,7 +9,7 @@ struct PanelView: View {
     @State private var notice: Notice?
     @State private var activity: Activity?
     @State private var needsRefresh = false
-    @State private var selectedPage: Page? = .overview
+    @State private var selectedPage: Page = .overview
     @State private var targetRevision = 0
     @State private var launchSettings: LaunchSettings?
     @State private var confirmingForceStop = false
@@ -77,27 +77,11 @@ struct PanelView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $selectedPage) {
-                Section("桥接") {
-                    sidebarRow(.overview)
-                    sidebarRow(.backends)
-                    sidebarRow(.models)
-                    sidebarRow(.configuration)
-                }
-                Section("执行") {
-                    sidebarRow(.runs)
-                    sidebarRow(.approvals)
-                }
-            }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 148, ideal: 170, max: 216)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                sidebarFooter
-            }
-        } detail: {
+        HStack(spacing: 0) {
+            sidebar.frame(width: 184)
+            Divider()
             VStack(spacing: 0) {
-                if (selectedPage ?? .overview) != .overview {
+                if selectedPage != .overview {
                     serviceFeedback
                         .padding(.horizontal, 24)
                 }
@@ -107,14 +91,14 @@ struct PanelView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .navigationSplitViewStyle(.balanced)
+        .tint(.indigo)
         .task {
             if status == nil && statusError == nil && activity == nil {
                 run(.refresh, clearNotice: false)
             }
         }
         .onChange(of: selectedPage) {
-            refreshStatus()
+            if activity == nil { refreshStatus() }
         }
         .sheet(item: $launchSettings) { settings in
             LaunchSettingsView(settings: settings) { arguments in
@@ -131,9 +115,63 @@ struct PanelView: View {
         }
     }
 
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.indigo)
+                    .accessibilityHidden(true)
+                Text("CLI MCP Bridge").font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            Divider().padding(.horizontal, 12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    sidebarGroup("工作台", pages: [.overview, .runs, .approvals])
+                    sidebarGroup("设置", pages: [.backends, .models, .configuration])
+                }
+                .padding(10)
+            }
+            sidebarFooter
+        }
+        .frame(maxHeight: .infinity)
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private func sidebarGroup(_ title: String, pages: [Page]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.leading, 9)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(pages, id: \.self) { sidebarRow($0) }
+        }
+    }
+
     private func sidebarRow(_ page: Page) -> some View {
-        Label(page.title, systemImage: page.symbol)
-            .tag(page)
+        Button { selectedPage = page } label: {
+            HStack(spacing: 9) {
+                Image(systemName: page.symbol).frame(width: 17)
+                    .foregroundStyle(selectedPage == page ? Color.indigo : .secondary)
+                Text(page.title).foregroundStyle(.primary)
+                Spacer(minLength: 0)
+            }
+                .font(.callout)
+                .padding(.horizontal, 9)
+                .frame(height: 34)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    if selectedPage == page {
+                        RoundedRectangle(cornerRadius: 7).fill(.indigo.opacity(0.16))
+                    }
+                }
+                .contentShape(.rect(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .fontWeight(selectedPage == page ? .semibold : .regular)
+        .accessibilityAddTraits(selectedPage == page ? .isSelected : [])
+        .accessibilityIdentifier("navigation.\(page.title)")
     }
 
     private var sidebarFooter: some View {
@@ -144,10 +182,10 @@ struct PanelView: View {
                     .fill(serviceColor)
                     .frame(width: 7, height: 7)
                     .accessibilityHidden(true)
-                Text(serviceLabel)
-                    .font(.callout)
-                    .lineLimit(1)
-                    .help(serviceLabel)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("后台服务").font(.caption).foregroundStyle(.secondary)
+                    Text(serviceLabel).font(.caption.weight(.semibold)).lineLimit(1).help(serviceLabel)
+                }
                 Spacer(minLength: 0)
                 Menu {
                     Button("刷新服务状态", systemImage: "arrow.clockwise") {
@@ -170,13 +208,19 @@ struct PanelView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+            if selectedPage != .overview && status?.state == "stopped" && statusError == nil {
+                Button("启动服务", systemImage: "play.fill") { run(.service(.start)) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(activity != nil)
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 12)
+            }
         }
-        .background(.regularMaterial)
     }
 
     @ViewBuilder
     private var pageContent: some View {
-        switch selectedPage ?? .overview {
+        switch selectedPage {
         case .overview:
             overview
         case .backends:
@@ -187,9 +231,9 @@ struct PanelView: View {
             ConfigurationManagementView(client: client, status: status,
                                         onTargetChanged: changeTarget, onChanged: refreshStatus)
         case .runs:
-            RunManagementView(client: client, status: status, onChanged: refreshStatus)
+            RunManagementView(client: client, status: status, waitingForService: waitingForService, onChanged: refreshStatus)
         case .approvals:
-            ApprovalManagementView(client: client, status: status, refreshStatus: refreshStatus)
+            ApprovalManagementView(client: client, status: status, waitingForService: waitingForService, refreshStatus: refreshStatus)
         }
     }
 
@@ -238,6 +282,15 @@ struct PanelView: View {
 
     @ViewBuilder
     private var serviceFeedback: some View {
+        if waitingForService {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(activity?.label ?? "正在读取状态")
+                Spacer()
+            }
+            .font(.callout)
+            .padding(.vertical, 8)
+        }
         if let statusError {
             message(statusError, icon: "exclamationmark.triangle", color: .orange)
                 .padding(.top, 12)
@@ -250,6 +303,11 @@ struct PanelView: View {
             )
             .padding(.top, 12)
         }
+    }
+
+    private var waitingForService: Bool {
+        if case let .service(action, _) = activity, action != .stop { return true }
+        return status == nil && statusError == nil
     }
 
     private var header: some View {
@@ -383,7 +441,7 @@ struct PanelView: View {
         case "running": return "服务运行中"
         case "stopped": return "服务已停止"
         case "unavailable": return "暂时无法连接服务"
-        case nil: return "服务状态"
+        case nil: return "正在读取服务状态"
         default: return "服务状态未知"
         }
     }
@@ -487,9 +545,14 @@ struct PanelView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("锁定 \(backend.configuredVersion ?? "—")")
-                    Text("观测 \(backend.observedVersion ?? "—")")
-                        .foregroundStyle(.secondary)
+                    if let runningVersion = backend.runningVersion {
+                        Text("运行 \(runningVersion)")
+                    }
+                    if backend.configured {
+                        Text(backend.probeVersionLabel)
+                            .foregroundStyle(backend.recentProbeFailed == true ? Color.orange : .secondary)
+                            .accessibilityIdentifier("overview.version.\(backend.id)")
+                    }
                 }
                 .font(.system(.callout, design: .monospaced))
                 .frame(width: 135, alignment: .leading)
@@ -500,6 +563,7 @@ struct PanelView: View {
                 .buttonStyle(.bordered)
                 .disabled(activity != nil || statusError != nil || !backend.configured)
                 .accessibilityLabel("检查 \(Self.backendName(backend.id)) 版本")
+                .accessibilityIdentifier("overview.probe.\(backend.id)")
                 .frame(width: 85, alignment: .trailing)
             }
             if !backend.differences.isEmpty {
@@ -713,7 +777,8 @@ struct PanelView: View {
                 }
                 return Notice(message: output, isError: false)
             case let .probe(id):
-                return Notice(message: try await selectedClient.probe(backendID: id), isError: false)
+                let result = try await selectedClient.probe(backendID: id)
+                return Notice(message: result.message, isError: result.version == nil)
             }
         } catch {
             return Notice(message: error.localizedDescription, isError: true)

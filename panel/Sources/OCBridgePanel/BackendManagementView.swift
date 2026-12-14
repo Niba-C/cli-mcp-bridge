@@ -24,9 +24,6 @@ struct BackendDetail: Decodable {
 }
 
 struct BackendProbe: Decodable {
-    let observedVersion: String?
-    let versionMatch: Bool?
-    let checkedAt: String?
     let online: Bool?
     let models: Catalog?
 
@@ -169,8 +166,11 @@ struct BackendManagementView: View {
                     }
                 }
                 Spacer()
-                if let version = backend.configuredVersion {
-                    Text(version).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                if backend.configured {
+                    Text(backend.probeVersionLabel)
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(backend.recentProbeFailed == true ? Color.orange : .secondary)
+                        .accessibilityIdentifier("backends.version.\(backend.id)")
                 }
                 if !backend.configured {
                     ManagementBadge(title: "未配置", tint: .secondary)
@@ -194,6 +194,7 @@ struct BackendManagementView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected == backend.id ? .isSelected : [])
+        .accessibilityIdentifier("backend.\(backend.id)")
         .disabled(pending != nil)
     }
 
@@ -208,9 +209,18 @@ struct BackendManagementView: View {
                     LabeledContent("CLI 程序") {
                         Text(detail.executable ?? "未登记").textSelection(.enabled)
                     }
-                    LabeledContent("配置版本", value: backend.configuredVersion ?? "—")
-                    if let observedVersion = backend.observedVersion {
-                        LabeledContent("服务观测版本", value: observedVersion)
+                    LabeledContent("登记版本", value: backend.configuredVersion ?? "—")
+                    if let runningVersion = backend.runningVersion {
+                        LabeledContent("实际运行版本", value: runningVersion)
+                    }
+                    LabeledContent("本地版本检查") {
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text(backend.recentProbeVersion ?? backend.probeVersionLabel)
+                                .accessibilityIdentifier("backend.detail.version.\(backend.id)")
+                            if let date = backend.recentProbeCheckedAt {
+                                Text(managementTime(date)).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     if let providerConfigFile = detail.providerConfigFile {
                         LabeledContent("供应商配置") { Text(providerConfigFile).textSelection(.enabled) }
@@ -224,18 +234,8 @@ struct BackendManagementView: View {
                     if let approvals = detail.approvals {
                         LabeledContent("审批模式", value: approvals.mode == "platform_auto" ? "平台自动审批" : "本机审批（规则或逐项）")
                     }
-                    if let probe = detail.probe, let version = probe.observedVersion {
-                        LabeledContent("最近版本探测") {
-                            VStack(alignment: .trailing, spacing: 3) {
-                                Text(probe.versionMatch == true ? "\(version) · 与配置一致" : version)
-                                if let date = probe.checkedAt {
-                                    Text(managementTime(date)).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        if probe.online == true, let models = probe.models?.available {
-                            LabeledContent("在线目录", value: "\(models.count) 个模型")
-                        }
+                    if let probe = detail.probe, probe.online == true, let models = probe.models?.available {
+                        LabeledContent("在线目录", value: "\(models.count) 个模型")
                     }
                     if !backend.differences.isEmpty {
                         ForEach(backend.differences, id: \.self) { difference in
@@ -254,9 +254,10 @@ struct BackendManagementView: View {
                         if backend.enabled, backend.id != defaultID {
                             Button("设为默认") { beginChange(["default", backend.id], label: "设置默认后端") }
                         }
-                        ManagementMoreMenu(label: "更多后端操作") {
-                            Button("检查本地版本") { beginProbe(backend.id, online: false) }
-                            if backend.id != "opencode" {
+                        Button("检查本地版本") { beginProbe(backend.id, online: false) }
+                            .accessibilityIdentifier("backend.probe.\(backend.id)")
+                        if backend.id != "opencode" {
+                            ManagementMoreMenu(label: "更多后端操作") {
                                 Button("查询在线模型目录") { beginProbe(backend.id, online: true) }
                                 Button("审批模式…") { sheet = .approvals }
                             }
@@ -347,14 +348,19 @@ struct BackendManagementView: View {
             errorMessage = nil
             defer { pending = nil }
             do {
-                notice = try await client.command(
-                    ["backends", "probe", id] + (online ? ["--online"] : []),
-                    useConfig: true
-                )
-                try await readDetail(id)
+                if online {
+                    notice = try await client.command(["backends", "probe", id, "--online"], useConfig: true)
+                } else {
+                    let result = try await client.probe(backendID: id)
+                    if result.version == nil { errorMessage = result.message }
+                    else { notice = result.message }
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
+            onChanged()
+            do { try await reload() }
+            catch { if errorMessage == nil { errorMessage = error.localizedDescription } }
         }
     }
 }
@@ -369,7 +375,7 @@ private struct BackendConfigurationForm: View {
     @State private var authMode: String
     @State private var authFile: String
     @State private var model = ""
-    @State private var repin = false
+    @State private var refreshRegisteredVersion = false
     @State private var saving = false
     @State private var errorMessage: String?
     @Environment(\.dismiss) private var dismiss
@@ -396,7 +402,7 @@ private struct BackendConfigurationForm: View {
                 if detail.id == "opencode" {
                     ManagementFileField("供应商配置", path: $provider)
                     if detail.configured, executable == detail.executable {
-                        Toggle("重新探测并锁定所选程序版本", isOn: $repin)
+                        Toggle("重新探测并更新登记版本", isOn: $refreshRegisteredVersion)
                     }
                 } else {
                     Picker("认证方式", selection: $authMode) {
@@ -428,7 +434,7 @@ private struct BackendConfigurationForm: View {
     private func submit() {
         guard !saving, canSave else { return }
         var flags: [String] = []
-        if executable != detail.executable || repin { flags.append("--executable=\(executable)") }
+        if executable != detail.executable || refreshRegisteredVersion { flags.append("--executable=\(executable)") }
         if detail.id == "opencode" {
             if !provider.isEmpty, provider != detail.providerConfigFile { flags.append("--provider-config=\(provider)") }
         } else if authMode != detail.authMode || (authMode == "credential-file" && authFile != detail.authFile) {

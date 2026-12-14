@@ -12,14 +12,15 @@ Bridge local AI coding CLIs to MCP clients using your own accounts.
 
 ## 当前范围
 
-- 本机 stdio MCP 与后台 daemon，14 个 MCP 工具，外部契约 v10。
+- 本机 stdio MCP 与后台 daemon，14 个 MCP 工具，外部契约 v11。
 - 三个固定后端、按后端配置模型允许列表；同一会话固定后端，可选择允许的模型。
 - SQLite 保存任务、回执和会话，支持断连后找回、重启后续接。
+- Codex 已验证按明确的路径使用桥接；Work Local 已验证显式路径的只读调用，自动项目识别和 Work 写入暂不作支持承诺。
 - 默认同时执行 1 个任务，可配置为 1 至 4 个。不同工作副本可以并行，同一副本独占执行。
 - 三后端提供受控补丁和登记命令。单文件编辑由管理员按工作区在 macOS Seatbelt 下开启。
 - OpenCode 和 CodeBuddy 支持运行中追加指令、事实问答、附加文本工件和临时测试命令。 [调用示例](docs/MCP.md#同轮交互与工件)
 
-当前验证平台为 **macOS、Node.js 24.18.0**。Windows 尚不支持；Linux 未做实际验收。后端 CLI 锁定版本及认证方式见 [兼容性](docs/COMPATIBILITY.md)。
+当前验证平台为 **macOS、Node.js 24.18.0**。Windows 尚不支持；Linux 未做实际验收。各后端的探测和认证要求见 [兼容性](docs/COMPATIBILITY.md)。
 
 ## 从源码安装
 
@@ -33,7 +34,7 @@ npm run install:local
 
 安装时任选一种。
 
-- **管理面板** `npm run install:local -- panel`。在 macOS 14 或更新版本上使用 Swift 工具链构建，安装后从「应用程序」打开 **CLI MCP Bridge**。应用内含 Node 与桥接运行时。可用 `--applications-dir <目录>` 指定安装位置。
+- **管理面板** `npm run install:local -- panel`。在 macOS 14 或更新版本上使用 Swift 工具链构建，安装后从「应用程序」打开 **CLI MCP Bridge**。应用复用构建时使用的本机 Node，不内置 Node、供应商 CLI 或 SDK。需要独立运行时（例如 Qoder 的 SDK）时可安装命令行版。可用 `--applications-dir <目录>` 指定安装位置。
 - **命令行** `npm run install:local -- cli`。将运行时安装到 `~/.local/lib/cli-mcp-bridge`，将命令安装到 `~/.local/bin`。主命令是 `cli-mcp-bridge`，兼容别名为 `ocbridge` 和 `zbridge`。
 
 `--ignore-scripts` 跳过依赖安装脚本。选择任一种方式都需要自行安装和登录要使用的官方后端 CLI。下文使用的 `node bin/cli-mcp-bridge.mjs` 可直接从源码运行。

@@ -35,7 +35,40 @@ struct BridgeBackend: Decodable, Identifiable, Sendable {
     let allowedModels: [String]
     let configuredVersion: String?
     let observedVersion: String?
+    let recentProbeVersion: String?
+    let recentProbeFailed: Bool?
+    let recentProbeCheckedAt: String?
     let differences: [String]
+
+    var runningVersion: String? {
+        guard runtimeState == "running", let observedVersion,
+              !observedVersion.isEmpty, observedVersion != "unobserved" else { return nil }
+        return observedVersion
+    }
+
+    var probeVersionLabel: String {
+        if let recentProbeVersion { return "最近探测 \(recentProbeVersion)" }
+        return recentProbeFailed == true ? "探测失败" : "未探测"
+    }
+}
+
+struct BridgeVersionCheck: Decodable, Sendable {
+    let observedVersion: String?
+    let sdkStatus: SDKStatus?
+
+    struct SDKStatus: Decodable, Sendable {
+        let message: String?
+    }
+
+    var version: String? {
+        guard let observedVersion, !observedVersion.isEmpty, observedVersion != "unobserved" else { return nil }
+        return observedVersion
+    }
+
+    var message: String {
+        let summary = version.map { "本地探测版本 \($0)" } ?? "本地探测失败，未能读取版本号。"
+        return [summary, sdkStatus?.message].compactMap { $0 }.joined(separator: "\n")
+    }
 }
 
 struct BridgeClient: Sendable {
@@ -67,11 +100,13 @@ struct BridgeClient: Sendable {
         try await command([action.rawValue], useConfig: action != .stop)
     }
 
-    func probe(backendID: String) async throws -> String {
+    func probe(backendID: String) async throws -> BridgeVersionCheck {
         guard ["opencode", "codebuddy", "qoder"].contains(backendID) else {
             throw BridgeClientError(message: "无法识别后端 \(backendID)。")
         }
-        return try await command(["backends", "probe", backendID], useConfig: true)
+        let result = try await run(["backends", "probe", backendID, "--json"], useConfig: true)
+        guard result.exitCode == 0 else { throw BridgeClientError(message: result.failureMessage) }
+        return try JSONDecoder().decode(BridgeVersionCheck.self, from: result.stdout)
     }
 
     /// Forms opt into the defaults accepted by their specific CLI command.
